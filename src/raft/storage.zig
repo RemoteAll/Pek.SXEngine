@@ -1,0 +1,428 @@
+//! Raft 持久化存储：硬状态（term / voted_for）+ 日志 WAL。
+//!
+//! - `MemoryStore`：测试用内存日志（可用来模拟"重启"：新 Raft 从同一个 store 恢复）。
+//! - `FileStore`：目录下 `meta`（原子替换）+ `log.wal`（CRC 追加记录，容忍尾部撕裂写）。
+
+const std = @import("std");
+const zzig = @import("zzig");
+const log = @import("../log_tag.zig");
+const types = @import("types.zig");
+const Entry = types.Entry;
+const EntryKind = types.EntryKind;
+const Index = types.Index;
+const NodeId = types.NodeId;
+const Term = types.Term;
+
+pub const HardState = struct {
+    term: Term = 0,
+    voted_for: ?NodeId = null,
+};
+
+pub const Loaded = struct {
+    gpa: std.mem.Allocator,
+    hard_state: HardState = .{},
+    entries: []Entry = &.{},
+
+    pub fn deinit(self: *Loaded) void {
+        for (self.entries) |*e| e.deinit(self.gpa);
+        if (self.entries.len > 0) self.gpa.free(self.entries);
+        self.entries = &.{};
+    }
+};
+
+fn crc32(bytes: []const u8) u32 {
+    return std.hash.Crc32.hash(bytes);
+}
+
+// ------------------------- 内存存储 -------------------------
+
+pub const MemoryStore = struct {
+    gpa: std.mem.Allocator,
+    hard_state: HardState = .{},
+    entries: std.ArrayList(Entry) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator) !*MemoryStore {
+        const self = try gpa.create(MemoryStore);
+        self.* = .{ .gpa = gpa };
+        return self;
+    }
+
+    pub fn deinit(self: *MemoryStore) void {
+        for (self.entries.items) |*e| e.deinit(self.gpa);
+        self.entries.deinit(self.gpa);
+        self.gpa.destroy(self);
+    }
+
+    pub fn saveHardState(self: *MemoryStore, hs: HardState) !void {
+        self.hard_state = hs;
+    }
+
+    pub fn appendEntries(self: *MemoryStore, entries: []const Entry) !void {
+        for (entries) |e| {
+            try self.entries.append(self.gpa, try e.clone(self.gpa));
+        }
+    }
+
+    pub fn truncateFrom(self: *MemoryStore, from: Index) !void {
+        while (self.entries.items.len > 0) {
+            const last = self.entries.items[self.entries.items.len - 1];
+            if (last.index < from) break;
+            var e = self.entries.pop().?;
+            e.deinit(self.gpa);
+        }
+    }
+
+    // 测试辅助：模拟直接从 store 恢复
+    pub fn load(self: *MemoryStore, gpa: std.mem.Allocator) !Loaded {
+        const entries = try gpa.alloc(Entry, self.entries.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (entries[0..built]) |*e| e.deinit(gpa);
+            gpa.free(entries);
+        }
+        for (self.entries.items, 0..) |e, i| {
+            entries[i] = try e.clone(gpa);
+            built = i + 1;
+        }
+        return .{ .gpa = gpa, .hard_state = self.hard_state, .entries = entries };
+    }
+};
+
+// ------------------------- 文件存储 -------------------------
+
+const meta_magic = "SXM1";
+const meta_size = 20;
+
+const wal_op_append: u8 = 1;
+const wal_op_truncate: u8 = 2;
+
+pub const FileStore = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    meta_path: []const u8,
+    wal_path: []const u8,
+    wal_file: std.Io.File,
+    /// 下一条 WAL 记录的写入位置（0.17 的 File 没有 seek，一律用位置写）
+    wal_offset: u64,
+
+    pub fn open(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !*FileStore {
+        const self = try gpa.create(FileStore);
+        errdefer gpa.destroy(self);
+
+        // 目录创建复用 zzig.fsio.makePath（不走 statx，旧内核对 Linux 友好）
+        zzig.fsio.makePath(io, dir_path) catch |e| {
+            log.err("打开存储失败：创建数据目录 {s} 出错：{s}", .{ dir_path, @errorName(e) });
+            return e;
+        };
+
+        const meta_path = try std.fs.path.join(gpa, &.{ dir_path, "meta" });
+        errdefer gpa.free(meta_path);
+        const wal_path = try std.fs.path.join(gpa, &.{ dir_path, "log.wal" });
+        errdefer gpa.free(wal_path);
+
+        const wal_file = std.Io.Dir.cwd().createFile(io, wal_path, .{ .truncate = false, .read = true }) catch |e| {
+            log.err("打开存储失败：打开 WAL 文件 {s} 出错：{s}", .{ wal_path, @errorName(e) });
+            return e;
+        };
+        errdefer wal_file.close(io);
+        const wal_offset = wal_file.length(io) catch |e| {
+            log.err("打开存储失败：读取 WAL 文件 {s} 长度出错：{s}", .{ wal_path, @errorName(e) });
+            return e;
+        };
+
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .meta_path = meta_path,
+            .wal_path = wal_path,
+            .wal_file = wal_file,
+            .wal_offset = wal_offset,
+        };
+        return self;
+    }
+
+    pub fn close(self: *FileStore) void {
+        self.wal_file.close(self.io);
+        self.gpa.free(self.meta_path);
+        self.gpa.free(self.wal_path);
+        self.gpa.destroy(self);
+    }
+
+    pub fn saveHardState(self: *FileStore, hs: HardState) !void {
+        var buf: [meta_size]u8 = undefined;
+        @memcpy(buf[0..4], meta_magic);
+        std.mem.writeInt(u64, buf[4..12], hs.term, .little);
+        std.mem.writeInt(u32, buf[12..16], hs.voted_for orelse 0, .little);
+        std.mem.writeInt(u32, buf[16..20], crc32(buf[0..16]), .little);
+
+        // 原子写 + fsync 复用 zzig.fsio.writeFileDurable（写 tmp → sync → 替换）
+        zzig.fsio.writeFileDurable(self.io, self.gpa, self.meta_path, &buf) catch |e| {
+            log.err("持久化 Raft 硬状态失败：写 {s} 出错：{s}（term={d} voted_for={?d}）", .{
+                self.meta_path, @errorName(e), hs.term, hs.voted_for,
+            });
+            return e;
+        };
+    }
+
+    pub fn appendEntries(self: *FileStore, entries: []const Entry) !void {
+        if (entries.len == 0) return;
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.gpa);
+        try payload.append(self.gpa, wal_op_append);
+        try appendU32(&payload, self.gpa, @intCast(entries.len));
+        for (entries) |e| {
+            try appendU64(&payload, self.gpa, e.index);
+            try appendU64(&payload, self.gpa, e.term);
+            try payload.append(self.gpa, @backingInt(e.kind));
+            try appendU32(&payload, self.gpa, @intCast(e.data.len));
+            try payload.appendSlice(self.gpa, e.data);
+        }
+        try self.writeRecord(payload.items, true);
+    }
+
+    pub fn truncateFrom(self: *FileStore, from: Index) !void {
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(self.gpa);
+        try payload.append(self.gpa, wal_op_truncate);
+        try appendU64(&payload, self.gpa, from);
+        try self.writeRecord(payload.items, true);
+    }
+
+    fn writeRecord(self: *FileStore, payload: []const u8, sync: bool) !void {
+        var header: [8]u8 = undefined;
+        std.mem.writeInt(u32, header[0..4], @intCast(payload.len), .little);
+        std.mem.writeInt(u32, header[4..8], crc32(payload), .little);
+        const record_len = header.len + payload.len;
+
+        self.wal_file.writePositionalAll(self.io, &header, self.wal_offset) catch |e| {
+            log.err("写 WAL 失败：{s} offset={d} 写记录头出错：{s}", .{ self.wal_path, self.wal_offset, @errorName(e) });
+            return e;
+        };
+        self.wal_file.writePositionalAll(self.io, payload, self.wal_offset + header.len) catch |e| {
+            log.err("写 WAL 失败：{s} offset={d} 写负载 {d} 字节出错：{s}", .{ self.wal_path, self.wal_offset + header.len, payload.len, @errorName(e) });
+            return e;
+        };
+        self.wal_offset += record_len;
+        if (sync) {
+            self.wal_file.sync(self.io) catch |e| {
+                log.err("WAL 落盘失败：{s} offset={d} fsync 出错：{s}", .{ self.wal_path, self.wal_offset, @errorName(e) });
+                return e;
+            };
+        }
+    }
+
+    /// 读取并重放 WAL + meta；尾部撕裂/CRC 错误处停止（容忍未完成写）
+    pub fn load(self: *FileStore, gpa: std.mem.Allocator) !Loaded {
+        var loaded: Loaded = .{ .gpa = gpa };
+
+        // 1) meta（文件读复用 zzig.fsio.readFileAlloc）
+        if (zzig.fsio.readFileAlloc(self.io, gpa, self.meta_path, meta_size)) |mbuf| {
+            defer gpa.free(mbuf);
+            if (mbuf.len == meta_size and std.mem.eql(u8, mbuf[0..4], meta_magic)) {
+                const expect = std.mem.readInt(u32, mbuf[16..20], .little);
+                if (expect == crc32(mbuf[0..16])) {
+                    loaded.hard_state.term = std.mem.readInt(u64, mbuf[4..12], .little);
+                    const vf = std.mem.readInt(u32, mbuf[12..16], .little);
+                    loaded.hard_state.voted_for = if (vf == 0) null else vf;
+                } else {
+                    log.warn("加载 Raft meta 失败：{s} CRC 校验不通过（按首次启动处理）", .{self.meta_path});
+                }
+            }
+        } else |e| switch (e) {
+            error.FileNotFound => {},
+            else => {
+                log.err("加载 Raft meta 失败：读 {s} 出错：{s}", .{ self.meta_path, @errorName(e) });
+                return e;
+            },
+        }
+
+        // 2) WAL
+        const raw = zzig.fsio.readFileAlloc(self.io, gpa, self.wal_path, 1 << 30) catch |e| switch (e) {
+            error.FileNotFound => return loaded,
+            else => {
+                log.err("加载 WAL 失败：读 {s} 出错：{s}", .{ self.wal_path, @errorName(e) });
+                return e;
+            },
+        };
+        defer gpa.free(raw);
+        if (raw.len == 0) return loaded;
+
+        var entries: std.ArrayList(Entry) = .empty;
+        errdefer {
+            for (entries.items) |*e| e.deinit(gpa);
+            entries.deinit(gpa);
+        }
+
+        var pos: usize = 0;
+        while (pos + 8 <= raw.len) {
+            const len = std.mem.readInt(u32, raw[pos..][0..4], .little);
+            const crc = std.mem.readInt(u32, raw[pos + 4 ..][0..4], .little);
+            if (pos + 8 + len > raw.len) {
+                log.warn("重放 WAL 停止：{s} offset={d} 记录声明 {d} 字节但文件仅剩 {d} 字节（撕裂写）", .{ self.wal_path, pos, len, raw.len - pos - 8 });
+                break; // 撕裂尾
+            }
+            const payload = raw[pos + 8 .. pos + 8 + len];
+            if (crc32(payload) != crc) {
+                log.warn("重放 WAL 停止：{s} offset={d} 记录 {d} 字节 CRC 校验失败（损坏或撕裂写）", .{ self.wal_path, pos, len });
+                break; // 损坏，停止
+            }
+            pos += 8 + len;
+            if (payload.len == 0) continue;
+
+            const op = payload[0];
+            var cur: usize = 1;
+            if (op == wal_op_append) {
+                if (cur + 4 > payload.len) break;
+                const count = std.mem.readInt(u32, payload[cur..][0..4], .little);
+                cur += 4;
+                var i: u32 = 0;
+                while (i < count) : (i += 1) {
+                    if (cur + 20 > payload.len) break;
+                    const idx = std.mem.readInt(u64, payload[cur..][0..8], .little);
+                    const term = std.mem.readInt(u64, payload[cur + 8 ..][0..8], .little);
+                    const kind_raw = payload[cur + 16];
+                    const kind = std.enums.fromInt(EntryKind, kind_raw) orelse return error.CorruptWal;
+                    const dlen = std.mem.readInt(u32, payload[cur + 17 ..][0..4], .little);
+                    cur += 21;
+                    if (cur + dlen > payload.len) break;
+                    const d = try gpa.dupe(u8, payload[cur .. cur + dlen]);
+                    cur += dlen;
+                    try entries.append(gpa, .{ .index = idx, .term = term, .kind = kind, .data = d });
+                }
+            } else if (op == wal_op_truncate) {
+                if (cur + 8 > payload.len) break;
+                const from = std.mem.readInt(u64, payload[cur..][0..8], .little);
+                while (entries.items.len > 0) {
+                    const last = entries.items[entries.items.len - 1];
+                    if (last.index < from) break;
+                    var e = entries.pop().?;
+                    e.deinit(gpa);
+                }
+            }
+        }
+
+        loaded.entries = try entries.toOwnedSlice(gpa);
+        return loaded;
+    }
+};
+
+fn appendU32(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: u32) !void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, v, .little);
+    try list.appendSlice(gpa, &buf);
+}
+
+fn appendU64(list: *std.ArrayList(u8), gpa: std.mem.Allocator, v: u64) !void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, v, .little);
+    try list.appendSlice(gpa, &buf);
+}
+
+// ------------------------- 统一句柄 -------------------------
+
+pub const Store = union(enum) {
+    memory: *MemoryStore,
+    file: *FileStore,
+
+    pub fn saveHardState(self: Store, hs: HardState) !void {
+        switch (self) {
+            .memory => |m| try m.saveHardState(hs),
+            .file => |f| try f.saveHardState(hs),
+        }
+    }
+
+    pub fn appendEntries(self: Store, entries: []const Entry) !void {
+        switch (self) {
+            .memory => |m| try m.appendEntries(entries),
+            .file => |f| try f.appendEntries(entries),
+        }
+    }
+
+    pub fn truncateFrom(self: Store, from: Index) !void {
+        switch (self) {
+            .memory => |m| try m.truncateFrom(from),
+            .file => |f| try f.truncateFrom(from),
+        }
+    }
+
+    pub fn load(self: Store, gpa: std.mem.Allocator) !Loaded {
+        switch (self) {
+            .memory => |m| return m.load(gpa),
+            .file => |f| return f.load(gpa),
+        }
+    }
+};
+
+// ------------------------- 测试 -------------------------
+
+test "内存存储：加载与重启一致性" {
+    const gpa = std.testing.allocator;
+    const ms = try MemoryStore.init(gpa);
+    defer ms.deinit();
+    const store: Store = .{ .memory = ms };
+
+    try store.saveHardState(.{ .term = 5, .voted_for = 2 });
+    const e1 = Entry{ .index = 1, .term = 5, .data = try gpa.dupe(u8, "a") };
+    const e2 = Entry{ .index = 2, .term = 5 };
+    try store.appendEntries(&.{ e1, e2 });
+    var owned = [_]Entry{ e1, e2 };
+    for (&owned) |*e| e.deinit(gpa);
+
+    var loaded = try store.load(gpa);
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(Term, 5), loaded.hard_state.term);
+    try std.testing.expectEqual(@as(?NodeId, 2), loaded.hard_state.voted_for);
+    try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
+    try std.testing.expectEqualStrings("a", loaded.entries[0].data);
+
+    // 截断
+    try store.truncateFrom(2);
+    var loaded2 = try store.load(gpa);
+    defer loaded2.deinit();
+    try std.testing.expectEqual(@as(usize, 1), loaded2.entries.len);
+}
+
+test "文件存储：写入后重开文件恢复（含截断）" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sxengine-filestore-test";
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    }
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    {
+        const fs = try FileStore.open(gpa, io, dir);
+        defer fs.close();
+        const store: Store = .{ .file = fs };
+        try store.saveHardState(.{ .term = 7, .voted_for = 3 });
+        const e1 = Entry{ .index = 1, .term = 7, .kind = .command, .data = try gpa.dupe(u8, "row-1") };
+        const e2 = Entry{ .index = 2, .term = 7, .kind = .noop };
+        try store.appendEntries(&.{ e1, e2 });
+        var owned = [_]Entry{ e1, e2 };
+        for (&owned) |*e| e.deinit(gpa);
+        try store.truncateFrom(2);
+        const e3 = Entry{ .index = 2, .term = 8, .kind = .command, .data = try gpa.dupe(u8, "row-2") };
+        try store.appendEntries(&.{e3});
+        var o3 = [_]Entry{e3};
+        for (&o3) |*e| e.deinit(gpa);
+    }
+
+    // 重新打开（模拟重启）
+    {
+        const fs = try FileStore.open(gpa, io, dir);
+        defer fs.close();
+        const store: Store = .{ .file = fs };
+        var loaded = try store.load(gpa);
+        defer loaded.deinit();
+        try std.testing.expectEqual(@as(Term, 7), loaded.hard_state.term);
+        try std.testing.expectEqual(@as(?NodeId, 3), loaded.hard_state.voted_for);
+        try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
+        try std.testing.expectEqualStrings("row-1", loaded.entries[0].data);
+        try std.testing.expectEqual(@as(Term, 8), loaded.entries[1].term);
+        try std.testing.expectEqualStrings("row-2", loaded.entries[1].data);
+    }
+}

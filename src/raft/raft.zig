@@ -1,0 +1,557 @@
+//! Raft 核心：纯状态机。
+//!
+//! - 输入：`tick(now_ms)` / `propose(data)` / `step(msg, now_ms)`
+//! - 输出：`outbox` 里待发的消息（`takeOutbox`），已提交条目由 `applyPending` 交给状态机
+//! - 不做任何 I/O、不建线程；持久化通过 `Store` 同步落盘（先落盘再回包，保证 Raft 安全性）
+//!
+//! 线程约定：调用方保证同一时刻只有一个线程调用本对象的非 const 方法。
+
+const std = @import("std");
+const types = @import("types.zig");
+const log_mod = @import("log.zig");
+const storage = @import("storage.zig");
+const log = @import("../log_tag.zig");
+
+pub const NodeId = types.NodeId;
+pub const Term = types.Term;
+pub const Index = types.Index;
+pub const Entry = types.Entry;
+pub const Message = types.Message;
+
+pub const Role = enum {
+    follower,
+    candidate,
+    leader,
+
+    pub fn name(self: Role) []const u8 {
+        return switch (self) {
+            .follower => "follower",
+            .candidate => "candidate",
+            .leader => "leader",
+        };
+    }
+};
+
+pub const Config = struct {
+    id: NodeId,
+    /// 组内全部成员（含自身），升序
+    peers: []const NodeId,
+    election_timeout_min_ms: u64 = 300,
+    election_timeout_max_ms: u64 = 600,
+    heartbeat_interval_ms: u64 = 80,
+    seed: u64 = 0x9E3779B97F4A7C15,
+};
+
+pub const Error = error{
+    NotLeader,
+    NotMember,
+    OutOfMemory,
+};
+
+pub const Raft = struct {
+    gpa: std.mem.Allocator,
+    id: NodeId,
+    /// 组内成员（owned，含自身）
+    peers: []NodeId,
+    cfg: Config,
+    store: storage.Store,
+
+    role: Role = .follower,
+    term: Term = 0,
+    voted_for: ?NodeId = null,
+    leader_id: ?NodeId = null,
+
+    log: log_mod.Log,
+    commit_index: Index = 0,
+    last_applied: Index = 0,
+
+    // ---- 计时（毫秒） ----
+    now_ms: u64 = 0,
+    election_deadline_ms: u64 = 0,
+    last_heartbeat_ms: u64 = 0,
+
+    // ---- 候选人状态 ----
+    votes_granted: usize = 0,
+    /// 每个 peer 是否已回包投票（防重复计票），与 peers 对齐
+    vote_replied: []bool,
+
+    // ---- 领导人状态（与 peers 对齐） ----
+    next_index: []Index,
+    match_index: []Index,
+
+    rng: std.Random.Xoshiro256,
+    outbox: std.ArrayList(Message) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator, cfg: Config, store: storage.Store, now_ms: u64) !*Raft {
+        var found = false;
+        for (cfg.peers) |p| {
+            if (p == cfg.id) found = true;
+        }
+        if (!found) return error.NotMember;
+
+        const self = try gpa.create(Raft);
+        errdefer gpa.destroy(self);
+
+        const peers = try gpa.dupe(NodeId, cfg.peers);
+        errdefer gpa.free(peers);
+
+        const vote_replied = try gpa.alloc(bool, peers.len);
+        errdefer gpa.free(vote_replied);
+        @memset(vote_replied, false);
+
+        const next_index = try gpa.alloc(Index, peers.len);
+        errdefer gpa.free(next_index);
+        @memset(next_index, 1);
+
+        const match_index = try gpa.alloc(Index, peers.len);
+        errdefer gpa.free(match_index);
+        @memset(match_index, 0);
+
+        self.* = .{
+            .gpa = gpa,
+            .id = cfg.id,
+            .peers = peers,
+            .cfg = cfg,
+            .store = store,
+            .log = log_mod.Log.init(gpa),
+            .vote_replied = vote_replied,
+            .next_index = next_index,
+            .match_index = match_index,
+            .rng = std.Random.Xoshiro256.init(cfg.seed ^ (@as(u64, cfg.id) *% 0x9E3779B97F4A7C15)),
+            .now_ms = now_ms,
+        };
+        errdefer self.log.deinit();
+
+        // 从存储恢复硬状态与日志
+        var loaded = try store.load(gpa);
+        defer loaded.deinit();
+        self.term = loaded.hard_state.term;
+        self.voted_for = loaded.hard_state.voted_for;
+        for (loaded.entries) |e| {
+            if (e.index != self.log.lastIndex() + 1) {
+                log.err("恢复 Raft 日志失败：node={d} 存储条目索引不连续（期望 {d}，实际 {d}）", .{
+                    self.id, self.log.lastIndex() + 1, e.index,
+                });
+                return error.CorruptLog;
+            }
+            try self.log.append(try e.clone(gpa));
+        }
+
+        self.resetElectionDeadline(now_ms);
+        return self;
+    }
+
+    pub fn deinit(self: *Raft) void {
+        for (self.outbox.items) |*m| m.deinit(self.gpa);
+        self.outbox.deinit(self.gpa);
+        self.log.deinit();
+        self.gpa.free(self.vote_replied);
+        self.gpa.free(self.next_index);
+        self.gpa.free(self.match_index);
+        self.gpa.free(self.peers);
+        self.gpa.destroy(self);
+    }
+
+    // ------------------------- 基础查询 -------------------------
+
+    pub fn majority(self: *const Raft) usize {
+        return self.peers.len / 2 + 1;
+    }
+
+    pub fn isLeader(self: *const Raft) bool {
+        return self.role == .leader;
+    }
+
+    pub fn lastIndex(self: *const Raft) Index {
+        return self.log.lastIndex();
+    }
+
+    pub fn peerPos(self: *const Raft, id: NodeId) ?usize {
+        for (self.peers, 0..) |p, i| {
+            if (p == id) return i;
+        }
+        return null;
+    }
+
+    fn resetElectionDeadline(self: *Raft, now_ms: u64) void {
+        const min = self.cfg.election_timeout_min_ms;
+        const max = self.cfg.election_timeout_max_ms;
+        const span: u64 = if (max > min) max - min else 1;
+        const timeout = min + self.rng.random().uintLessThan(u64, span);
+        self.election_deadline_ms = now_ms + timeout;
+    }
+
+    // ------------------------- 定时驱动 -------------------------
+
+    pub fn tick(self: *Raft, now_ms: u64) !void {
+        self.now_ms = now_ms;
+        switch (self.role) {
+            .follower, .candidate => {
+                if (now_ms >= self.election_deadline_ms) try self.startElection(now_ms);
+            },
+            .leader => {
+                if (now_ms >= self.last_heartbeat_ms + self.cfg.heartbeat_interval_ms) {
+                    self.last_heartbeat_ms = now_ms;
+                    try self.broadcastAppend();
+                }
+            },
+        }
+    }
+
+    fn startElection(self: *Raft, now_ms: u64) !void {
+        self.role = .candidate;
+        self.term += 1;
+        self.voted_for = self.id;
+        self.leader_id = null;
+        self.votes_granted = 1;
+        @memset(self.vote_replied, false);
+        self.resetElectionDeadline(now_ms);
+        try self.store.saveHardState(.{ .term = self.term, .voted_for = self.voted_for });
+
+        if (self.votes_granted >= self.majority()) {
+            try self.becomeLeader(now_ms);
+            return;
+        }
+
+        const last_index = self.log.lastIndex();
+        const last_term = self.log.lastTerm();
+        for (self.peers) |p| {
+            if (p == self.id) continue;
+            try self.outbox.append(self.gpa, .{
+                .from = self.id,
+                .to = p,
+                .term = self.term,
+                .payload = .{ .request_vote = .{ .last_log_index = last_index, .last_log_term = last_term } },
+            });
+        }
+    }
+
+    fn becomeLeader(self: *Raft, now_ms: u64) !void {
+        self.role = .leader;
+        self.leader_id = self.id;
+        self.last_heartbeat_ms = now_ms;
+
+        const next = self.log.lastIndex() + 1;
+        @memset(self.next_index, next);
+        @memset(self.match_index, 0);
+
+        // 追加 noop：把此前任期的条目「带出来」提交（Raft §5.4.2）
+        const entry = Entry{ .index = self.log.lastIndex() + 1, .term = self.term, .kind = .noop };
+        try self.log.append(entry);
+        try self.store.appendEntries(&.{entry});
+
+        try self.broadcastAppend();
+    }
+
+    fn becomeFollower(self: *Raft, new_term: Term, leader: ?NodeId, now_ms: u64) !void {
+        const term_changed = new_term != self.term;
+        self.role = .follower;
+        self.term = new_term;
+        if (term_changed) self.voted_for = null;
+        self.leader_id = leader;
+        self.votes_granted = 0;
+        self.resetElectionDeadline(now_ms);
+        if (term_changed) {
+            try self.store.saveHardState(.{ .term = self.term, .voted_for = self.voted_for });
+        }
+    }
+
+    // ------------------------- 写入 -------------------------
+
+    /// 领导人追加一条客户端命令。返回分配到的日志索引（尚未提交）。
+    pub fn propose(self: *Raft, data: []const u8) !Index {
+        if (self.role != .leader) return error.NotLeader;
+        const idx = self.log.lastIndex() + 1;
+        const entry = Entry{
+            .index = idx,
+            .term = self.term,
+            .kind = .command,
+            .data = if (data.len == 0) &.{} else try self.gpa.dupe(u8, data),
+        };
+        self.log.append(entry) catch |e| {
+            var tmp = entry;
+            tmp.deinit(self.gpa);
+            return e;
+        };
+        try self.store.appendEntries(&.{entry});
+        try self.broadcastAppend();
+        // 单节点集群自己有 1/1 票，追加即可提交；多节点此处无副作用
+        try self.maybeAdvanceCommit();
+        return idx;
+    }
+
+    /// 逐条把已提交条目交给状态机；回调返回错误时停在当前条目（下次重试）
+    pub fn applyPending(self: *Raft, ctx: anytype, comptime callback: anytype) !void {
+        while (self.last_applied < self.commit_index) {
+            const idx = self.last_applied + 1;
+            const e = self.log.at(idx) orelse {
+                // 已被快照压缩：视为已应用
+                self.last_applied = idx;
+                continue;
+            };
+            try callback(ctx, e);
+            self.last_applied = idx;
+        }
+    }
+
+    // ------------------------- 复制 -------------------------
+
+    fn broadcastAppend(self: *Raft) !void {
+        for (self.peers) |p| {
+            if (p == self.id) continue;
+            try self.sendAppend(p);
+        }
+    }
+
+    fn sendAppend(self: *Raft, to: NodeId) !void {
+        const i = self.peerPos(to) orelse return;
+        var next = self.next_index[i];
+        if (next < 1) next = 1;
+        if (next < self.log.firstIndex()) next = self.log.firstIndex();
+        const prev_index: Index = next - 1;
+        const prev_term: Term = self.log.termAt(prev_index) orelse 0;
+
+        const src = self.log.sliceFrom(next, max_batch_entries);
+        const entries = try self.gpa.alloc(Entry, src.len);
+        errdefer self.gpa.free(entries);
+        var built: usize = 0;
+        errdefer for (entries[0..built]) |*e| e.deinit(self.gpa);
+        for (src, 0..) |e, k| {
+            entries[k] = try e.clone(self.gpa);
+            built = k + 1;
+        }
+
+        try self.outbox.append(self.gpa, .{
+            .from = self.id,
+            .to = to,
+            .term = self.term,
+            .payload = .{ .append_entries = .{
+                .prev_log_index = prev_index,
+                .prev_log_term = prev_term,
+                .leader_commit = self.commit_index,
+                .entries = entries,
+            } },
+        });
+    }
+
+    const max_batch_entries: usize = 512;
+
+    // ------------------------- 收消息 -------------------------
+
+    pub fn step(self: *Raft, msg: Message, now_ms: u64) !void {
+        self.now_ms = now_ms;
+
+        // 任期更大：无条件转为 follower 并持久化
+        if (msg.term > self.term) {
+            try self.becomeFollower(msg.term, null, now_ms);
+        }
+
+        switch (msg.payload) {
+            .request_vote => try self.handleRequestVote(msg, now_ms),
+            .request_vote_reply => try self.handleRequestVoteReply(msg, now_ms),
+            .append_entries => try self.handleAppendEntries(msg, now_ms),
+            .append_entries_reply => try self.handleAppendEntriesReply(msg),
+        }
+    }
+
+    fn isUpToDate(self: *const Raft, cand_last_index: Index, cand_last_term: Term) bool {
+        const my_last_term = self.log.lastTerm();
+        if (cand_last_term != my_last_term) return cand_last_term > my_last_term;
+        return cand_last_index >= self.log.lastIndex();
+    }
+
+    fn handleRequestVote(self: *Raft, msg: Message, now_ms: u64) !void {
+        const req = msg.payload.request_vote;
+        var granted = false;
+
+        if (msg.term == self.term) {
+            const can_vote = (self.voted_for == null or self.voted_for.? == msg.from);
+            if (can_vote and self.isUpToDate(req.last_log_index, req.last_log_term)) {
+                granted = true;
+                self.voted_for = msg.from;
+                // 仅在真的授予选票时重置计时，避免被无效拉票拖住选主
+                self.resetElectionDeadline(now_ms);
+                try self.store.saveHardState(.{ .term = self.term, .voted_for = self.voted_for });
+            }
+        }
+
+        try self.outbox.append(self.gpa, .{
+            .from = self.id,
+            .to = msg.from,
+            .term = self.term,
+            .payload = .{ .request_vote_reply = .{ .granted = granted } },
+        });
+    }
+
+    fn handleRequestVoteReply(self: *Raft, msg: Message, now_ms: u64) !void {
+        if (self.role != .candidate) return;
+        if (msg.term != self.term) return;
+        const reply = msg.payload.request_vote_reply;
+        if (!reply.granted) return;
+
+        const i = self.peerPos(msg.from) orelse return;
+        if (self.vote_replied[i]) return;
+        self.vote_replied[i] = true;
+        self.votes_granted += 1;
+
+        if (self.votes_granted >= self.majority()) {
+            try self.becomeLeader(now_ms);
+        }
+    }
+
+    fn sendAppendReply(
+        self: *Raft,
+        to: NodeId,
+        success: bool,
+        match_index: Index,
+        conflict_index: Index,
+        conflict_term: Term,
+    ) !void {
+        try self.outbox.append(self.gpa, .{
+            .from = self.id,
+            .to = to,
+            .term = self.term,
+            .payload = .{ .append_entries_reply = .{
+                .success = success,
+                .match_index = match_index,
+                .conflict_index = conflict_index,
+                .conflict_term = conflict_term,
+            } },
+        });
+    }
+
+    fn handleAppendEntries(self: *Raft, msg: Message, now_ms: u64) !void {
+        const req = msg.payload.append_entries;
+
+        // 旧任期的 leader：拒绝并回带自己的任期，让对端下台
+        if (msg.term < self.term) {
+            try self.sendAppendReply(msg.from, false, 0, 0, 0);
+            return;
+        }
+
+        // 合法 leader（term >= self.term，且 step 已处理 > 的情况）
+        self.role = .follower;
+        self.leader_id = msg.from;
+        self.resetElectionDeadline(now_ms);
+
+        const prev_index = req.prev_log_index;
+        const prev_term = req.prev_log_term;
+
+        if (prev_index > self.log.lastIndex()) {
+            try self.sendAppendReply(msg.from, false, 0, self.log.lastIndex() + 1, 0);
+            return;
+        }
+        if (prev_index < self.log.snapshot_index) {
+            // 快照之前的日志无法比对：保守拒绝，让 leader 从快照后重发
+            try self.sendAppendReply(msg.from, false, 0, self.log.snapshot_index + 1, 0);
+            return;
+        }
+        const local_term = self.log.termAt(prev_index) orelse 0;
+        if (local_term != prev_term) {
+            // 冲突：回传该任期的起始索引，leader 可一步跳到冲突任期之前
+            var conflict_index = prev_index;
+            while (conflict_index > self.log.firstIndex() and
+                (self.log.termAt(conflict_index - 1) orelse 0) == local_term)
+            {
+                conflict_index -= 1;
+            }
+            try self.sendAppendReply(msg.from, false, 0, conflict_index, local_term);
+            return;
+        }
+
+        // 追加 / 覆盖冲突条目
+        var appended_from: ?Index = null;
+        var appended_count: usize = 0;
+        var truncated_to: ?Index = null;
+
+        for (req.entries) |src| {
+            if (self.log.termAt(src.index)) |t| {
+                if (t == src.term) continue; // 已有相同条目
+            }
+            if (truncated_to == null) {
+                truncated_to = src.index;
+                self.log.truncateFrom(src.index);
+            }
+            if (src.index != self.log.lastIndex() + 1) break; // 空洞（不应出现）
+            const copy = try src.clone(self.gpa);
+            self.log.append(copy) catch |e| {
+                var tmp = copy;
+                tmp.deinit(self.gpa);
+                return e;
+            };
+            if (appended_from == null) appended_from = src.index;
+            appended_count += 1;
+        }
+
+        // 先落盘再回包
+        if (truncated_to) |from_i| try self.store.truncateFrom(from_i);
+        if (appended_from) |from_i| {
+            try self.store.appendEntries(self.log.sliceFrom(from_i, appended_count));
+        }
+
+        const verified_index: Index = prev_index + @as(Index, @intCast(req.entries.len));
+        if (req.leader_commit > self.commit_index) {
+            self.commit_index = @min(req.leader_commit, @min(verified_index, self.log.lastIndex()));
+        }
+
+        try self.sendAppendReply(msg.from, true, verified_index, 0, 0);
+    }
+
+    fn handleAppendEntriesReply(self: *Raft, msg: Message) !void {
+        if (self.role != .leader) return;
+        if (msg.term != self.term) return;
+        const i = self.peerPos(msg.from) orelse return;
+        const reply = msg.payload.append_entries_reply;
+
+        if (reply.success) {
+            if (reply.match_index > self.match_index[i]) {
+                self.match_index[i] = reply.match_index;
+                self.next_index[i] = reply.match_index + 1;
+            }
+            try self.maybeAdvanceCommit();
+            // 还有没发的日志：继续发（pipeline）
+            if (self.next_index[i] <= self.log.lastIndex()) {
+                try self.sendAppend(msg.from);
+            }
+        } else {
+            var next: Index = if (reply.conflict_index > 0) reply.conflict_index else 1;
+            if (next >= self.next_index[i]) {
+                next = if (self.next_index[i] > 1) self.next_index[i] - 1 else 1;
+            }
+            self.next_index[i] = next;
+            try self.sendAppend(msg.from);
+        }
+    }
+
+    fn maybeAdvanceCommit(self: *Raft) !void {
+        var n = self.log.lastIndex();
+        while (n > self.commit_index) : (n -= 1) {
+            const t = self.log.termAt(n) orelse continue;
+            if (t != self.term) continue; // 只能直接提交当前任期的条目
+
+            var count: usize = 0;
+            for (self.peers, 0..) |p, i| {
+                const m: Index = if (p == self.id) self.log.lastIndex() else self.match_index[i];
+                if (m >= n) count += 1;
+            }
+            if (count >= self.majority()) {
+                self.commit_index = n;
+                // 广播一次，让 follower 尽快把 commit_index 抬上来
+                try self.broadcastAppend();
+                return;
+            }
+        }
+    }
+
+    // ------------------------- 出箱 -------------------------
+
+    /// 取走 outbox 容器（所有权交给调用方：消息可整体搬走，容器用 `outbox.deinit(gpa)` 释放）
+    ///
+    /// ★ 0.17 的 `std.ArrayList` 把 capacity 与 items 分开存，不能只 return `outbox.items`
+    ///   再 `gpa.free(msgs)`（长度与分配长度不等会直接 panic）。
+    pub fn takeOutbox(self: *Raft) std.ArrayList(Message) {
+        const out = self.outbox;
+        self.outbox = .empty;
+        return out;
+    }
+};
