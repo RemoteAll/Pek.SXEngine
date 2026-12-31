@@ -126,6 +126,8 @@ pub const FileStore = struct {
     wal_offset: u64,
     /// WAL 记录组装缓冲（复用，避免每个批都重新增长/缺页——实测 800KB 批量下有明显开销）
     rec_buf: std.ArrayList(u8) = .empty,
+    /// 是否有已写入但尚未 fsync 的数据（时间窗组提交：后台线程只刷脏的）
+    wal_dirty: std.atomic.Value(bool) = .init(false),
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !*FileStore {
         const self = try gpa.create(FileStore);
@@ -202,6 +204,7 @@ pub const FileStore = struct {
             log.err("WAL 落盘失败：{s} offset={d} fsync 出错：{s}", .{ self.wal_path, self.wal_offset, @errorName(e) });
             return e;
         };
+        self.wal_dirty.store(false, .release);
     }
 
     fn appendEntriesImpl(self: *FileStore, entries: []const Entry, sync: bool) !void {
@@ -246,7 +249,11 @@ pub const FileStore = struct {
             return e;
         };
         self.wal_offset += buf.len;
-        if (sync) try self.syncWal();
+        if (sync) {
+            try self.syncWal();
+        } else {
+            self.wal_dirty.store(true, .release);
+        }
     }
 
     /// 读取并重放 WAL + meta；尾部撕裂/CRC 错误处停止（容忍未完成写）

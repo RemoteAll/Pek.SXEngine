@@ -67,6 +67,8 @@ pub const Raft = struct {
     /// 本地日志已确认落盘（fsync）到的最大索引（领导人在 maybeAdvanceCommit 里用它当“自己那票”）
     /// 没落盘前不能把本地条目当作已复制 —— 组提交时多个 propose 共享一次 fsync
     durable_index: Index = 0,
+    /// true = 每条日志都 fsync（严格持久）；false = 只写不 fsync（时间窗组提交，对齐 TDengine 默认 walLevel）
+    wal_fsync: bool = true,
 
     // ---- 计时（毫秒） ----
     now_ms: u64 = 0,
@@ -81,11 +83,13 @@ pub const Raft = struct {
     // ---- 领导人状态（与 peers 对齐） ----
     next_index: []Index,
     match_index: []Index,
-    /// 复制流水线（窗口 1）：每个对端同时只允许一条 AppendEntries 在飞。
-    /// 回包到达时清掉标志并续发剩余条目 —— 否则每次 propose / 提交 / 心跳都会重发同一批未确认条目，
-    /// 实测（3 副本 batch=5000）同一批 80KB 条目会被重复发 8 份以上。
-    inflight: []bool,
+    /// 复制流水线：每个对端「已发出但未确认」的 AppendEntries 条数（上限 max_inflight）
+    inflight: []usize,
+    /// 对端最近一次发送时间（ms）：超过 2×心跳未回包就回滚 send_next 重发（兑底丢包/对端挂）
     inflight_ms: []u64,
+    /// 已发到哪个索引（乐观推进）。与 next_index（已确认位置）分开，
+    /// 否则每次 propose / 提交 / 心跳都会把整段未确认后缀重新发一遍（实测重复 8 份以上）
+    send_next: []Index,
 
     rng: std.Random.Xoshiro256,
     outbox: std.ArrayList(Message) = .empty,
@@ -115,13 +119,17 @@ pub const Raft = struct {
         errdefer gpa.free(match_index);
         @memset(match_index, 0);
 
-        const inflight = try gpa.alloc(bool, peers.len);
+        const inflight = try gpa.alloc(usize, peers.len);
         errdefer gpa.free(inflight);
-        @memset(inflight, false);
+        @memset(inflight, 0);
 
         const inflight_ms = try gpa.alloc(u64, peers.len);
         errdefer gpa.free(inflight_ms);
         @memset(inflight_ms, 0);
+
+        const send_next = try gpa.alloc(Index, peers.len);
+        errdefer gpa.free(send_next);
+        @memset(send_next, 1);
 
         self.* = .{
             .gpa = gpa,
@@ -135,6 +143,7 @@ pub const Raft = struct {
             .match_index = match_index,
             .inflight = inflight,
             .inflight_ms = inflight_ms,
+            .send_next = send_next,
             .rng = std.Random.Xoshiro256.init(cfg.seed ^ (@as(u64, cfg.id) *% 0x9E3779B97F4A7C15)),
             .now_ms = now_ms,
         };
@@ -168,6 +177,7 @@ pub const Raft = struct {
         self.gpa.free(self.match_index);
         self.gpa.free(self.inflight);
         self.gpa.free(self.inflight_ms);
+        self.gpa.free(self.send_next);
         self.gpa.free(self.peers);
         self.gpa.destroy(self);
     }
@@ -254,7 +264,8 @@ pub const Raft = struct {
         const next = self.log.lastIndex() + 1;
         @memset(self.next_index, next);
         @memset(self.match_index, 0);
-        @memset(self.inflight, false);
+        @memset(self.inflight, 0);
+        @memset(self.send_next, next);
 
         // 追加 noop：把此前任期的条目「带出来」提交（Raft §5.4.2）
         const entry = Entry{ .index = self.log.lastIndex() + 1, .term = self.term, .kind = .noop };
@@ -272,7 +283,7 @@ pub const Raft = struct {
         if (term_changed) self.voted_for = null;
         self.leader_id = leader;
         self.votes_granted = 0;
-        @memset(self.inflight, false);
+        @memset(self.inflight, 0);
         self.resetElectionDeadline(now_ms);
         if (term_changed) {
             try self.store.saveHardState(.{ .term = self.term, .voted_for = self.voted_for });
@@ -343,14 +354,24 @@ pub const Raft = struct {
 
     fn sendAppend(self: *Raft, to: NodeId) !void {
         const i = self.peerPos(to) orelse return;
-        // 窗口 1 的流水线：对端已有未确认的 AppendEntries 时不再重发（否则每次 propose 都
-        // 重发整段未确认后缀，带宽与从节点 CPU 白白浪费）；仅当超时未回包（丢包 / 对端挂）
-        // 才允许重发，兑底心跳。
-        if (self.inflight[i] and self.now_ms < self.inflight_ms[i] + self.cfg.heartbeat_interval_ms * 2) return;
 
-        var next = self.next_index[i];
+        // 兑底：在飞消息超过 2×心跳仍未回包（丢包 / 对端挂）→ 回滚到已确认位置重发
+        if (self.inflight[i] > 0 and self.now_ms >= self.inflight_ms[i] + self.cfg.heartbeat_interval_ms * 2) {
+            self.inflight[i] = 0;
+            self.send_next[i] = self.next_index[i];
+        }
+        // 窗口满：等回包释放后再续（max_inflight 越大，领导者 fsync 与从节点 fsync 越能重叠）
+        if (self.inflight[i] >= max_inflight) return;
+
+        var next = self.send_next[i];
         if (next < 1) next = 1;
         if (next < self.log.firstIndex()) next = self.log.firstIndex();
+
+        if (next > self.log.lastIndex()) {
+            // 没有新条目可发：只在没有在飞消息时发一条空 AppendEntries 当心跳
+            if (self.inflight[i] > 0) return;
+            next = self.log.lastIndex() + 1;
+        }
         const prev_index: Index = next - 1;
         const prev_term: Term = self.log.termAt(prev_index) orelse 0;
 
@@ -374,7 +395,9 @@ pub const Raft = struct {
             built = k + 1;
         }
 
-        self.inflight[i] = true;
+        // 乐观推进「已发到哪」，下次只发它之后的新条目
+        self.send_next[i] = next + take;
+        self.inflight[i] += 1;
         self.inflight_ms[i] = self.now_ms;
 
         try self.outbox.append(self.gpa, .{
@@ -393,6 +416,8 @@ pub const Raft = struct {
     const max_batch_entries: usize = 512;
     /// 单条 AppendEntries 的体积上限（字节）
     const max_batch_bytes: usize = 4 * 1024 * 1024;
+    /// 每个对端允许的在飞 AppendEntries 条数（流水线深度）
+    const max_inflight: usize = 4;
 
     // ------------------------- 收消息 -------------------------
 
@@ -541,10 +566,14 @@ pub const Raft = struct {
             appended_count += 1;
         }
 
-        // 先落盘再回包
+        // 先落盘再回包（wal_fsync=false 时只写不 fsync，由后台时间窗线拉盘）
         if (truncated_to) |from_i| try self.store.truncateFrom(from_i);
         if (appended_from) |from_i| {
-            try self.store.appendEntries(self.log.sliceFrom(from_i, appended_count));
+            if (self.wal_fsync) {
+                try self.store.appendEntries(self.log.sliceFrom(from_i, appended_count));
+            } else {
+                try self.store.appendEntriesNoSync(self.log.sliceFrom(from_i, appended_count));
+            }
         }
 
         const verified_index: Index = prev_index + @as(Index, @intCast(req.entries.len));
@@ -563,17 +592,19 @@ pub const Raft = struct {
         if (msg.term != self.term) return;
         const i = self.peerPos(msg.from) orelse return;
         const reply = msg.payload.append_entries_reply;
-        // 对端已回包（无论成败）：清掉在飞标志，下面按需续发
-        self.inflight[i] = false;
+        // 对端已回包（无论成败）：释放一个在飞名额，下面按需续发
+        if (self.inflight[i] > 0) self.inflight[i] -= 1;
 
         if (reply.success) {
             if (reply.match_index > self.match_index[i]) {
                 self.match_index[i] = reply.match_index;
                 self.next_index[i] = reply.match_index + 1;
             }
+            // 对端跟上了已确认位置：send_next 不能落后于 next_index（否则会重发已确认条目）
+            if (self.send_next[i] < self.next_index[i]) self.send_next[i] = self.next_index[i];
             try self.maybeAdvanceCommit();
             // 还有没发的日志：继续发（pipeline）
-            if (self.next_index[i] <= self.log.lastIndex()) {
+            if (self.send_next[i] <= self.log.lastIndex()) {
                 try self.sendAppend(msg.from);
             }
         } else {
@@ -582,6 +613,9 @@ pub const Raft = struct {
                 next = if (self.next_index[i] > 1) self.next_index[i] - 1 else 1;
             }
             self.next_index[i] = next;
+            // 对端拒绝（日志分叉）：丢掉在飞窗口，从冲突位置重发
+            self.inflight[i] = 0;
+            self.send_next[i] = next;
             try self.sendAppend(msg.from);
         }
     }

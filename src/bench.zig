@@ -43,6 +43,8 @@ pub fn main(init: std.process.Init) !void {
     var nodes_count: u32 = 0;
     var conns: usize = 1;
     var table_per_conn: bool = false;
+    var wal_sync: node_mod.WalSync = .strict;
+    var window_ms: u64 = 5;
     var data_dir: []const u8 = "zig-bench-tmp";
     var table: []const u8 = "bench_1";
 
@@ -62,12 +64,20 @@ pub fn main(init: std.process.Init) !void {
             conns = std.fmt.parseInt(usize, v, 10) catch return fail("--conns 不是整数：{s}", .{v});
         } else if (optValue(arg, "table-per-conn")) |v| {
             table_per_conn = !std.mem.eql(u8, v, "0");
+        } else if (optValue(arg, "wal-sync")) |v| {
+            if (std.mem.eql(u8, v, "strict")) {
+                wal_sync = .strict;
+            } else if (std.mem.eql(u8, v, "window")) {
+                wal_sync = .window;
+            } else return fail("--wal-sync 只能是 strict 或 window：{s}", .{v});
+        } else if (optValue(arg, "window-ms")) |v| {
+            window_ms = std.fmt.parseInt(u64, v, 10) catch return fail("--window-ms 不是整数：{s}", .{v});
         } else if (optValue(arg, "data-dir")) |v| {
             data_dir = v;
         } else if (optValue(arg, "table")) |v| {
             table = v;
         } else {
-            return fail("未知参数：{s}（可用 --rows --batch --replicas --nodes --conns --table-per-conn --data-dir --table）", .{arg});
+            return fail("未知参数：{s}（可用 --rows --batch --replicas --nodes --conns --table-per-conn --wal-sync --window-ms --data-dir --table）", .{arg});
         }
     }
 
@@ -122,6 +132,8 @@ pub fn main(init: std.process.Init) !void {
             .peers = peers,
             .data_dir = dirs[i],
             .tick_ms = 20,
+            .wal_sync = wal_sync,
+            .wal_window_ms = window_ms,
         });
     }
 
@@ -185,8 +197,8 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     const vli = vg_leader orelse return fail("基准失败：等不到 vgroup 1 的 leader", .{});
-    std.debug.print("sxbench：nodes={d} replicas={d} vgroup leader=node {d}（{s}）\n", .{
-        nodes_count, replicas, vli + 1, addrs[vli],
+    std.debug.print("sxbench：nodes={d} replicas={d} wal-sync={s}({d}ms) vgroup leader=node {d}（{s}）\n", .{
+        nodes_count, replicas, @tagName(wal_sync), window_ms, vli + 1, addrs[vli],
     });
 
     // 6) 每个连接一个线程：长连接到 vgroup leader；每线程自己拼头部（表名可每连接独立）

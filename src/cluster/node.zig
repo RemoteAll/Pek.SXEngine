@@ -42,7 +42,17 @@ pub const Config = struct {
     /// 数据目录（每个组落在 `<data_dir>/group-<id>/`）
     data_dir: []const u8,
     tick_ms: u64 = 20,
+    /// WAL 落盘模式：strict = 每批回包前 fsync；window = 只写不 fsync，后台按窗口批量 fsync
+    wal_sync: WalSync = .strict,
+    /// 时间窗模式的刷盘间隔（ms）
+    wal_window_ms: u64 = 5,
 };
+
+/// WAL 落盘模式。
+/// - strict：回包前必须 fsync（不丢已确认数据），并发写入靠组提交共用一次 fsync
+/// - window：对齐 TDengine 3.x 口径（数据日志只 write 不 fsync，靠后台窗口刷盘；
+///   崩溃最多丢一个窗口的数据）；带 fsync 的只有元数据组与窗口刷盘
+pub const WalSync = enum { strict, window };
 
 pub const meta_group_id: u32 = 0;
 
@@ -99,6 +109,9 @@ pub const Node = struct {
     data_dir: []const u8, // owned
     peers: []PeerAddr, // owned
     tick_ms: u64,
+    wal_sync: WalSync = .strict,
+    wal_window_ms: u64 = 5,
+    flush_thread: ?std.Thread = null,
 
     mutex: std.Io.Mutex = .init,
     groups: std.ArrayList(*Group) = .empty,
@@ -180,6 +193,8 @@ pub const Node = struct {
             .data_dir = data_dir,
             .peers = peers,
             .tick_ms = if (cfg.tick_ms == 0) 20 else cfg.tick_ms,
+            .wal_sync = cfg.wal_sync,
+            .wal_window_ms = if (cfg.wal_window_ms == 0) 5 else cfg.wal_window_ms,
             .groups = .empty,
             .listener = listener,
             .bind_addr = listenAddr(&listener, bind_addr),
@@ -216,6 +231,13 @@ pub const Node = struct {
             self.running.store(false, .release);
             return e;
         };
+        if (self.wal_sync == .window) {
+            self.flush_thread = std.Thread.spawn(.{}, flushThread, .{self}) catch |e| {
+                log.err("启动节点 {d} 失败：创建 WAL 刷盘线程出错：{s}", .{ cfg.id, @errorName(e) });
+                self.running.store(false, .release);
+                return e;
+            };
+        }
 
         log.info("节点 {d} 已启动：监听 {s}（实际端口 {d}），peers={d}，数据目录 {s}，Raft 组 {d} 个", .{
             self.id, self.listen, self.boundPort(), self.peers.len, self.data_dir, self.groups.items.len,
@@ -233,6 +255,12 @@ pub const Node = struct {
             t.join();
             self.tick_thread = null;
         }
+        if (self.flush_thread) |t| {
+            t.join();
+            self.flush_thread = null;
+        }
+        // 时间窗模式：退出前把脏 WAL 刷干净，不留未落盘数据
+        if (self.wal_sync == .window) self.flushWalOnce();
         if (self.serve_thread) |t| {
             t.join();
             self.serve_thread = null;
@@ -311,6 +339,8 @@ pub const Node = struct {
             return e;
         };
         errdefer raft.deinit();
+        // 元数据组永远严格落盘（量小、关键）；数据组跟着 wal_sync 模式
+        raft.wal_fsync = if (kind == .meta) true else (self.wal_sync == .strict);
 
         g.* = .{
             .id = id,
@@ -376,6 +406,36 @@ pub const Node = struct {
             if (!self.running.load(.acquire)) break;
             self.tickOnce() catch |e| {
                 log.err("节点 {d} tick 出错：{s}", .{ self.id, @errorName(e) });
+            };
+        }
+    }
+
+    /// 时间窗组提交的刷盘线程（仅 `wal_sync == .window` 时启动）：每 `wal_window_ms` 把脏 WAL fsync 一次
+    fn flushThread(self: *Node) void {
+        while (self.running.load(.acquire)) {
+            std.Io.sleep(self.io, .{ .nanoseconds = self.wal_window_ms * std.time.ns_per_ms }, .awake) catch {};
+            if (!self.running.load(.acquire)) break;
+            self.flushWalOnce();
+        }
+    }
+
+    /// 把「脏」脏的组的 WAL fsync 一次（先把指针拿进本地数组，fsync 不放锁内）
+    fn flushWalOnce(self: *Node) void {
+        var dirty: [16]*storage.FileStore = undefined;
+        var n: usize = 0;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            for (self.groups.items) |g| {
+                if (n < dirty.len and g.store_file.wal_dirty.load(.acquire)) {
+                    dirty[n] = g.store_file;
+                    n += 1;
+                }
+            }
+        }
+        for (dirty[0..n]) |sf| {
+            sf.syncWal() catch |e| {
+                log.err("节点 {d} 后台 WAL 落盘失败：{s} offset={d}：{s}", .{ self.id, sf.wal_path, sf.wal_offset, @errorName(e) });
             };
         }
     }
@@ -755,9 +815,16 @@ pub const Node = struct {
         self.apply_cond.broadcast(self.io);
 
         // 组提交：一次 fsync 覆盖所有已写入 WAL 的条目（含同时进行的其他写入）
-        self.ensureDurable(g, idx) catch |e| {
-            return std.fmt.allocPrint(self.gpa, "ERR WAL 落盘失败：{s}", .{@errorName(e)});
-        };
+        if (self.wal_sync == .strict) {
+            self.ensureDurable(g, idx) catch |e| {
+                return std.fmt.allocPrint(self.gpa, "ERR WAL 落盘失败：{s}", .{@errorName(e)});
+            };
+        } else {
+            // 时间窗组提交（数据组）：只写不 fsync，直接把 durable_index 推上去，后台线程按窗口刷盘
+            self.markDurableNow(g) catch |e| {
+                return std.fmt.allocPrint(self.gpa, "ERR 标记落盘失败：{s}", .{@errorName(e)});
+            };
+        }
 
         const deadline = nowMs(self.io) + timeout_ms;
         while (true) {
@@ -809,6 +876,20 @@ pub const Node = struct {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             try g.raft.markDurable(upto);
+            try self.processLocked(&out.list);
+        }
+        self.flushOutbox(&out);
+        self.apply_cond.broadcast(self.io);
+    }
+
+    /// 时间窗模式：不等 fsync，直接把日志当作已落盘（推进 durable_index 让提交能前进）
+    fn markDurableNow(self: *Node, g: *Group) !void {
+        var out = Outbox{ .gpa = self.gpa };
+        defer out.deinit();
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            try g.raft.markDurable(g.raft.log.lastIndex());
             try self.processLocked(&out.list);
         }
         self.flushOutbox(&out);
