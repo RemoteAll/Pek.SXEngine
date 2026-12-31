@@ -46,6 +46,8 @@ pub const Config = struct {
     wal_sync: WalSync = .strict,
     /// 时间窗模式的刷盘间隔（ms）
     wal_window_ms: u64 = 5,
+    /// 数据组快照的最小条数阈值（默认 256；集成测试调小以便触发）
+    compact_min_entries: u32 = 256,
 };
 
 /// WAL 落盘模式。
@@ -111,6 +113,7 @@ pub const Node = struct {
     tick_ms: u64,
     wal_sync: WalSync = .strict,
     wal_window_ms: u64 = 5,
+    compact_min_entries: u32 = 256,
     flush_thread: ?std.Thread = null,
 
     mutex: std.Io.Mutex = .init,
@@ -195,6 +198,7 @@ pub const Node = struct {
             .tick_ms = if (cfg.tick_ms == 0) 20 else cfg.tick_ms,
             .wal_sync = cfg.wal_sync,
             .wal_window_ms = if (cfg.wal_window_ms == 0) 5 else cfg.wal_window_ms,
+            .compact_min_entries = if (cfg.compact_min_entries == 0) 256 else cfg.compact_min_entries,
             .groups = .empty,
             .listener = listener,
             .bind_addr = listenAddr(&listener, bind_addr),
@@ -610,7 +614,7 @@ pub const Node = struct {
                 const idx = g.raft.last_applied;
                 const snap_i = g.raft.log.snapshot_index;
                 if (idx <= snap_i) continue;
-                const threshold: Index = @max(256, snap_i);
+                const threshold: Index = @max(@as(Index, self.compact_min_entries), snap_i);
                 if (idx - snap_i < threshold) continue;
                 // 只有「所有对端都确认到 last_applied」才做：快照 = 当前状态机，正好对应 last_applied
                 var min_match: Index = idx;
