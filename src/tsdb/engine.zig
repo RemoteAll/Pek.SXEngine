@@ -2,7 +2,8 @@
 //!
 //! 当前版本：
 //! - 表模型：measurement = 表名 + (ts: i64, value: f64)
-//! - 行按 `ts` 升序维护（顺序写入 O(1) 尾插，乱序二分插入）
+//! - 行按 `ts` 升序维护：表内分块（512 点/块），块内有序、块间不重叠；
+//!   顺序写入 O(1) 尾插，乱序插入只搬一个块（≤ 8KB）
 //! - 区间聚合（count / min / max / sum / avg / first_ts / last_ts）与区间取行
 //! - 所有写入都通过 Raft 日志命令（`encodeInsert` / `encodeInsertBatch`），
 //!   状态机应用是确定性的（无时钟、无随机），重放可完整重建。
@@ -88,9 +89,149 @@ pub fn encodeInsertBatch(
 
 // ------------------------- 表与引擎 -------------------------
 
+/// 块容量（点）。表内按块有序存储：每块 512 点 = 8KB，块内按 ts 升序、块间 ts 区间不重叠。
+/// 乱序插入只搬一个块（≤ 8KB），不再像整表 ArrayList 那样按表大小搬移
+/// （实测：1 节点 4 连接写同一张表，整表搬移比每连接独立表慢 6 倍）。
+const block_cap: usize = 512;
+
+const Block = struct {
+    len: usize = 0,
+    pts: [block_cap]Point = undefined,
+
+    fn firstTs(self: *const Block) i64 {
+        return self.pts[0].ts;
+    }
+
+    fn lastTs(self: *const Block) i64 {
+        return self.pts[self.len - 1].ts;
+    }
+
+    fn slice(self: *const Block) []const Point {
+        return self.pts[0..self.len];
+    }
+};
+
 pub const Table = struct {
     name: []u8,
-    rows: std.ArrayList(Point) = .empty,
+    blocks: std.ArrayList(*Block) = .empty,
+    /// 每块最末 ts（与 blocks 对齐的稠密数组：二分定位块时只扫这块内存，不让指针跳转）
+    block_max_ts: std.ArrayList(i64) = .empty,
+    row_count: usize = 0,
+
+    fn deinitTable(self: *Table, gpa: std.mem.Allocator) void {
+        for (self.blocks.items) |b| gpa.destroy(b);
+        self.blocks.deinit(gpa);
+        self.block_max_ts.deinit(gpa);
+        gpa.free(self.name);
+    }
+
+    pub fn rowCount(self: *const Table) usize {
+        return self.row_count;
+    }
+
+    /// 表内最大 ts（空表返回 null）
+    pub fn maxTs(self: *const Table) ?i64 {
+        const n = self.blocks.items.len;
+        if (n == 0) return null;
+        return self.blocks.items[n - 1].lastTs();
+    }
+
+    /// 批量追加（前置条件：points 按 ts 非降序，且 points[0].ts >= 表内现有最大 ts）
+    /// 顺序写入主路径：整段 memcpy 进块，不逐点走插入逻辑
+    fn appendAscending(self: *Table, gpa: std.mem.Allocator, points: []const Point) !void {
+        var i: usize = 0;
+        while (i < points.len) {
+            if (self.blocks.items.len == 0) {
+                try self.insertEmptyBlockAt(gpa, 0, points[i].ts);
+            }
+            const n = self.blocks.items.len;
+            const last = self.blocks.items[n - 1];
+            const room = block_cap - last.len;
+            if (room == 0) {
+                try self.insertEmptyBlockAt(gpa, n, points[i].ts);
+                continue;
+            }
+            const take = @min(room, points.len - i);
+            @memcpy(last.pts[last.len..][0..take], points[i..][0..take]);
+            last.len += take;
+            self.block_max_ts.items[n - 1] = last.lastTs();
+            self.row_count += take;
+            i += take;
+        }
+    }
+
+    fn newBlock(gpa: std.mem.Allocator) !*Block {
+        const b = try gpa.create(Block);
+        b.* = .{};
+        return b;
+    }
+
+    /// 在 `at` 位插入一个空块（带最末 ts 占位）
+    fn insertEmptyBlockAt(self: *Table, gpa: std.mem.Allocator, at: usize, max_ts: i64) !void {
+        const b = try newBlock(gpa);
+        errdefer gpa.destroy(b);
+        try self.blocks.insert(gpa, at, b);
+        errdefer _ = self.blocks.orderedRemove(at);
+        try self.block_max_ts.insert(gpa, at, max_ts);
+    }
+
+    /// 把满块从中间拆成两块（后半段搬到新块）
+    fn splitBlock(self: *Table, gpa: std.mem.Allocator, bi: usize) !void {
+        const b = self.blocks.items[bi];
+        const mid = b.len / 2;
+        const upper = b.len - mid;
+        const nb = try newBlock(gpa);
+        errdefer gpa.destroy(nb);
+        @memcpy(nb.pts[0..upper], b.pts[mid..b.len]);
+        nb.len = upper;
+        b.len = mid;
+        try self.blocks.insert(gpa, bi + 1, nb);
+        errdefer _ = self.blocks.orderedRemove(bi + 1);
+        try self.block_max_ts.insert(gpa, bi + 1, nb.lastTs());
+        self.block_max_ts.items[bi] = b.lastTs();
+    }
+
+    fn insertPoint(self: *Table, gpa: std.mem.Allocator, p: Point) !void {
+        while (true) {
+            const n = self.blocks.items.len;
+            if (n == 0) {
+                try self.insertEmptyBlockAt(gpa, 0, p.ts);
+                const b0 = self.blocks.items[0];
+                b0.pts[0] = p;
+                b0.len = 1;
+                self.row_count += 1;
+                return;
+            }
+            const last = self.blocks.items[n - 1];
+            if (p.ts >= last.lastTs()) {
+                // 顺序写入（最常见）：直接尾插，不二分
+                if (last.len == block_cap) {
+                    try self.splitBlock(gpa, n - 1);
+                    continue;
+                }
+                last.pts[last.len] = p;
+                last.len += 1;
+                self.block_max_ts.items[n - 1] = p.ts;
+                self.row_count += 1;
+                return;
+            }
+            var bi = firstBlockWithMaxAtLeast(self.block_max_ts.items, p.ts);
+            if (bi >= n) bi = n - 1;
+            const b = self.blocks.items[bi];
+            if (b.len == block_cap) {
+                try self.splitBlock(gpa, bi);
+                continue;
+            }
+            const pos = upperBound(b.slice(), p.ts);
+            var k: usize = b.len;
+            while (k > pos) : (k -= 1) b.pts[k] = b.pts[k - 1];
+            b.pts[pos] = p;
+            b.len += 1;
+            if (pos == b.len - 1) self.block_max_ts.items[bi] = p.ts;
+            self.row_count += 1;
+            return;
+        }
+    }
 };
 
 pub const Aggregate = struct {
@@ -123,11 +264,24 @@ fn upperBound(rows: []const Point, ts: i64) usize {
     return lo;
 }
 
+/// 第一个「末 ts ≥ ts」的块下标（都不满足时返回 len）
+fn firstBlockWithMaxAtLeast(maxs: []const i64, ts: i64) usize {
+    var lo: usize = 0;
+    var hi: usize = maxs.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (maxs[mid] < ts) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
+
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     tables: std.StringHashMapUnmanaged(*Table) = .{},
     /// 按首次出现顺序保存表指针（SHOW_TABLES 输出稳定）
     order: std.ArrayList(*Table) = .empty,
+    /// 批量写入的复用缓冲（避免每批 malloc 800KB）
+    scratch: std.ArrayList(Point) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) Engine {
         return .{ .gpa = gpa };
@@ -135,12 +289,12 @@ pub const Engine = struct {
 
     pub fn deinit(self: *Engine) void {
         for (self.order.items) |t| {
-            self.gpa.free(t.name);
-            t.rows.deinit(self.gpa);
+            t.deinitTable(self.gpa);
             self.gpa.destroy(t);
         }
         self.order.deinit(self.gpa);
         self.tables.deinit(self.gpa);
+        self.scratch.deinit(self.gpa);
     }
 
     pub fn tableCount(self: *const Engine) usize {
@@ -166,16 +320,6 @@ pub const Engine = struct {
         return t;
     }
 
-    fn insertPoint(t: *Table, gpa: std.mem.Allocator, p: Point) !void {
-        const rows = t.rows.items;
-        if (rows.len == 0 or p.ts >= rows[rows.len - 1].ts) {
-            try t.rows.append(gpa, p); // 常见情形：按时间顺序写入
-        } else {
-            const idx = upperBound(rows, p.ts);
-            try t.rows.insert(gpa, idx, p);
-        }
-    }
-
     /// 应用一条已提交的写入命令（Raft 状态机回调）
     pub fn applyCommand(self: *Engine, data: []const u8) !void {
         if (data.len < 1) return error.BadCommand;
@@ -191,7 +335,7 @@ pub const Engine = struct {
                 const value: f64 = @bitCast(std.mem.readInt(u64, data[3 + nl + 8 ..][0..8], .little));
                 if (!std.math.isFinite(value)) return error.BadValue;
                 const t = try self.findOrCreateTable(name);
-                try insertPoint(t, self.gpa, .{ .ts = ts, .value = value });
+                try t.insertPoint(self.gpa, .{ .ts = ts, .value = value });
             },
             op_insert_batch => {
                 if (data.len < 7) return error.Truncated;
@@ -205,17 +349,27 @@ pub const Engine = struct {
                 if (count == 0 or count > max_batch_rows or data.len != need) return error.BadCommand;
                 const cur = hdr;
                 const t = try self.findOrCreateTable(name);
-                // 先整体校验再写入，避免半批成功
+                // 先整体校验再写入，避免半批成功；顺便解成 Point 放进复用缓冲
+                try self.scratch.ensureTotalCapacity(self.gpa, count);
+                self.scratch.clearRetainingCapacity();
+                var ascending = true;
+                var prev: i64 = 0;
                 var i: u32 = 0;
-                while (i < count) : (i += 1) {
-                    const value: f64 = @bitCast(std.mem.readInt(u64, data[cur + i * 16 + 8 ..][0..8], .little));
-                    if (!std.math.isFinite(value)) return error.BadValue;
-                }
-                i = 0;
                 while (i < count) : (i += 1) {
                     const ts = std.mem.readInt(i64, data[cur + i * 16 ..][0..8], .little);
                     const value: f64 = @bitCast(std.mem.readInt(u64, data[cur + i * 16 + 8 ..][0..8], .little));
-                    try insertPoint(t, self.gpa, .{ .ts = ts, .value = value });
+                    if (!std.math.isFinite(value)) return error.BadValue;
+                    if (i > 0 and ts < prev) ascending = false;
+                    prev = ts;
+                    self.scratch.appendAssumeCapacity(.{ .ts = ts, .value = value });
+                }
+                const pts = self.scratch.items;
+                // 顺序写入主路径（整批接在表尾且本身升序）：块内 memcpy，不逐点二分
+                const at_tail = if (t.maxTs()) |m| pts[0].ts >= m else true;
+                if (ascending and at_tail) {
+                    try t.appendAscending(self.gpa, pts);
+                } else {
+                    for (pts) |p| try t.insertPoint(self.gpa, p);
                 }
             },
             else => return error.BadCommand,
@@ -225,33 +379,59 @@ pub const Engine = struct {
     /// 时间区间 [since, until] 的聚合；表不存在返回 null
     pub fn aggregate(self: *const Engine, table: []const u8, since: i64, until: i64) ?Aggregate {
         const t = self.tables.get(table) orelse return null;
-        const rows = t.rows.items;
-        const start = lowerBound(rows, since);
-        const end = upperBound(rows, until);
-        if (start >= end) return .{ .count = 0 };
-
-        var agg: Aggregate = .{
-            .count = end - start,
-            .min = rows[start].value,
-            .max = rows[start].value,
-            .sum = 0,
-            .first_ts = rows[start].ts,
-            .last_ts = rows[end - 1].ts,
-        };
-        for (rows[start..end]) |p| {
-            if (p.value < agg.min) agg.min = p.value;
-            if (p.value > agg.max) agg.max = p.value;
-            agg.sum += p.value;
+        if (t.blocks.items.len == 0) return .{ .count = 0 };
+        const start_bi = firstBlockWithMaxAtLeast(t.block_max_ts.items, since);
+        var agg: Aggregate = .{ .count = 0 };
+        for (t.blocks.items[start_bi..]) |b| {
+            if (b.len == 0) continue;
+            if (b.firstTs() > until) break;
+            const rows = b.slice();
+            const s = lowerBound(rows, since);
+            const e = upperBound(rows, until);
+            if (s >= e) continue;
+            if (agg.count == 0) {
+                agg.min = rows[s].value;
+                agg.max = rows[s].value;
+                agg.first_ts = rows[s].ts;
+            }
+            for (rows[s..e]) |p| {
+                if (p.value < agg.min) agg.min = p.value;
+                if (p.value > agg.max) agg.max = p.value;
+                agg.sum += p.value;
+            }
+            agg.count += e - s;
+            agg.last_ts = rows[e - 1].ts;
         }
-        agg.avg = agg.sum / @as(f64, @floatFromInt(agg.count));
+        if (agg.count > 0) agg.avg = agg.sum / @as(f64, @floatFromInt(agg.count));
         return agg;
     }
 
-    /// 时间区间内的行（借用，指向内部存储；只读查询用）
-    pub fn rowsInRange(self: *const Engine, table: []const u8, since: i64, until: i64) ?[]const Point {
+    /// 把 [since, until] 内最多 limit 行按 ts 升序追加到 out；表不存在返回 null
+    pub fn appendRange(
+        self: *const Engine,
+        table: []const u8,
+        since: i64,
+        until: i64,
+        limit: usize,
+        out: *std.ArrayList(Point),
+    ) !?usize {
         const t = self.tables.get(table) orelse return null;
-        const rows = t.rows.items;
-        return rows[lowerBound(rows, since)..upperBound(rows, until)];
+        if (limit == 0 or t.blocks.items.len == 0) return 0;
+        const start_bi = firstBlockWithMaxAtLeast(t.block_max_ts.items, since);
+        var added: usize = 0;
+        for (t.blocks.items[start_bi..]) |b| {
+            if (b.len == 0) continue;
+            if (b.firstTs() > until) break;
+            const rows = b.slice();
+            const s = lowerBound(rows, since);
+            const e = upperBound(rows, until);
+            if (s >= e) continue;
+            const take = @min(e - s, limit - added);
+            try out.appendSlice(self.gpa, rows[s .. s + take]);
+            added += take;
+            if (added >= limit) break;
+        }
+        return added;
     }
 };
 
@@ -276,11 +456,13 @@ test "引擎：单条/批量写入后按时间有序、区间聚合正确" {
     try eng.applyCommand(buf.items);
     buf.clearRetainingCapacity();
 
-    const rows = eng.rowsInRange("sensor_1", 0, 1000).?;
-    try std.testing.expectEqual(@as(usize, 3), rows.len);
-    try std.testing.expectEqual(@as(i64, 100), rows[0].ts);
-    try std.testing.expectEqual(@as(i64, 200), rows[1].ts);
-    try std.testing.expectEqual(@as(i64, 300), rows[2].ts);
+    var got: std.ArrayList(Point) = .empty;
+    defer got.deinit(gpa);
+    _ = (try eng.appendRange("sensor_1", 0, 1000, 100, &got)).?;
+    try std.testing.expectEqual(@as(usize, 3), got.items.len);
+    try std.testing.expectEqual(@as(i64, 100), got.items[0].ts);
+    try std.testing.expectEqual(@as(i64, 200), got.items[1].ts);
+    try std.testing.expectEqual(@as(i64, 300), got.items[2].ts);
 
     // 区间 [150, 300]
     const agg = eng.aggregate("sensor_1", 150, 300).?;
@@ -305,7 +487,9 @@ test "引擎：单条/批量写入后按时间有序、区间聚合正确" {
     try encodeInsertBatch(gpa, &buf, "sensor_1", &pts);
     try eng.applyCommand(buf.items);
     buf.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(usize, 5), eng.rowsInRange("sensor_1", 0, 1000).?.len);
+    got.clearRetainingCapacity();
+    _ = (try eng.appendRange("sensor_1", 0, 1000, 100, &got)).?;
+    try std.testing.expectEqual(@as(usize, 5), got.items.len);
     try std.testing.expectEqual(@as(usize, 1), eng.tableCount());
 }
 
@@ -335,4 +519,65 @@ test "引擎：非法数据被拒绝且不破坏既有数据" {
     // 批量里有非有限值：整批拒绝
     const bad = [_]Point{ .{ .ts = 1, .value = 1.0 }, .{ .ts = 2, .value = std.math.inf(f64) } };
     try std.testing.expectError(error.BadValue, encodeInsertBatch(gpa, &buf, "t", &bad));
+}
+
+test "引擎：分块存储——乱序写入跨块仍全局有序、区间查询正确" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+
+    // 5000 个随机顺序的 ts（不重复）：超过 block_cap=512，必然反复触发拆块
+    const n: usize = 5000;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const ts: i64 = @intCast((i * 7919) % n);
+        try pts.append(gpa, .{ .ts = ts, .value = @floatFromInt(ts) });
+    }
+    try encodeInsertBatch(gpa, &buf, "chunked", pts.items);
+    try eng.applyCommand(buf.items);
+
+    const t = eng.getTable("chunked").?;
+    try std.testing.expectEqual(n, t.rowCount());
+
+    // 块不变量：块内升序、块间 ts 区间不重叠、block_max_ts 与块末 ts 一致
+    for (t.blocks.items, 0..) |b, bi| {
+        try std.testing.expect(b.len > 0 and b.len <= block_cap);
+        var k: usize = 1;
+        while (k < b.len) : (k += 1) try std.testing.expect(b.pts[k - 1].ts <= b.pts[k].ts);
+        if (bi > 0) try std.testing.expect(t.blocks.items[bi - 1].lastTs() <= b.firstTs());
+        try std.testing.expectEqual(b.lastTs(), t.block_max_ts.items[bi]);
+    }
+
+    // 全量区间取行：应该是 0..n-1 严格升序
+    var got: std.ArrayList(Point) = .empty;
+    defer got.deinit(gpa);
+    _ = (try eng.appendRange("chunked", 0, n - 1, n, &got)).?;
+    try std.testing.expectEqual(n, got.items.len);
+    i = 0;
+    while (i < n) : (i += 1) try std.testing.expectEqual(@as(i64, @intCast(i)), got.items[i].ts);
+
+    // 小区间 + limit
+    got.clearRetainingCapacity();
+    _ = (try eng.appendRange("chunked", 1000, 1999, 100, &got)).?;
+    try std.testing.expectEqual(@as(usize, 100), got.items.len);
+    try std.testing.expectEqual(@as(i64, 1000), got.items[0].ts);
+    try std.testing.expectEqual(@as(i64, 1099), got.items[99].ts);
+
+    // 聚合：[1000, 1999] 共 1000 个点，value == ts
+    const agg = eng.aggregate("chunked", 1000, 1999).?;
+    try std.testing.expectEqual(@as(usize, 1000), agg.count);
+    try std.testing.expectEqual(@as(f64, 1000.0), agg.min);
+    try std.testing.expectEqual(@as(f64, 1999.0), agg.max);
+    try std.testing.expectEqual(@as(f64, 1499.5), agg.avg);
+    try std.testing.expectEqual(@as(i64, 1000), agg.first_ts);
+    try std.testing.expectEqual(@as(i64, 1999), agg.last_ts);
+
+    // 区间之外：空集
+    const none = eng.aggregate("chunked", 9000, 9999).?;
+    try std.testing.expectEqual(@as(usize, 0), none.count);
 }

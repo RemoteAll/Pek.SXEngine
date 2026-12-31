@@ -113,6 +113,8 @@ const meta_size = 20;
 
 const wal_op_append: u8 = 1;
 const wal_op_truncate: u8 = 2;
+/// WAL 记录头长度（u32 负载长度 + u32 校验）——头和负载同一次 write 写出
+const rec_hdr_len: usize = 8;
 
 pub const FileStore = struct {
     gpa: std.mem.Allocator,
@@ -204,11 +206,12 @@ pub const FileStore = struct {
 
     fn appendEntriesImpl(self: *FileStore, entries: []const Entry, sync: bool) !void {
         if (entries.len == 0) return;
-        // 复用缓冲：先算总长再一次性扩容，避免 ArrayList 反复翻倍拷贝
-        var need: usize = 1 + 4;
+        // 复用缓冲：前 8 字节预留给记录头，头和负载**一次 write** 写出（原来分两次 write，多一次系统调用）
+        var need: usize = rec_hdr_len + 1 + 4;
         for (entries) |e| need += 8 + 8 + 1 + 4 + e.data.len;
         self.rec_buf.clearRetainingCapacity();
         try self.rec_buf.ensureTotalCapacity(self.gpa, need);
+        try self.rec_buf.resize(self.gpa, rec_hdr_len);
         const payload = &self.rec_buf;
         try payload.append(self.gpa, wal_op_append);
         try appendU32(payload, self.gpa, @intCast(entries.len));
@@ -219,38 +222,31 @@ pub const FileStore = struct {
             try appendU32(payload, self.gpa, @intCast(e.data.len));
             try payload.appendSlice(self.gpa, e.data);
         }
-        try self.writeRecord(payload.items, sync);
+        try self.finishRecord(sync);
     }
 
     pub fn truncateFrom(self: *FileStore, from: Index) !void {
         self.rec_buf.clearRetainingCapacity();
+        try self.rec_buf.resize(self.gpa, rec_hdr_len);
         const payload = &self.rec_buf;
         try payload.append(self.gpa, wal_op_truncate);
         try appendU64(payload, self.gpa, from);
-        try self.writeRecord(payload.items, true);
+        try self.finishRecord(true);
     }
 
-    fn writeRecord(self: *FileStore, payload: []const u8, sync: bool) !void {
-        var header: [8]u8 = undefined;
-        std.mem.writeInt(u32, header[0..4], @intCast(payload.len), .little);
-        std.mem.writeInt(u32, header[4..8], recordHash(payload), .little);
-        const record_len = header.len + payload.len;
+    /// 补上记录头（长度 + 校验）并把 `rec_buf` 整体一次写出；`sync` 为真时顺手 fsync
+    fn finishRecord(self: *FileStore, sync: bool) !void {
+        const buf = self.rec_buf.items;
+        const payload_len = buf.len - rec_hdr_len;
+        std.mem.writeInt(u32, buf[0..4], @intCast(payload_len), .little);
+        std.mem.writeInt(u32, buf[4..8], recordHash(buf[rec_hdr_len..]), .little);
 
-        self.wal_file.writePositionalAll(self.io, &header, self.wal_offset) catch |e| {
-            log.err("写 WAL 失败：{s} offset={d} 写记录头出错：{s}", .{ self.wal_path, self.wal_offset, @errorName(e) });
+        self.wal_file.writePositionalAll(self.io, buf, self.wal_offset) catch |e| {
+            log.err("写 WAL 失败：{s} offset={d} 写记录 {d} 字节出错：{s}", .{ self.wal_path, self.wal_offset, buf.len, @errorName(e) });
             return e;
         };
-        self.wal_file.writePositionalAll(self.io, payload, self.wal_offset + header.len) catch |e| {
-            log.err("写 WAL 失败：{s} offset={d} 写负载 {d} 字节出错：{s}", .{ self.wal_path, self.wal_offset + header.len, payload.len, @errorName(e) });
-            return e;
-        };
-        self.wal_offset += record_len;
-        if (sync) {
-            self.wal_file.sync(self.io) catch |e| {
-                log.err("WAL 落盘失败：{s} offset={d} fsync 出错：{s}", .{ self.wal_path, self.wal_offset, @errorName(e) });
-                return e;
-            };
-        }
+        self.wal_offset += buf.len;
+        if (sync) try self.syncWal();
     }
 
     /// 读取并重放 WAL + meta；尾部撕裂/CRC 错误处停止（容忍未完成写）

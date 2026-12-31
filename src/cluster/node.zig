@@ -527,6 +527,7 @@ pub const Node = struct {
     }
 
     /// 锁内推进一次并检查某组是否已应用到 `idx`（等待提交用）
+    /// 已应用就立即返回：不再做一次没必要的全组 processLocked（单节点/已提交的快路径）
     fn pumpOnce(self: *Node, check_group: ?*Group, check_idx: Index) !bool {
         var out = Outbox{ .gpa = self.gpa };
         defer out.deinit();
@@ -534,9 +535,10 @@ pub const Node = struct {
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            try self.processLocked(&out.list);
             if (check_group) |g| done = g.raft.last_applied >= check_idx;
+            if (!done) try self.processLocked(&out.list);
         }
+        // 即使 out 为空也要 broadcast：processLocked 可能已经推进了 apply，其它在等的线程要醒
         self.flushOutbox(&out);
         self.apply_cond.broadcast(self.io);
         return done;
@@ -786,12 +788,6 @@ pub const Node = struct {
     /// 并发的多个 propose 共用一次 fsync：拿到 `sync_mutex` 的线程把当前已写进 WAL 的最大索引用一次
     /// `syncWal` 刷盘，然后把 `durable_index` 推到那里，其它线程醒来发现已覆盖就直接返回。
     fn ensureDurable(self: *Node, g: *Group, idx: Index) !void {
-        {
-            self.mutex.lockUncancelable(self.io);
-            const done = g.raft.durable_index >= idx;
-            self.mutex.unlock(self.io);
-            if (done) return;
-        }
         g.sync_mutex.lockUncancelable(self.io);
         defer g.sync_mutex.unlock(self.io);
 
@@ -1195,14 +1191,17 @@ pub const Node = struct {
                     .data => |*e| e,
                     else => return self.simpleReply("ERR 目标组不是数据组"),
                 };
-                const rows = eng.rowsInRange(table, since, until) orelse {
+                var got: std.ArrayList(engine_mod.Point) = .empty;
+                defer got.deinit(self.gpa);
+                const added = (eng.appendRange(table, since, until, limit, &got) catch |e| {
+                    return std.fmt.allocPrint(self.gpa, "ERR 查询失败 table={s}：{s}", .{ table, @errorName(e) });
+                }) orelse {
                     return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{table});
                 };
-                const n = @min(rows.len, limit);
                 var aw: std.Io.Writer.Allocating = .init(self.gpa);
                 errdefer aw.deinit();
-                try aw.writer.print("OK n={d}", .{n});
-                for (rows[0..n]) |p| try aw.writer.print("\n{d} {d}", .{ p.ts, p.value });
+                try aw.writer.print("OK n={d}", .{added});
+                for (got.items) |p| try aw.writer.print("\n{d} {d}", .{ p.ts, p.value });
                 return aw.toOwnedSlice();
             },
         }
@@ -1229,7 +1228,7 @@ pub const Node = struct {
         errdefer aw.deinit();
         try aw.writer.print("OK {d}", .{eng.tableCount()});
         for (eng.order.items) |t| {
-            try aw.writer.print("\n{s} rows={d}", .{ t.name, t.rows.items.len });
+            try aw.writer.print("\n{s} rows={d}", .{ t.name, t.rowCount() });
         }
         return aw.toOwnedSlice();
     }
