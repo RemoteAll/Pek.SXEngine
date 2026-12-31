@@ -84,6 +84,23 @@ pub const Log = struct {
         self.snapshot_term = term;
     }
 
+    /// 释放 ≤ index 的条目的**命令数据**（保留 index/term 壳，供一致性校验用）。
+    /// 一份数据不应该同时占「引擎块 + 日志条目」两份内存；
+    /// 调用方（Raft）保证这些条目已应用且不会再被重发。返回释放字节数。
+    pub fn trimDataBelow(self: *Log, index: Index) usize {
+        if (self.entries.items.len == 0) return 0;
+        var freed: usize = 0;
+        for (self.entries.items) |*e| {
+            if (e.index > index) break;
+            if (e.data.len > 0) {
+                freed += e.data.len;
+                self.gpa.free(e.data);
+                e.data = &.{};
+            }
+        }
+        return freed;
+    }
+
     /// 返回 [index, lastIndex] 范围内最多 max 条（不复制，借用）
     pub fn sliceFrom(self: *const Log, index: Index, max: usize) []const Entry {
         if (index < self.firstIndex() or index > self.lastIndex()) return &.{};
@@ -140,4 +157,33 @@ test "sliceFrom 范围" {
     try std.testing.expectEqual(@as(usize, 2), log.sliceFrom(4, 100).len);
     try std.testing.expectEqual(@as(usize, 0), log.sliceFrom(6, 10).len);
     try std.testing.expectEqual(@as(u64, 3), log.sliceFrom(3, 100)[0].index);
+}
+
+test "日志：载荷回收（trimDataBelow 释放已应用条目的命令数据，保留 index/term）" {
+    const gpa = std.testing.allocator;
+    var log = Log.init(gpa);
+    defer log.deinit();
+
+    // 3 条带 1KB 载荷的命令
+    var i: usize = 0;
+    while (i < 3) : (i += 1) {
+        const data = try gpa.alloc(u8, 1024);
+        @memset(data, @intCast(i));
+        try log.append(.{ .index = @intCast(i + 1), .term = 1, .data = data });
+    }
+
+    // 回收 ≤ 2：1、2 的 data 被释放，3 不动
+    const freed = log.trimDataBelow(2);
+    try std.testing.expectEqual(@as(usize, 2048), freed);
+    try std.testing.expectEqual(@as(usize, 0), log.at(1).?.data.len);
+    try std.testing.expectEqual(@as(usize, 0), log.at(2).?.data.len);
+    try std.testing.expectEqual(@as(usize, 1024), log.at(3).?.data.len);
+
+    // index/term 壳还在：一致性校验不受影响
+    try std.testing.expectEqual(@as(?Term, 1), log.termAt(1));
+    try std.testing.expectEqual(@as(?Term, 1), log.termAt(2));
+    try std.testing.expectEqual(@as(Index, 3), log.lastIndex());
+
+    // 重复回收是幂等的
+    try std.testing.expectEqual(@as(usize, 0), log.trimDataBelow(2));
 }

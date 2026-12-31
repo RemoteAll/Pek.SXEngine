@@ -341,6 +341,24 @@ pub const Raft = struct {
             try callback(ctx, e);
             self.last_applied = idx;
         }
+        self.trimLogData();
+    }
+
+    /// 回收日志条目的命令载荷（释放内存）。
+    /// 安全前提：① 已应用（不会重放）；② 领导者只回收「所有对端都已确认」的位置之前的条目
+    /// （否则还要重发给落后的对端）。index/term 壳保留，一致性校验不受影响。
+    fn trimLogData(self: *Raft) void {
+        // ★ 只有领导者能做这两条判断：它才知道每个对端已确认到哪。
+        //   follower 不能裁：它随时可能当选 leader，要把这些条目重发给落后/重启的对端
+        //   （实测：follower 裁剪后当选 leader，重发已裁载荷的条目会卡住复制 → 集成测试超时）
+        if (self.role != .leader) return;
+        var safe: Index = self.last_applied;
+        for (self.peers, 0..) |p, i| {
+            if (p == self.id) continue;
+            if (self.match_index[i] < safe) safe = self.match_index[i];
+        }
+        if (safe == 0) return;
+        _ = self.log.trimDataBelow(safe);
     }
 
     // ------------------------- 复制 -------------------------
@@ -376,6 +394,12 @@ pub const Raft = struct {
         const prev_term: Term = self.log.termAt(prev_index) orelse 0;
 
         const src = self.log.sliceFrom(next, max_batch_entries);
+        // 载荷已回收的条目（已应用且全员确认后释放了 data）不能再发给对端；
+        // 对端若倒追到这里（极端：重启且丢了未落盘的 WAL），需要靠快照追平（快照后续实现）
+        if (src.len > 0 and src[0].kind == .command and src[0].data.len == 0) {
+            log.err("对端 {d} 需要从已回收载荷的索引 {d} 重发（无快照可发，拒绝并等待人工/后续快照）", .{ to, src[0].index });
+            return;
+        }
         // 单条消息既限条目数也限字节数：大 batch（如 50000 行 = 800KB 一条）不能把
         // 512 条堆成 400MB 的消息
         var take: usize = 0;
@@ -606,6 +630,8 @@ pub const Raft = struct {
             // 对端跟上了已确认位置：send_next 不能落后于 next_index（否则会重发已确认条目）
             if (self.send_next[i] < self.next_index[i]) self.send_next[i] = self.next_index[i];
             try self.maybeAdvanceCommit();
+            // 对端确认推进后可以回收更多日志载荷（已应用且全员已确认的那部分）
+            self.trimLogData();
             // 还有没发的日志：继续发（pipeline）
             if (self.send_next[i] <= self.log.lastIndex()) {
                 try self.sendAppend(msg.from);
