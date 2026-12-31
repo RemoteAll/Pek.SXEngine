@@ -81,6 +81,19 @@ pub const MemoryStore = struct {
         _ = self;
     }
 
+    /// 内存存储的「WAL 截断」：只保留给定条目（测试用）
+    pub fn compactWal(self: *MemoryStore, entries: []const Entry) !void {
+        var fresh: std.ArrayList(Entry) = .empty;
+        errdefer {
+            for (fresh.items) |*e| e.deinit(self.gpa);
+            fresh.deinit(self.gpa);
+        }
+        for (entries) |e| try fresh.append(self.gpa, try e.clone(self.gpa));
+        for (self.entries.items) |*e| e.deinit(self.gpa);
+        self.entries.deinit(self.gpa);
+        self.entries = fresh;
+    }
+
     pub fn truncateFrom(self: *MemoryStore, from: Index) !void {
         while (self.entries.items.len > 0) {
             const last = self.entries.items[self.entries.items.len - 1];
@@ -106,6 +119,19 @@ pub const MemoryStore = struct {
     }
 };
 
+/// 快照：状态机序列化串（实现上是一串可回放的命令）+ 它覆盖到哪一条日志
+pub const Snapshot = struct {
+    gpa: std.mem.Allocator,
+    index: Index,
+    term: Term,
+    payload: []u8,
+
+    pub fn deinit(self: *Snapshot) void {
+        if (self.payload.len > 0) self.gpa.free(self.payload);
+        self.payload = &.{};
+    }
+};
+
 // ------------------------- 文件存储 -------------------------
 
 const meta_magic = "SXM1";
@@ -128,6 +154,8 @@ pub const FileStore = struct {
     rec_buf: std.ArrayList(u8) = .empty,
     /// 是否有已写入但尚未 fsync 的数据（时间窗组提交：后台线程只刷脏的）
     wal_dirty: std.atomic.Value(bool) = .init(false),
+    /// 快照文件路径（`<dir>/snapshot`）
+    snapshot_path: []const u8,
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !*FileStore {
         const self = try gpa.create(FileStore);
@@ -143,6 +171,8 @@ pub const FileStore = struct {
         errdefer gpa.free(meta_path);
         const wal_path = try std.fs.path.join(gpa, &.{ dir_path, "log.wal" });
         errdefer gpa.free(wal_path);
+        const snapshot_path = try std.fs.path.join(gpa, &.{ dir_path, "snapshot" });
+        errdefer gpa.free(snapshot_path);
 
         const wal_file = std.Io.Dir.cwd().createFile(io, wal_path, .{ .truncate = false, .read = true }) catch |e| {
             log.err("打开存储失败：打开 WAL 文件 {s} 出错：{s}", .{ wal_path, @errorName(e) });
@@ -159,6 +189,7 @@ pub const FileStore = struct {
             .io = io,
             .meta_path = meta_path,
             .wal_path = wal_path,
+            .snapshot_path = snapshot_path,
             .wal_file = wal_file,
             .wal_offset = wal_offset,
         };
@@ -170,6 +201,7 @@ pub const FileStore = struct {
         self.wal_file.close(self.io);
         self.gpa.free(self.meta_path);
         self.gpa.free(self.wal_path);
+        self.gpa.free(self.snapshot_path);
         self.gpa.destroy(self);
     }
 
@@ -187,6 +219,79 @@ pub const FileStore = struct {
             });
             return e;
         };
+    }
+
+    /// 写快照文件（原子 + fsync）：[SXS1][index u64][term u64][len u32][payload][crc32]
+    pub fn saveSnapshot(self: *FileStore, index: Index, term: Term, payload: []const u8) !void {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.gpa);
+        try buf.appendSlice(self.gpa, "SXS1");
+        try appendU64(&buf, self.gpa, @intCast(index));
+        try appendU64(&buf, self.gpa, @intCast(term));
+        try appendU32(&buf, self.gpa, @intCast(payload.len));
+        try buf.appendSlice(self.gpa, payload);
+        try appendU32(&buf, self.gpa, crc32(buf.items));
+        zzig.fsio.writeFileDurable(self.io, self.gpa, self.snapshot_path, buf.items) catch |e| {
+            log.err("写快照失败：{s} index={d} 出错：{s}", .{ self.snapshot_path, index, @errorName(e) });
+            return e;
+        };
+    }
+
+    /// 读快照；文件不存在返回 null（首次启动）
+    pub fn loadSnapshot(self: *FileStore, gpa: std.mem.Allocator) !?Snapshot {
+        const raw = zzig.fsio.readFileAlloc(self.io, gpa, self.snapshot_path, 1 << 31) catch |e| switch (e) {
+            error.FileNotFound => return null,
+            else => {
+                log.err("读快照失败：{s} 出错：{s}", .{ self.snapshot_path, @errorName(e) });
+                return e;
+            },
+        };
+        defer gpa.free(raw);
+        if (raw.len < 24 + 4 or !std.mem.eql(u8, raw[0..4], "SXS1")) return error.CorruptSnapshot;
+        const index = std.mem.readInt(u64, raw[4..12], .little);
+        const term = std.mem.readInt(u64, raw[12..20], .little);
+        const plen = std.mem.readInt(u32, raw[20..24], .little);
+        if (raw.len != 24 + @as(usize, plen) + 4) return error.CorruptSnapshot;
+        const want = std.mem.readInt(u32, raw[24 + plen ..][0..4], .little);
+        if (want != crc32(raw[0 .. 24 + plen])) return error.CorruptSnapshot;
+        const payload = try gpa.dupe(u8, raw[24 .. 24 + plen]);
+        return .{ .gpa = gpa, .index = index, .term = term, .payload = payload };
+    }
+
+    /// 快照后截断 WAL：用剩余条目重写 log.wal（原子替换后重新打开）
+    pub fn compactWal(self: *FileStore, entries: []const Entry) !void {
+        self.rec_buf.clearRetainingCapacity();
+        if (entries.len > 0) {
+            var need: usize = rec_hdr_len + 1 + 4;
+            for (entries) |e| need += 8 + 8 + 1 + 4 + e.data.len;
+            try self.rec_buf.ensureTotalCapacity(self.gpa, need);
+            try self.rec_buf.resize(self.gpa, rec_hdr_len);
+            const payload = &self.rec_buf;
+            try payload.append(self.gpa, wal_op_append);
+            try appendU32(payload, self.gpa, @intCast(entries.len));
+            for (entries) |e| {
+                try appendU64(payload, self.gpa, e.index);
+                try appendU64(payload, self.gpa, e.term);
+                try payload.append(self.gpa, @backingInt(e.kind));
+                try appendU32(payload, self.gpa, @intCast(e.data.len));
+                try payload.appendSlice(self.gpa, e.data);
+            }
+            const buf = self.rec_buf.items;
+            std.mem.writeInt(u32, buf[0..4], @intCast(buf.len - rec_hdr_len), .little);
+            std.mem.writeInt(u32, buf[4..8], recordHash(buf[rec_hdr_len..]), .little);
+        }
+        self.wal_file.close(self.io);
+        const wd = zzig.fsio.writeFileDurable(self.io, self.gpa, self.wal_path, self.rec_buf.items);
+        self.wal_file = std.Io.Dir.cwd().createFile(self.io, self.wal_path, .{ .truncate = false, .read = true }) catch |e2| {
+            log.err("截断 WAL 后重开失败：{s}：{s}", .{ self.wal_path, @errorName(e2) });
+            return e2;
+        };
+        wd catch |e| {
+            log.err("截断 WAL 失败：写 {s} 出错：{s}", .{ self.wal_path, @errorName(e) });
+            return e;
+        };
+        self.wal_offset = self.rec_buf.items.len;
+        self.wal_dirty.store(false, .release);
     }
 
     pub fn appendEntries(self: *FileStore, entries: []const Entry) !void {
@@ -404,6 +509,13 @@ pub const Store = union(enum) {
         }
     }
 
+    pub fn compactWal(self: Store, entries: []const Entry) !void {
+        switch (self) {
+            .memory => |s| try s.compactWal(entries),
+            .file => |s| try s.compactWal(entries),
+        }
+    }
+
     pub fn load(self: Store, gpa: std.mem.Allocator) !Loaded {
         switch (self) {
             .memory => |m| return m.load(gpa),
@@ -484,4 +596,59 @@ test "文件存储：写入后重开文件恢复（含截断）" {
         try std.testing.expectEqual(@as(Term, 8), loaded.entries[1].term);
         try std.testing.expectEqualStrings("row-2", loaded.entries[1].data);
     }
+}
+
+test "快照与 WAL 截断：存快照 → 重写 WAL 只留剩余条目 → 重开恢复" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sxengine-snapshot-test";
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var fs = try FileStore.open(gpa, io, dir);
+
+    // 写 3 条日志（带载荷）
+    var i: usize = 0;
+    while (i < 3) : (i += 1) {
+        const data = try gpa.alloc(u8, 32);
+        @memset(data, @intCast(i));
+        const e = Entry{ .index = @intCast(i + 1), .term = 1, .data = data };
+        defer {
+            var ee = e;
+            ee.deinit(gpa);
+        }
+        try fs.appendEntries(&.{e});
+    }
+
+    // 写快照（覆盖到 index=2），并把 WAL 截断为只留 index=3
+    try fs.saveSnapshot(2, 1, "hello-snapshot");
+    {
+        const data = try gpa.dupe(u8, "third");
+        const e = Entry{ .index = 3, .term = 1, .data = data };
+        defer {
+            var ee = e;
+            ee.deinit(gpa);
+        }
+        try fs.compactWal(&.{e});
+    }
+
+    // 读快照
+    var snap = (try fs.loadSnapshot(gpa)).?;
+    defer snap.deinit();
+    try std.testing.expectEqual(@as(Index, 2), snap.index);
+    try std.testing.expectEqual(@as(Term, 1), snap.term);
+    try std.testing.expectEqualStrings("hello-snapshot", snap.payload);
+
+    // 重开后只能读到 index=3 一条（前面的已被快照覆盖）
+    fs.close();
+    var fs2 = try FileStore.open(gpa, io, dir);
+    defer fs2.close();
+    var loaded = try fs2.load(gpa);
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 1), loaded.entries.len);
+    try std.testing.expectEqual(@as(Index, 3), loaded.entries[0].index);
+    try std.testing.expectEqualStrings("third", loaded.entries[0].data);
 }

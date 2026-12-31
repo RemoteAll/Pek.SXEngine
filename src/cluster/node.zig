@@ -334,10 +334,57 @@ pub const Node = struct {
         };
         errdefer store_file.close();
 
+        // 先建状态机；数据组若存在快照，先用快照重建状态（再让 Raft 从快照之后的位置载入 WAL）
+        var app: Group.App = switch (kind) {
+            .meta => .{ .meta = Meta.init(self.gpa) },
+            .data => .{ .data = Engine.init(self.gpa) },
+        };
+        var app_moved = false;
+        errdefer if (!app_moved) switch (app) {
+            .meta => |*m| m.deinit(),
+            .data => |*e| e.deinit(),
+        };
+
+        var snap_index: Index = 0;
+        var snap_term: types.Term = 0;
+        if (kind == .data) {
+            const loaded = store_file.loadSnapshot(self.gpa) catch |e| blk: {
+                log.err("节点 {d} 组 {d} 读取快照失败（按空状态启动）：{s}", .{ self.id, id, @errorName(e) });
+                break :blk null;
+            };
+            if (loaded) |s0| {
+                var snap = s0;
+                defer snap.deinit();
+                snap_index = snap.index;
+                snap_term = snap.term;
+                const p = snap.payload;
+                var pos: usize = 0;
+                var cmds: usize = 0;
+                while (pos + 4 <= p.len) {
+                    const clen = std.mem.readInt(u32, p[pos..][0..4], .little);
+                    pos += 4;
+                    if (pos + clen > p.len) break;
+                    app.data.applyCommand(p[pos .. pos + clen]) catch |e| {
+                        log.err("节点 {d} 组 {d} 快照回放失败（offset={d}，{d} 字节）：{s}", .{ self.id, id, pos, clen, @errorName(e) });
+                        break;
+                    };
+                    pos += clen;
+                    cmds += 1;
+                }
+                log.info("节点 {d} 组 {d} 已按快照恢复：index={d} 命令={d} 字节={d}", .{ self.id, id, snap_index, cmds, p.len });
+            }
+        }
+
         // 每个组用不同的随机种子：否则所有组选主结果一模一样（同一个节点当全部 vgroup 的 leader，
         // 多 vgroup 分片等于没分）—— 实测 3 个组全部落在 node3。
         const seed: u64 = 0x9E3779B97F4A7C15 ^ (@as(u64, id) *% 0xBF58476D1CE4E5B9);
-        const raft = Raft.init(self.gpa, .{ .id = self.id, .peers = members, .seed = seed }, .{ .file = store_file }, now_ms) catch |e| {
+        const raft = Raft.init(self.gpa, .{
+            .id = self.id,
+            .peers = members,
+            .seed = seed,
+            .snapshot_index = snap_index,
+            .snapshot_term = snap_term,
+        }, .{ .file = store_file }, now_ms) catch |e| {
             log.err("节点 {d} 创建组 {d} 失败：初始化 Raft 出错：{s}", .{ self.id, id, @errorName(e) });
             return e;
         };
@@ -349,11 +396,9 @@ pub const Node = struct {
             .id = id,
             .raft = raft,
             .store_file = store_file,
-            .app = switch (kind) {
-                .meta => .{ .meta = Meta.init(self.gpa) },
-                .data => .{ .data = Engine.init(self.gpa) },
-            },
+            .app = app,
         };
+        app_moved = true;
         try self.groups.append(self.gpa, g);
         return g;
     }
@@ -534,11 +579,47 @@ pub const Node = struct {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             const now = nowMs(self.io);
-            for (self.groups.items) |g| try g.raft.tick(now);
+            for (self.groups.items) |g| {
+                try g.raft.tick(now);
+                try self.maybeCompactLocked(g);
+            }
             try self.processLocked(&out.list);
         }
         self.flushOutbox(&out);
         self.apply_cond.broadcast(self.io);
+    }
+
+
+    /// 领导者做快照 + 日志/WAL 截断（只数据组；阈值随快照推进翻倍，避免每次都全量重写）。
+    /// 只有「所有对端都已确认到 last_applied」才做：快照 = 当前状态机，正好对应 last_applied。
+    fn maybeCompactLocked(self: *Node, g: *Group) !void {
+        if (g.app != .data) return;
+        if (g.raft.role != .leader) return;
+        const idx = g.raft.last_applied;
+        const snap_i = g.raft.log.snapshot_index;
+        if (idx <= snap_i) return;
+        const threshold: Index = @max(256, snap_i);
+        if (idx - snap_i < threshold) return;
+        var min_match: Index = idx;
+        for (g.raft.peers, 0..) |p, i| {
+            if (p == self.id) continue;
+            if (g.raft.match_index[i] < min_match) min_match = g.raft.match_index[i];
+        }
+        if (min_match < idx) return;
+
+        var snap_buf: std.ArrayList(u8) = .empty;
+        defer snap_buf.deinit(self.gpa);
+        g.app.data.writeSnapshot(self.gpa, &snap_buf) catch |e| {
+            log.err("节点 {d} 组 {d} 生成快照失败：{s}", .{ self.id, g.id, @errorName(e) });
+            return;
+        };
+        const term = g.raft.log.termAt(idx) orelse return;
+        g.store_file.saveSnapshot(idx, term, snap_buf.items) catch |e| {
+            log.err("节点 {d} 组 {d} 写快照失败：{s}", .{ self.id, g.id, @errorName(e) });
+            return;
+        };
+        try g.raft.compactLogTo(idx);
+        log.info("节点 {d} 组 {d} 快照完成：index={d} 快照 {d} 字节，日志剩 {d} 条", .{ self.id, g.id, idx, snap_buf.items.len, g.raft.log.entries.items.len });
     }
 
     /// 锁内：应用所有组已提交条目 → 同步新 vgroup → 收集出箱

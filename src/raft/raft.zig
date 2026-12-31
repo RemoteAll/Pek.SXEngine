@@ -40,6 +40,9 @@ pub const Config = struct {
     election_timeout_max_ms: u64 = 600,
     heartbeat_interval_ms: u64 = 80,
     seed: u64 = 0x9E3779B97F4A7C15,
+    /// 快照覆盖到哪条日志（非 0 时表示 WAL 从 snapshot_index+1 开始）
+    snapshot_index: Index = 0,
+    snapshot_term: Term = 0,
 };
 
 pub const Error = error{
@@ -148,6 +151,13 @@ pub const Raft = struct {
             .now_ms = now_ms,
         };
         errdefer self.log.deinit();
+
+        // 快照先立起来：WAL 里的条目是从 snapshot_index+1 开始的
+        self.log.snapshot_index = cfg.snapshot_index;
+        self.log.snapshot_term = cfg.snapshot_term;
+        self.last_applied = cfg.snapshot_index;
+        self.commit_index = cfg.snapshot_index;
+        self.durable_index = cfg.snapshot_index;
 
         // 从存储恢复硬状态与日志
         var loaded = try store.load(gpa);
@@ -327,6 +337,17 @@ pub const Raft = struct {
         if (upto <= self.durable_index) return;
         self.durable_index = upto;
         try self.maybeAdvanceCommit();
+    }
+
+
+    /// 快照后压缩：丢弃 ≤ index 的日志条目（内存）并截断 WAL（磁盘）。
+    /// 调用方（Node）保证：index 已应用、且所有对端都已确认到 index（不需要重发）。
+    pub fn compactLogTo(self: *Raft, index: Index) !void {
+        if (index <= self.log.snapshot_index) return;
+        if (index > self.log.lastIndex()) return;
+        const term = self.log.termAt(index) orelse return;
+        self.log.compactTo(index, term);
+        try self.store.compactWal(self.log.entries.items);
     }
 
     /// 逐条把已提交条目交给状态机；回调返回错误时停在当前条目（下次重试）

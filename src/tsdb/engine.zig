@@ -406,6 +406,34 @@ pub const Engine = struct {
         return agg;
     }
 
+
+    /// 快照序列化：每块编一条 insert_batch 命令（前面带 u32 长度），恢复时喂回 applyCommand 即可
+    pub fn writeSnapshot(self: *const Engine, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        for (self.order.items) |t| {
+            for (t.blocks.items) |b| {
+                if (b.len == 0) continue;
+                const cmd_len: usize = 1 + 2 + t.name.len + 4 + b.len * 16;
+                var b4: [4]u8 = undefined;
+                std.mem.writeInt(u32, &b4, @intCast(cmd_len), .little);
+                try out.appendSlice(gpa, &b4);
+                try out.append(gpa, op_insert_batch);
+                var b2: [2]u8 = undefined;
+                std.mem.writeInt(u16, &b2, @intCast(t.name.len), .little);
+                try out.appendSlice(gpa, &b2);
+                try out.appendSlice(gpa, t.name);
+                std.mem.writeInt(u32, &b4, @intCast(b.len), .little);
+                try out.appendSlice(gpa, &b4);
+                for (b.pts[0..b.len]) |p| {
+                    var t8: [8]u8 = undefined;
+                    std.mem.writeInt(i64, &t8, p.ts, .little);
+                    try out.appendSlice(gpa, &t8);
+                    std.mem.writeInt(u64, &t8, @bitCast(p.value), .little);
+                    try out.appendSlice(gpa, &t8);
+                }
+            }
+        }
+    }
+
     /// 把 [since, until] 内最多 limit 行按 ts 升序追加到 out；表不存在返回 null
     pub fn appendRange(
         self: *const Engine,
@@ -580,4 +608,38 @@ test "引擎：分块存储——乱序写入跨块仍全局有序、区间查�
     // 区间之外：空集
     const none = eng.aggregate("chunked", 9000, 9999).?;
     try std.testing.expectEqual(@as(usize, 0), none.count);
+}
+
+test "引擎：快照序列化与回放（writeSnapshot → applyCommand 重建同一张表）" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    const pts = [_]Point{
+        .{ .ts = 1, .value = 1.0 },
+        .{ .ts = 2, .value = 2.0 },
+        .{ .ts = 3, .value = 3.0 },
+    };
+    try encodeInsertBatch(gpa, &buf, "t_snap", &pts);
+    try eng.applyCommand(buf.items);
+
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(gpa);
+    try eng.writeSnapshot(gpa, &snap);
+
+    var eng2 = Engine.init(gpa);
+    defer eng2.deinit();
+    var pos: usize = 0;
+    while (pos + 4 <= snap.items.len) {
+        const clen = std.mem.readInt(u32, snap.items[pos..][0..4], .little);
+        pos += 4;
+        try eng2.applyCommand(snap.items[pos .. pos + clen]);
+        pos += clen;
+    }
+    try std.testing.expectEqual(@as(usize, 3), eng2.getTable("t_snap").?.rowCount());
+    const agg = eng2.aggregate("t_snap", 1, 3).?;
+    try std.testing.expectEqual(@as(usize, 3), agg.count);
+    try std.testing.expectEqual(@as(f64, 6.0), agg.sum);
 }

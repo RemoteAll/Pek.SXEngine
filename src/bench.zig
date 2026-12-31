@@ -46,6 +46,7 @@ pub fn main(init: std.process.Init) !void {
     var wal_sync: node_mod.WalSync = .strict;
     var window_ms: u64 = 5;
     var vgroups: u32 = 1;
+    var keep_data = false;
     var data_dir: []const u8 = "zig-bench-tmp";
     var table: []const u8 = "bench_1";
 
@@ -75,6 +76,8 @@ pub fn main(init: std.process.Init) !void {
             window_ms = std.fmt.parseInt(u64, v, 10) catch return fail("--window-ms 不是整数：{s}", .{v});
         } else if (optValue(arg, "vgroups")) |v| {
             vgroups = std.fmt.parseInt(u32, v, 10) catch return fail("--vgroups 不是整数：{s}", .{v});
+        } else if (optValue(arg, "keep-data")) |_| {
+            keep_data = true;
         } else if (optValue(arg, "data-dir")) |v| {
             data_dir = v;
         } else if (optValue(arg, "table")) |v| {
@@ -115,9 +118,9 @@ pub fn main(init: std.process.Init) !void {
     for (0..nodes_count) |i| {
         addrs[i] = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{ports[i]});
         dirs[i] = try std.fmt.allocPrint(gpa, "{s}/node-{d}", .{ data_dir, i + 1 });
-        std.Io.Dir.cwd().deleteTree(io, dirs[i]) catch {};
+        if (!keep_data) std.Io.Dir.cwd().deleteTree(io, dirs[i]) catch {};
     }
-    defer for (0..nodes_count) |i| std.Io.Dir.cwd().deleteTree(io, dirs[i]) catch {};
+    defer if (!keep_data) for (0..nodes_count) |i| std.Io.Dir.cwd().deleteTree(io, dirs[i]) catch {};
 
     // 2) 启动节点
     var peers_buf: [8]node_mod.PeerAddr = undefined;
