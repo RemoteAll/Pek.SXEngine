@@ -71,6 +71,16 @@ pub const MemoryStore = struct {
         }
     }
 
+    /// 内存存储没有落盘要求：与 appendEntries 同义
+    pub fn appendEntriesNoSync(self: *MemoryStore, entries: []const Entry) !void {
+        try self.appendEntries(entries);
+    }
+
+    /// 内存存储无落盘语义：空操作
+    pub fn syncWal(self: *MemoryStore) !void {
+        _ = self;
+    }
+
     pub fn truncateFrom(self: *MemoryStore, from: Index) !void {
         while (self.entries.items.len > 0) {
             const last = self.entries.items[self.entries.items.len - 1];
@@ -176,6 +186,23 @@ pub const FileStore = struct {
     }
 
     pub fn appendEntries(self: *FileStore, entries: []const Entry) !void {
+        return self.appendEntriesImpl(entries, true);
+    }
+
+    /// 只写 WAL 不 fsync（组提交：由调用方稍后统一 `syncWal` 一次）
+    pub fn appendEntriesNoSync(self: *FileStore, entries: []const Entry) !void {
+        return self.appendEntriesImpl(entries, false);
+    }
+
+    /// 把已写入 WAL 的记录刷到磁盘（组提交：一次 fsync 覆盖之前写入的所有条目）
+    pub fn syncWal(self: *FileStore) !void {
+        self.wal_file.sync(self.io) catch |e| {
+            log.err("WAL 落盘失败：{s} offset={d} fsync 出错：{s}", .{ self.wal_path, self.wal_offset, @errorName(e) });
+            return e;
+        };
+    }
+
+    fn appendEntriesImpl(self: *FileStore, entries: []const Entry, sync: bool) !void {
         if (entries.len == 0) return;
         // 复用缓冲：先算总长再一次性扩容，避免 ArrayList 反复翻倍拷贝
         var need: usize = 1 + 4;
@@ -192,7 +219,7 @@ pub const FileStore = struct {
             try appendU32(payload, self.gpa, @intCast(e.data.len));
             try payload.appendSlice(self.gpa, e.data);
         }
-        try self.writeRecord(payload.items, true);
+        try self.writeRecord(payload.items, sync);
     }
 
     pub fn truncateFrom(self: *FileStore, from: Index) !void {
@@ -350,6 +377,20 @@ pub const Store = union(enum) {
         switch (self) {
             .memory => |m| try m.appendEntries(entries),
             .file => |f| try f.appendEntries(entries),
+        }
+    }
+
+    pub fn appendEntriesNoSync(self: Store, entries: []const Entry) !void {
+        switch (self) {
+            .memory => |m| try m.appendEntriesNoSync(entries),
+            .file => |f| try f.appendEntriesNoSync(entries),
+        }
+    }
+
+    pub fn syncWal(self: Store) !void {
+        switch (self) {
+            .memory => |m| try m.syncWal(),
+            .file => |f| try f.syncWal(),
         }
     }
 

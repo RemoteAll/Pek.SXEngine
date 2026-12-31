@@ -54,6 +54,8 @@ const Group = struct {
     raft: *Raft,
     store_file: *storage.FileStore,
     app: App,
+    /// 组提交锁：并发的 propose 共用同一次 WAL fsync（拿锁的线程一次 fsync 覆盖其他线程已写入的条目）
+    sync_mutex: std.Io.Mutex = .init,
 
     const App = union(enum) {
         meta: Meta,
@@ -741,13 +743,19 @@ pub const Node = struct {
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            idx = g.raft.propose(bytes) catch |e| {
+            // 只写 WAL 不 fsync：fsync 放到 ensureDurable 里做（多个并发写入合并成一次）
+            idx = g.raft.proposeNoSync(bytes) catch |e| {
                 return std.fmt.allocPrint(self.gpa, "ERR propose 失败：{s}", .{@errorName(e)});
             };
             try self.processLocked(&out.list);
         }
         self.flushOutbox(&out);
         self.apply_cond.broadcast(self.io);
+
+        // 组提交：一次 fsync 覆盖所有已写入 WAL 的条目（含同时进行的其他写入）
+        self.ensureDurable(g, idx) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR WAL 落盘失败：{s}", .{@errorName(e)});
+        };
 
         const deadline = nowMs(self.io) + timeout_ms;
         while (true) {
@@ -772,6 +780,43 @@ pub const Node = struct {
         const applied = g.raft.last_applied;
         self.mutex.unlock(self.io);
         return std.fmt.allocPrint(self.gpa, "OK group={d} index={d} applied={d}", .{ g.id, idx, applied });
+    }
+
+    /// 组提交：把「已写入 WAL」的条目一次性 fsync。
+    /// 并发的多个 propose 共用一次 fsync：拿到 `sync_mutex` 的线程把当前已写进 WAL 的最大索引用一次
+    /// `syncWal` 刷盘，然后把 `durable_index` 推到那里，其它线程醒来发现已覆盖就直接返回。
+    fn ensureDurable(self: *Node, g: *Group, idx: Index) !void {
+        {
+            self.mutex.lockUncancelable(self.io);
+            const done = g.raft.durable_index >= idx;
+            self.mutex.unlock(self.io);
+            if (done) return;
+        }
+        g.sync_mutex.lockUncancelable(self.io);
+        defer g.sync_mutex.unlock(self.io);
+
+        var upto: Index = 0;
+        {
+            self.mutex.lockUncancelable(self.io);
+            if (g.raft.durable_index >= idx) {
+                self.mutex.unlock(self.io);
+                return; // 前一个持锁者已经顺带把我的条目也 fsync 了
+            }
+            upto = g.raft.log.lastIndex(); // 已写进 WAL 的最大索引（含其它线程刚写的）
+            self.mutex.unlock(self.io);
+        }
+        try g.store_file.syncWal();
+
+        var out = Outbox{ .gpa = self.gpa };
+        defer out.deinit();
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            try g.raft.markDurable(upto);
+            try self.processLocked(&out.list);
+        }
+        self.flushOutbox(&out);
+        self.apply_cond.broadcast(self.io);
     }
 
     // ------------------------- 客户端命令 -------------------------
@@ -950,7 +995,7 @@ pub const Node = struct {
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            if (meta_g.raft.propose(bytes.items)) |idx| {
+            if (meta_g.raft.proposeNoSync(bytes.items)) |idx| {
                 proposed_index = idx;
                 try self.processLocked(&out.list);
             } else |e| switch (e) {
@@ -960,6 +1005,10 @@ pub const Node = struct {
         }
 
         if (proposed_index) |idx| {
+            self.ensureDurable(meta_g, idx) catch |e| {
+                try aw.writer.print("ERR WAL 落盘失败：{s}", .{@errorName(e)});
+                return;
+            };
             try aw.writer.print("OK proposed index={d}（leader 提交后生效，可用 STATUS / GROUPS 观察 applied）", .{idx});
         } else {
             try aw.writer.print("ERR not_leader leader={d}", .{leader_hint});

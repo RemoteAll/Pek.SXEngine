@@ -41,6 +41,8 @@ pub fn main(init: std.process.Init) !void {
     var batch: usize = 5_000;
     var replicas: u32 = 1;
     var nodes_count: u32 = 0;
+    var conns: usize = 1;
+    var table_per_conn: bool = false;
     var data_dir: []const u8 = "zig-bench-tmp";
     var table: []const u8 = "bench_1";
 
@@ -56,14 +58,21 @@ pub fn main(init: std.process.Init) !void {
             replicas = std.fmt.parseInt(u32, v, 10) catch return fail("--replicas 不是整数：{s}", .{v});
         } else if (optValue(arg, "nodes")) |v| {
             nodes_count = std.fmt.parseInt(u32, v, 10) catch return fail("--nodes 不是整数：{s}", .{v});
+        } else if (optValue(arg, "conns")) |v| {
+            conns = std.fmt.parseInt(usize, v, 10) catch return fail("--conns 不是整数：{s}", .{v});
+        } else if (optValue(arg, "table-per-conn")) |v| {
+            table_per_conn = !std.mem.eql(u8, v, "0");
         } else if (optValue(arg, "data-dir")) |v| {
             data_dir = v;
         } else if (optValue(arg, "table")) |v| {
             table = v;
         } else {
-            return fail("未知参数：{s}（可用 --rows --batch --replicas --nodes --data-dir --table）", .{arg});
+            return fail("未知参数：{s}（可用 --rows --batch --replicas --nodes --conns --table-per-conn --data-dir --table）", .{arg});
         }
     }
+
+    if (conns == 0 or conns > 16) return fail("--conns 必须在 1..16 之间", .{});
+    if (batch == 0) return fail("--batch 必须 > 0", .{});
 
     if (nodes_count == 0) nodes_count = if (replicas >= 3) 3 else 1;
     if (nodes_count > 8) return fail("--nodes 最多 8", .{});
@@ -180,73 +189,181 @@ pub fn main(init: std.process.Init) !void {
         nodes_count, replicas, vli + 1, addrs[vli],
     });
 
-    // 6) 构造 ingest 二进制批量帧（直接就是引擎命令字节，服务端零解析）：
-    //    op=2(insert_batch) + u16 表长 + 表名 + u32 行数 + 行（ts i64 + value f64）
-    var cmd: std.ArrayList(u8) = .empty;
-    defer cmd.deinit(gpa);
-    try cmd.append(gpa, 2);
-    {
-        var b2: [2]u8 = undefined;
-        std.mem.writeInt(u16, &b2, @intCast(table.len), .little);
-        try cmd.appendSlice(gpa, &b2);
-        try cmd.appendSlice(gpa, table);
-        var b4: [4]u8 = undefined;
-        std.mem.writeInt(u32, &b4, @intCast(batch), .little);
-        try cmd.appendSlice(gpa, &b4);
-    }
-    const rows_off = cmd.items.len;
-    try cmd.resize(gpa, rows_off + batch * 16);
+    // 6) 每个连接一个线程：长连接到 vgroup leader；每线程自己拼头部（表名可每连接独立）
+    const eff_batches: u64 = @max(1, rows / batch);
+    const eff_conns: usize = @intCast(@min(@as(u64, conns), eff_batches));
 
-    // 7) 长连接到 vgroup leader，按递增时间戳填行并发送
-    const addr_text = addrs[vli];
-    const hp = try zzig.hostport.parse(addr_text);
-    const cli = try client_mod.Client.connect(gpa, io, hp.host, hp.port);
-    defer cli.close();
+    const hp = try zzig.hostport.parse(addrs[vli]);
+
+    var workers: [16]Worker = undefined;
+    var err_bufs: [16][512]u8 = undefined;
+    var sent_slots: [16]u64 = @splat(0);
+    var fill_slots: [16]i96 = @splat(0);
+    var call_slots: [16]i96 = @splat(0);
+    var err_lens: [16]usize = @splat(0);
+    var table_names: [16][]const u8 = undefined;
+    var cursor: u64 = 0;
+
+    for (0..eff_conns) |i| {
+        // 默认（同表）：批号按 i, i+conns, i+2*conns 交错分配；
+        // --table-per-conn：每连接一张表，批号连续分配（ts 递增，尾插不劳表内移动）
+        var start: u64 = 0;
+        var count: u64 = 0;
+        var stride: u64 = 1;
+        if (table_per_conn) {
+            const left = eff_batches - cursor;
+            count = (left + (eff_conns - i) - 1) / (eff_conns - i);
+            start = cursor;
+            cursor += count;
+            table_names[i] = try std.fmt.allocPrint(gpa, "{s}_{d}", .{ table, i + 1 });
+        } else {
+            const left = eff_batches - i;
+            count = (left + eff_conns - 1) / eff_conns;
+            start = @intCast(i);
+            stride = @intCast(eff_conns);
+            table_names[i] = table;
+        }
+        workers[i] = .{
+            .gpa = gpa,
+            .io = io,
+            .host = hp.host,
+            .port = hp.port,
+            .batch = batch,
+            .table = table_names[i],
+            .batches = count,
+            .stride = stride,
+            .start_batch = start,
+            .err_buf = &err_bufs[i],
+            .err_len = &err_lens[i],
+            .sent_out = &sent_slots[i],
+            .fill_ns_out = &fill_slots[i],
+            .call_ns_out = &call_slots[i],
+        };
+    }
+    defer if (table_per_conn) for (0..eff_conns) |i| gpa.free(table_names[i]);
 
     const t0 = std.Io.Clock.real.now(io).nanoseconds;
+    var threads: [16]std.Thread = undefined;
+    var spawned: usize = 0;
+    if (eff_conns == 1) {
+        workerMain(&workers[0]);
+    } else {
+        for (0..eff_conns) |i| {
+            threads[i] = std.Thread.spawn(.{}, workerMain, .{&workers[i]}) catch |e| {
+                for (threads[0..spawned]) |t| t.join();
+                return fail("起写入线程失败（conns={d}）：{s}", .{ i + 1, @errorName(e) });
+            };
+            spawned = i + 1;
+        }
+        for (threads[0..spawned]) |t| t.join();
+    }
+    const t1 = std.Io.Clock.real.now(io).nanoseconds;
+
     var sent: u64 = 0;
-    var batches_done: u64 = 0;
-    var seq: i64 = 1;
     var fill_ns: i96 = 0;
     var call_ns: i96 = 0;
-    while (sent < rows) {
-        const tf0 = std.Io.Clock.real.now(io).nanoseconds;
+    for (0..eff_conns) |i| {
+        if (err_lens[i] > 0) {
+            return fail("conns={d} 写入失败（已成功 {d} 点）：{s}", .{ i + 1, sent, err_bufs[i][0..err_lens[i]] });
+        }
+        sent += sent_slots[i];
+        fill_ns += fill_slots[i];
+        call_ns += call_slots[i];
+    }
+    const batches_done: u64 = sent / @as(u64, batch);
+    if (batches_done == 0) return fail("基准失败：一点也没写进去", .{});
+
+    const elapsed_ns: i96 = t1 - t0;
+    const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed_ns)) / 1e9;
+    const pps: f64 = @as(f64, @floatFromInt(sent)) / elapsed_s;
+
+    std.debug.print(
+        "sxbench 结果：conns={d} rows={d} batch={d} batches={d} 耗时={d:.3}s 吞吐={d:.0} 点/秒（每批 {d:.3} ms；客户端填行 {d:.3} ms/批，发送+等回包 {d:.3} ms/批）\n",
+        .{
+            eff_conns, sent, batch, batches_done, elapsed_s, pps, elapsed_s * 1000.0 / @as(f64, @floatFromInt(batches_done)), @as(f64, @floatFromInt(fill_ns)) / 1e6 / @as(f64, @floatFromInt(batches_done)), @as(f64, @floatFromInt(call_ns)) / 1e6 / @as(f64, @floatFromInt(batches_done)),
+        },
+    );
+}
+
+/// 单个写入连接的工作线程上下文（每个连接自己一条长连接 + 自己的命令缓冲区）
+const Worker = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    host: []const u8,
+    port: u16,
+    batch: usize,
+    table: []const u8,
+    batches: u64,
+    /// 批号步长（= 连接数）：同一张表不同连接写互不重叠的 ts 区间
+    stride: u64,
+    start_batch: u64,
+    err_buf: *[512]u8,
+    err_len: *usize,
+    sent_out: *u64,
+    fill_ns_out: *i96,
+    call_ns_out: *i96,
+};
+
+fn workerMain(w: *Worker) void {
+    runWorker(w) catch |e| {
+        if (w.err_len.* == 0) {
+            const msg = std.fmt.bufPrint(w.err_buf, "worker 异常：{s}", .{@errorName(e)}) catch "worker 异常";
+            w.err_len.* = msg.len;
+        }
+    };
+}
+
+fn runWorker(w: *Worker) !void {
+    const cli = try client_mod.Client.connect(w.gpa, w.io, w.host, w.port);
+    defer cli.close();
+
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(w.gpa);
+    // 头部：op=2(批量写入) + u16 表长 + 表名 + u32 行数
+    try cmd.append(w.gpa, 2);
+    {
+        var b2: [2]u8 = undefined;
+        std.mem.writeInt(u16, &b2, @intCast(w.table.len), .little);
+        try cmd.appendSlice(w.gpa, &b2);
+        try cmd.appendSlice(w.gpa, w.table);
+        var b4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b4, @intCast(w.batch), .little);
+        try cmd.appendSlice(w.gpa, &b4);
+    }
+    const rows_off = cmd.items.len;
+    try cmd.resize(w.gpa, rows_off + w.batch * 16);
+
+    var b: u64 = 0;
+    while (b < w.batches) : (b += 1) {
+        const gbatch = w.start_batch + b * w.stride;
+        const tf0 = std.Io.Clock.real.now(w.io).nanoseconds;
         {
             var p = rows_off;
-            var ts = seq;
-            for (0..batch) |i| {
+            var ts: i64 = @intCast(gbatch * @as(u64, w.batch) + 1);
+            for (0..w.batch) |i| {
                 std.mem.writeInt(i64, cmd.items[p..][0..8], ts, .little);
                 const val: f64 = @floatFromInt(i % 100);
                 std.mem.writeInt(u64, cmd.items[p + 8 ..][0..8], @bitCast(val), .little);
                 p += 16;
                 ts += 1;
             }
-            seq += @intCast(batch);
         }
-        const tf1 = std.Io.Clock.real.now(io).nanoseconds;
-        fill_ns += tf1 - tf0;
-
-        const reply = try cli.callKind(.ingest, cmd.items);
-        call_ns += std.Io.Clock.real.now(io).nanoseconds - tf1;
-        defer gpa.free(reply);
+        const tf1 = std.Io.Clock.real.now(w.io).nanoseconds;
+        w.fill_ns_out.* += tf1 - tf0;
+        const reply = cli.callKind(.ingest, cmd.items) catch |e| {
+            const msg = std.fmt.bufPrint(w.err_buf, "批量写入传输失败（已写 {d} 点）：{s}", .{ w.sent_out.*, @errorName(e) }) catch "批量写入传输失败";
+            w.err_len.* = msg.len;
+            return;
+        };
+        defer w.gpa.free(reply);
+        w.call_ns_out.* += std.Io.Clock.real.now(w.io).nanoseconds - tf1;
         if (!std.mem.startsWith(u8, reply, "OK")) {
-            return fail("批量写入失败（已写 {d} 点）：{s}", .{ sent, reply });
+            const msg = std.fmt.bufPrint(w.err_buf, "批量写入失败（已写 {d} 点）：{s}", .{ w.sent_out.*, reply[0..@min(reply.len, 200)] }) catch "批量写入失败";
+            w.err_len.* = msg.len;
+            return;
         }
-        sent += batch;
-        batches_done += 1;
+        w.sent_out.* += w.batch;
     }
-    const t1 = std.Io.Clock.real.now(io).nanoseconds;
-    const elapsed_ns: i96 = t1 - t0;
-    const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed_ns)) / 1e9;
-    const pps: f64 = @as(f64, @floatFromInt(sent)) / elapsed_s;
-
-    std.debug.print(
-        "sxbench 结果：rows={d} batch={d} batches={d} 耗时={d:.3}s 吞吐={d:.0} 点/秒（每批 {d:.3} ms；客户端填行 {d:.3} ms/批，发送+等回包 {d:.3} ms/批）\n",
-        .{
-            sent,                                                                           batch,                                                                          batches_done, elapsed_s, pps, elapsed_s * 1000.0 / @as(f64, @floatFromInt(batches_done)),
-            @as(f64, @floatFromInt(fill_ns)) / 1e6 / @as(f64, @floatFromInt(batches_done)), @as(f64, @floatFromInt(call_ns)) / 1e6 / @as(f64, @floatFromInt(batches_done)),
-        },
-    );
 }
 
 fn fail(comptime fmt: []const u8, args: anytype) error{BenchFailed} {

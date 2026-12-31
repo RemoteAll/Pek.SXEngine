@@ -64,6 +64,9 @@ pub const Raft = struct {
     log: log_mod.Log,
     commit_index: Index = 0,
     last_applied: Index = 0,
+    /// 本地日志已确认落盘（fsync）到的最大索引（领导人在 maybeAdvanceCommit 里用它当“自己那票”）
+    /// 没落盘前不能把本地条目当作已复制 —— 组提交时多个 propose 共享一次 fsync
+    durable_index: Index = 0,
 
     // ---- 计时（毫秒） ----
     now_ms: u64 = 0,
@@ -78,6 +81,11 @@ pub const Raft = struct {
     // ---- 领导人状态（与 peers 对齐） ----
     next_index: []Index,
     match_index: []Index,
+    /// 复制流水线（窗口 1）：每个对端同时只允许一条 AppendEntries 在飞。
+    /// 回包到达时清掉标志并续发剩余条目 —— 否则每次 propose / 提交 / 心跳都会重发同一批未确认条目，
+    /// 实测（3 副本 batch=5000）同一批 80KB 条目会被重复发 8 份以上。
+    inflight: []bool,
+    inflight_ms: []u64,
 
     rng: std.Random.Xoshiro256,
     outbox: std.ArrayList(Message) = .empty,
@@ -107,6 +115,14 @@ pub const Raft = struct {
         errdefer gpa.free(match_index);
         @memset(match_index, 0);
 
+        const inflight = try gpa.alloc(bool, peers.len);
+        errdefer gpa.free(inflight);
+        @memset(inflight, false);
+
+        const inflight_ms = try gpa.alloc(u64, peers.len);
+        errdefer gpa.free(inflight_ms);
+        @memset(inflight_ms, 0);
+
         self.* = .{
             .gpa = gpa,
             .id = cfg.id,
@@ -117,6 +133,8 @@ pub const Raft = struct {
             .vote_replied = vote_replied,
             .next_index = next_index,
             .match_index = match_index,
+            .inflight = inflight,
+            .inflight_ms = inflight_ms,
             .rng = std.Random.Xoshiro256.init(cfg.seed ^ (@as(u64, cfg.id) *% 0x9E3779B97F4A7C15)),
             .now_ms = now_ms,
         };
@@ -148,6 +166,8 @@ pub const Raft = struct {
         self.gpa.free(self.vote_replied);
         self.gpa.free(self.next_index);
         self.gpa.free(self.match_index);
+        self.gpa.free(self.inflight);
+        self.gpa.free(self.inflight_ms);
         self.gpa.free(self.peers);
         self.gpa.destroy(self);
     }
@@ -234,11 +254,13 @@ pub const Raft = struct {
         const next = self.log.lastIndex() + 1;
         @memset(self.next_index, next);
         @memset(self.match_index, 0);
+        @memset(self.inflight, false);
 
         // 追加 noop：把此前任期的条目「带出来」提交（Raft §5.4.2）
         const entry = Entry{ .index = self.log.lastIndex() + 1, .term = self.term, .kind = .noop };
         try self.log.append(entry);
         try self.store.appendEntries(&.{entry});
+        self.durable_index = self.log.lastIndex();
 
         try self.broadcastAppend();
     }
@@ -250,6 +272,7 @@ pub const Raft = struct {
         if (term_changed) self.voted_for = null;
         self.leader_id = leader;
         self.votes_granted = 0;
+        @memset(self.inflight, false);
         self.resetElectionDeadline(now_ms);
         if (term_changed) {
             try self.store.saveHardState(.{ .term = self.term, .voted_for = self.voted_for });
@@ -260,6 +283,15 @@ pub const Raft = struct {
 
     /// 领导人追加一条客户端命令。返回分配到的日志索引（尚未提交）。
     pub fn propose(self: *Raft, data: []const u8) !Index {
+        const idx = try self.proposeNoSync(data);
+        try self.store.syncWal();
+        try self.markDurable(idx);
+        return idx;
+    }
+
+    /// 追加一条客户端命令但**不 fsync**（组提交用：调用方随后 `syncWal` + `markDurable`；
+    /// 落盘前该条目不会被提交，因为 maybeAdvanceCommit 把本地那票算在 `durable_index` 上）
+    pub fn proposeNoSync(self: *Raft, data: []const u8) !Index {
         if (self.role != .leader) return error.NotLeader;
         const idx = self.log.lastIndex() + 1;
         const entry = Entry{
@@ -273,11 +305,17 @@ pub const Raft = struct {
             tmp.deinit(self.gpa);
             return e;
         };
-        try self.store.appendEntries(&.{entry});
+        try self.store.appendEntriesNoSync(&.{entry});
         try self.broadcastAppend();
-        // 单节点集群自己有 1/1 票，追加即可提交；多节点此处无副作用
         try self.maybeAdvanceCommit();
         return idx;
+    }
+
+    /// 标记日志已落盘到 `upto`（含），并尝试推进提交
+    pub fn markDurable(self: *Raft, upto: Index) !void {
+        if (upto <= self.durable_index) return;
+        self.durable_index = upto;
+        try self.maybeAdvanceCommit();
     }
 
     /// 逐条把已提交条目交给状态机；回调返回错误时停在当前条目（下次重试）
@@ -305,6 +343,11 @@ pub const Raft = struct {
 
     fn sendAppend(self: *Raft, to: NodeId) !void {
         const i = self.peerPos(to) orelse return;
+        // 窗口 1 的流水线：对端已有未确认的 AppendEntries 时不再重发（否则每次 propose 都
+        // 重发整段未确认后缀，带宽与从节点 CPU 白白浪费）；仅当超时未回包（丢包 / 对端挂）
+        // 才允许重发，兑底心跳。
+        if (self.inflight[i] and self.now_ms < self.inflight_ms[i] + self.cfg.heartbeat_interval_ms * 2) return;
+
         var next = self.next_index[i];
         if (next < 1) next = 1;
         if (next < self.log.firstIndex()) next = self.log.firstIndex();
@@ -312,14 +355,27 @@ pub const Raft = struct {
         const prev_term: Term = self.log.termAt(prev_index) orelse 0;
 
         const src = self.log.sliceFrom(next, max_batch_entries);
-        const entries = try self.gpa.alloc(Entry, src.len);
+        // 单条消息既限条目数也限字节数：大 batch（如 50000 行 = 800KB 一条）不能把
+        // 512 条堆成 400MB 的消息
+        var take: usize = 0;
+        var bytes: usize = 0;
+        while (take < src.len) {
+            const dlen = src[take].data.len;
+            if (take > 0 and bytes + dlen > max_batch_bytes) break;
+            bytes += dlen;
+            take += 1;
+        }
+        const entries = try self.gpa.alloc(Entry, take);
         errdefer self.gpa.free(entries);
         var built: usize = 0;
         errdefer for (entries[0..built]) |*e| e.deinit(self.gpa);
-        for (src, 0..) |e, k| {
+        for (src[0..take], 0..) |e, k| {
             entries[k] = try e.clone(self.gpa);
             built = k + 1;
         }
+
+        self.inflight[i] = true;
+        self.inflight_ms[i] = self.now_ms;
 
         try self.outbox.append(self.gpa, .{
             .from = self.id,
@@ -335,6 +391,8 @@ pub const Raft = struct {
     }
 
     const max_batch_entries: usize = 512;
+    /// 单条 AppendEntries 的体积上限（字节）
+    const max_batch_bytes: usize = 4 * 1024 * 1024;
 
     // ------------------------- 收消息 -------------------------
 
@@ -490,6 +548,9 @@ pub const Raft = struct {
         }
 
         const verified_index: Index = prev_index + @as(Index, @intCast(req.entries.len));
+        if ((truncated_to == null or appended_from != null) and verified_index > self.durable_index) {
+            self.durable_index = verified_index;
+        }
         if (req.leader_commit > self.commit_index) {
             self.commit_index = @min(req.leader_commit, @min(verified_index, self.log.lastIndex()));
         }
@@ -502,6 +563,8 @@ pub const Raft = struct {
         if (msg.term != self.term) return;
         const i = self.peerPos(msg.from) orelse return;
         const reply = msg.payload.append_entries_reply;
+        // 对端已回包（无论成败）：清掉在飞标志，下面按需续发
+        self.inflight[i] = false;
 
         if (reply.success) {
             if (reply.match_index > self.match_index[i]) {
@@ -531,7 +594,8 @@ pub const Raft = struct {
 
             var count: usize = 0;
             for (self.peers, 0..) |p, i| {
-                const m: Index = if (p == self.id) self.log.lastIndex() else self.match_index[i];
+                // 领导人的“自己那票”只能算到已落盘的位置（durable_index），不是内存日志末尾
+                const m: Index = if (p == self.id) self.durable_index else self.match_index[i];
                 if (m >= n) count += 1;
             }
             if (count >= self.majority()) {
