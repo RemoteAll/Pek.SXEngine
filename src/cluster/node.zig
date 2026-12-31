@@ -579,47 +579,75 @@ pub const Node = struct {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             const now = nowMs(self.io);
-            for (self.groups.items) |g| {
-                try g.raft.tick(now);
-                try self.maybeCompactLocked(g);
-            }
+            for (self.groups.items) |g| try g.raft.tick(now);
             try self.processLocked(&out.list);
         }
         self.flushOutbox(&out);
         self.apply_cond.broadcast(self.io);
+        // 快照/截断：锁内只序列化，落盘在锁外（避免 18MB fsync 卡住写入）
+        self.compactOutsideLock() catch |e| {
+            log.warn("节点 {d} 快照任务出错：{s}", .{ self.id, @errorName(e) });
+        };
     }
 
 
-    /// 领导者做快照 + 日志/WAL 截断（只数据组；阈值随快照推进翻倍，避免每次都全量重写）。
-    /// 只有「所有对端都已确认到 last_applied」才做：快照 = 当前状态机，正好对应 last_applied。
-    fn maybeCompactLocked(self: *Node, g: *Group) !void {
-        if (g.app != .data) return;
-        if (g.raft.role != .leader) return;
-        const idx = g.raft.last_applied;
-        const snap_i = g.raft.log.snapshot_index;
-        if (idx <= snap_i) return;
-        const threshold: Index = @max(256, snap_i);
-        if (idx - snap_i < threshold) return;
-        var min_match: Index = idx;
-        for (g.raft.peers, 0..) |p, i| {
-            if (p == self.id) continue;
-            if (g.raft.match_index[i] < min_match) min_match = g.raft.match_index[i];
-        }
-        if (min_match < idx) return;
-
+    /// 快照 + 日志/WAL 截断（只数据组；只领导者；阈值 max(256, snapshot_index)）。
+    /// 分三段：① 锁内判断 + 把状态机序列化到内存；② **锁外**写快照文件（fsync）；
+    /// ③ 回锁内截断内存日志 + 重写 WAL。一轮只做一个组。
+    fn compactOutsideLock(self: *Node) !void {
         var snap_buf: std.ArrayList(u8) = .empty;
         defer snap_buf.deinit(self.gpa);
-        g.app.data.writeSnapshot(self.gpa, &snap_buf) catch |e| {
-            log.err("节点 {d} 组 {d} 生成快照失败：{s}", .{ self.id, g.id, @errorName(e) });
-            return;
-        };
-        const term = g.raft.log.termAt(idx) orelse return;
-        g.store_file.saveSnapshot(idx, term, snap_buf.items) catch |e| {
+        var target: ?*Group = null;
+        var snap_idx: Index = 0;
+        var snap_term: types.Term = 0;
+
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            for (self.groups.items) |g| {
+                if (g.app != .data) continue;
+                if (g.raft.role != .leader) continue;
+                const idx = g.raft.last_applied;
+                const snap_i = g.raft.log.snapshot_index;
+                if (idx <= snap_i) continue;
+                const threshold: Index = @max(256, snap_i);
+                if (idx - snap_i < threshold) continue;
+                // 只有「所有对端都确认到 last_applied」才做：快照 = 当前状态机，正好对应 last_applied
+                var min_match: Index = idx;
+                for (g.raft.peers, 0..) |p, i| {
+                    if (p == self.id) continue;
+                    if (g.raft.match_index[i] < min_match) min_match = g.raft.match_index[i];
+                }
+                if (min_match < idx) continue;
+                const term = g.raft.log.termAt(idx) orelse continue;
+                g.app.data.writeSnapshot(self.gpa, &snap_buf) catch |e| {
+                    log.err("节点 {d} 组 {d} 生成快照失败：{s}", .{ self.id, g.id, @errorName(e) });
+                    return;
+                };
+                snap_idx = idx;
+                snap_term = term;
+                target = g;
+                break;
+            }
+        }
+        const g = target orelse return;
+
+        // 锁外落盘（这里是大小 18MB 级别的写入 + fsync，不能占着节点锁）
+        g.store_file.saveSnapshot(snap_idx, snap_term, snap_buf.items) catch |e| {
             log.err("节点 {d} 组 {d} 写快照失败：{s}", .{ self.id, g.id, @errorName(e) });
             return;
         };
-        try g.raft.compactLogTo(idx);
-        log.info("节点 {d} 组 {d} 快照完成：index={d} 快照 {d} 字节，日志剩 {d} 条", .{ self.id, g.id, idx, snap_buf.items.len, g.raft.log.entries.items.len });
+
+        // 回锁内截断日志（期间可能又进了新条目，只截断到 snap_idx）
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (g.raft.last_applied < snap_idx) return;
+            g.raft.compactLogTo(snap_idx) catch |e| {
+                log.err("节点 {d} 组 {d} 截断日志/WAL 失败：{s}", .{ self.id, g.id, @errorName(e) });
+                return;
+            };
+        }
     }
 
     /// 锁内：应用所有组已提交条目 → 同步新 vgroup → 收集出箱
