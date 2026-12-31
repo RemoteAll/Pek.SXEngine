@@ -31,21 +31,9 @@ fn field(reply: []const u8, comptime key: []const u8) ?[]const u8 {
     return reply[start..end];
 }
 
-/// 发一条客户端命令（短连接）
+/// 发一条客户端命令（复用节点运行时的短连接调用，不再自己拼帧）
 fn ctl(io: std.Io, addr: []const u8, cmd: []const u8) ![]u8 {
-    const a = try node_mod.parseListenAddr(addr);
-    const stream = a.connect(io, .{ .mode = .stream }) catch |e| return e;
-    defer stream.close(io);
-
-    const conn = try gpa.create(net.Conn);
-    defer gpa.destroy(conn);
-    conn.init(gpa, io, stream);
-
-    try conn.writeFrame(.client_request, cmd);
-    var frame = (try conn.readFrame()) orelse return error.ConnectionClosed;
-    defer frame.deinit();
-    if (frame.kind != .client_reply) return error.UnexpectedFrame;
-    return gpa.dupe(u8, frame.payload);
+    return node_mod.clientCall(gpa, io, addr, cmd);
 }
 
 fn getStatus(io: std.Io, addr: []const u8) !Status {
@@ -92,6 +80,49 @@ fn countNodesIs(io: std.Io, addr: []const u8, want: usize) !bool {
     if (!std.mem.startsWith(u8, reply, "OK ")) return false;
     const n = std.fmt.parseInt(usize, field(reply, "OK ") orelse return false, 10) catch return false;
     return n == want;
+}
+
+const GroupInfo = struct {
+    role: RoleE,
+    leader: u32,
+    applied: u64,
+};
+
+/// 从 `GROUPS` 输出里取指定组那一行
+fn groupInfo(io: std.Io, addr: []const u8, gid: u32) !GroupInfo {
+    const reply = try ctl(io, addr, "GROUPS");
+    defer gpa.free(reply);
+    var want_buf: [24]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "group={d} ", .{gid});
+    var lines = std.mem.splitScalar(u8, reply, '\n');
+    while (lines.next()) |ln| {
+        if (std.mem.startsWith(u8, ln, want)) {
+            return .{
+                .role = std.meta.stringToEnum(RoleE, field(ln, "role=") orelse return error.BadReply) orelse return error.BadReply,
+                .leader = try std.fmt.parseInt(u32, field(ln, "leader=") orelse return error.BadReply, 10),
+                .applied = try std.fmt.parseInt(u64, field(ln, "applied=") orelse return error.BadReply, 10),
+            };
+        }
+    }
+    return error.GroupNotFound;
+}
+
+fn groupsCountIs(io: std.Io, addr: []const u8, want: usize) !bool {
+    const reply = ctl(io, addr, "STATUS") catch return false;
+    defer gpa.free(reply);
+    // 注意：必须带前导空格，"groups=" 会误命中 "vgroups="
+    const n = std.fmt.parseInt(usize, field(reply, " groups=") orelse return false, 10) catch return false;
+    return n == want;
+}
+
+/// 找出该组当前 leader 在 addrs 中的下标
+fn findGroupLeaderIdx(io: std.Io, addrs: []const []const u8, gid: u32) !?usize {
+    for (addrs, 0..) |a, i| {
+        if (a.len == 0) continue;
+        const gi = groupInfo(io, a, gid) catch continue;
+        if (gi.role == .leader) return i;
+    }
+    return null;
 }
 
 test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕机重选主 / 节点重启追平" {
@@ -151,8 +182,9 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
     const addr_slice: []const []const u8 = addrs[0..3];
 
     // 2) 选出唯一 leader
-    const li = try waitLeader(io, addr_slice, null, 200);
-    std.debug.print("集成测试：leader id={d}（下标 {d}）\n", .{ li + 1, li });
+    const li_first = try waitLeader(io, addr_slice, null, 200);
+    std.debug.print("集成测试：leader id={d}（下标 {d}）\n", .{ li_first + 1, li_first });
+    var li = li_first;
 
     // 其余节点应为 follower 且认识这个 leader
     {
@@ -213,6 +245,113 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
         }.p);
     }
     std.debug.print("集成测试：ADD_NODE ×3 + CREATE_VGROUP 已在 3 节点生效\n", .{});
+
+    // 4b) 数据路径：meta 提交 CREATE_VGROUP 后，3 个副本各自建出数据组 group 1
+    for (0..3) |i| {
+        const c = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addrs[i] };
+        try waitUntil(io, 150, c, struct {
+            fn p(x: @TypeOf(c)) !bool {
+                return groupsCountIs(x.io, x.addr, 2);
+            }
+        }.p);
+    }
+
+    // 等 vgroup 1 选主
+    var vg_leader: ?usize = null;
+    {
+        var k: usize = 0;
+        while (k < 200 and vg_leader == null) : (k += 1) {
+            vg_leader = try findGroupLeaderIdx(io, addr_slice, 1);
+            if (vg_leader == null) sleepMs(io, 50);
+        }
+    }
+    try std.testing.expect(vg_leader != null);
+    std.debug.print("集成测试：vgroup 1 leader id={d}\n", .{vg_leader.? + 1});
+
+    // 从「非 vgroup leader」的节点发 INSERT（验证自动转发），共 3 条 1.5/2.5/3.5
+    {
+        const via = (vg_leader.? + 1) % 3;
+        const cmds = [_][]const u8{
+            "INSERT sensor_1 100 1.5",
+            "INSERT sensor_1 200 2.5",
+            "INSERT sensor_1 300 3.5",
+        };
+        for (cmds) |cmd| {
+            const reply = try ctl(io, addrs[via], cmd);
+            defer gpa.free(reply);
+            if (!std.mem.startsWith(u8, reply, "OK")) {
+                std.debug.print("INSERT 回应异常：{s}\n", .{reply});
+                return error.UnexpectedReply;
+            }
+        }
+    }
+
+    // 任意节点 AGG（自动转发到 vgroup leader）：3 条、总和 7.5
+    for (0..3) |i| {
+        const c = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addrs[i] };
+        try waitUntil(io, 150, c, struct {
+            fn p(x: @TypeOf(c)) !bool {
+                const reply = ctl(x.io, x.addr, "AGG sensor_1 0 1000") catch return false;
+                defer gpa.free(reply);
+                const cs = field(reply, "count=") orelse return false;
+                const n = std.fmt.parseInt(usize, cs, 10) catch return false;
+                return n == 3;
+            }
+        }.p);
+    }
+    {
+        const reply = try ctl(io, addrs[0], "AGG sensor_1 0 250");
+        defer gpa.free(reply);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "count=2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "sum=4") != null);
+    }
+    {
+        const reply = try ctl(io, addrs[0], "QUERY sensor_1 0 1000 10");
+        defer gpa.free(reply);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "OK n=3") != null);
+    }
+    std.debug.print("集成测试：INSERT ×3（经非 leader 转发）+ AGG/QUERY 3 节点一致\n", .{});
+
+    // vgroup leader 宕机 → 数据组重选主 → 继续写 → 重启节点追平
+    {
+        const killed = vg_leader.?;
+        nodes[killed].?.stop();
+        nodes[killed] = null;
+        var new_vg_leader: ?usize = null;
+        var k: usize = 0;
+        while (k < 200 and new_vg_leader == null) : (k += 1) {
+            new_vg_leader = try findGroupLeaderIdx(io, addr_slice, 1);
+            if (new_vg_leader == null) sleepMs(io, 50);
+        }
+        try std.testing.expect(new_vg_leader != null);
+        try std.testing.expect(new_vg_leader.? != killed);
+
+        const survivor = (killed + 1) % 3;
+        const reply = try ctl(io, addrs[survivor], "INSERT sensor_1 400 4.5");
+        defer gpa.free(reply);
+        try std.testing.expect(std.mem.startsWith(u8, reply, "OK"));
+
+        // 重启被停的节点（同一数据目录）：本地 SHOW_TABLES 1 追平 rows=4
+        nodes[killed] = try node_mod.Node.start(gpa, io, .{
+            .id = @intCast(killed + 1),
+            .listen = addrs[killed],
+            .peers = &peers,
+            .data_dir = dirs[killed],
+            .tick_ms = 20,
+        });
+        const c = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addrs[killed] };
+        try waitUntil(io, 250, c, struct {
+            fn p(x: @TypeOf(c)) !bool {
+                const r = ctl(x.io, x.addr, "SHOW_TABLES 1") catch return false;
+                defer gpa.free(r);
+                return std.mem.indexOf(u8, r, "rows=4") != null;
+            }
+        }.p);
+        std.debug.print("集成测试：vgroup leader 宕机重选主 + 重启节点日志重放追平（rows=4）\n", .{});
+    }
+
+    // 重新确认元数据组 leader（vgroup 测试期间可能换过主）
+    li = try waitLeader(io, addr_slice, null, 200);
 
     // 5) 非 leader 写命令被拒绝，并带 leader 提示
     {

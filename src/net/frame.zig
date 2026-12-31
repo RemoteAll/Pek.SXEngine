@@ -1,89 +1,80 @@
-//! 集群统一帧协议：[u32 长度][u8 类型][负载]，小端。
+//! 集群统一帧协议：`[u32 长度][u8 类型][负载]`，小端。
 //!
-//! - 同一 TCP 连接上可连续收发多帧（`Conn` 持有读 / 写缓冲，不丢粘包数据）
-//! - 类型：`raft`（Raft RPC）、`client_request`（管理/接入命令）、`client_reply`
+//! 长度前缀帧的读写（读缓冲 / 写缓冲 / 粘包 / 长度上限）已下沉到公共库
+//! `zzig.framing.Conn`；本文件只保留**本协议的语义**：首字节是 `Kind`
+//! （raft / client_request / client_reply），并做类型校验与文案化的失败日志。
 
 const std = @import("std");
+const zzig = @import("zzig");
 const log = @import("../log_tag.zig");
 
 pub const Kind = enum(u8) {
     raft = 1,
     client_request = 2,
     client_reply = 3,
+    /// 二进制批量写入：payload 直接是引擎命令字节（op_insert / op_insert_batch），服务端零解析直接进 Raft/WAL
+    ingest = 4,
 };
 
 pub const max_payload_len: usize = 64 * 1024 * 1024;
-const header_len: usize = 5;
 
 pub const Frame = struct {
     gpa: std.mem.Allocator,
     kind: Kind,
-    payload: []const u8,
+    /// 整帧负载（首字节 = Kind），由 `deinit` 释放
+    raw: []const u8,
+
+    /// 业务负载（去掉首字节的类型）
+    pub fn payload(self: *const Frame) []const u8 {
+        return self.raw[1..];
+    }
 
     pub fn deinit(self: *Frame) void {
-        if (self.payload.len > 0) self.gpa.free(self.payload);
-        self.payload = &.{};
+        if (self.raw.len > 0) self.gpa.free(self.raw);
+        self.raw = &.{};
     }
 };
 
-/// 一条 TCP 连接（持有读写缓冲，保证同一连接多帧不丢数据）
+/// 一条 TCP 连接（底层复用 `zzig.framing.Conn` 的读写缓冲）
 pub const Conn = struct {
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    reader: std.Io.net.Stream.Reader,
-    writer: std.Io.net.Stream.Writer,
-    rbuf: [16 * 1024]u8,
-    wbuf: [16 * 1024]u8,
+    inner: zzig.framing.Conn,
 
     /// 初始化（`Conn` 必须已稳定落在最终地址上，例如堆分配，不能栈上拷贝）
     pub fn init(self: *Conn, gpa: std.mem.Allocator, io: std.Io, stream: std.Io.net.Stream) void {
-        self.gpa = gpa;
-        self.io = io;
-        self.reader = stream.reader(io, &self.rbuf);
-        self.writer = stream.writer(io, &self.wbuf);
+        self.inner.init(gpa, io, stream, max_payload_len);
     }
 
     /// 读一帧；对端正常关闭返回 null
     pub fn readFrame(self: *Conn) !?Frame {
-        var hdr: [header_len]u8 = undefined;
-        const n = try self.reader.interface.readSliceShort(&hdr);
-        if (n == 0) return null; // 对端关闭
-        if (n < hdr.len) try self.reader.interface.readSliceAll(hdr[n..]);
-
-        const payload_len = std.mem.readInt(u32, hdr[0..4], .little);
-        const kind = std.enums.fromInt(Kind, hdr[4]) orelse {
-            log.warn("读到非法帧类型：kind={d}（期望 1..3）", .{hdr[4]});
+        const raw = (try self.inner.readFrame()) orelse return null;
+        if (raw.len == 0) {
+            log.warn("读到空帧：缺少类型字节（期望 1..3）", .{});
+            self.inner.gpa.free(raw);
+            return error.InvalidFrameKind;
+        }
+        const kind = std.enums.fromInt(Kind, raw[0]) orelse {
+            log.warn("读到非法帧类型：kind={d}（期望 1..3）", .{raw[0]});
+            self.inner.gpa.free(raw);
             return error.InvalidFrameKind;
         };
-        if (payload_len > max_payload_len) {
-            log.err("拒绝超大帧：声明 {d} 字节，超过上限 {d}", .{ payload_len, max_payload_len });
-            return error.FrameTooLarge;
-        }
-
-        const payload = try self.gpa.alloc(u8, payload_len);
-        errdefer self.gpa.free(payload);
-        if (payload_len > 0) try self.reader.interface.readSliceAll(payload);
-        return .{ .gpa = self.gpa, .kind = kind, .payload = payload };
+        return .{ .gpa = self.inner.gpa, .kind = kind, .raw = raw };
     }
 
+    /// 写一帧：`[u32 长度][kind][payload]`
     pub fn writeFrame(self: *Conn, kind: Kind, payload: []const u8) !void {
-        if (payload.len > max_payload_len) return error.FrameTooLarge;
-        var hdr: [header_len]u8 = undefined;
-        std.mem.writeInt(u32, hdr[0..4], @intCast(payload.len), .little);
-        hdr[4] = @backingInt(kind);
-        try self.writer.interface.writeAll(&hdr);
-        if (payload.len > 0) try self.writer.interface.writeAll(payload);
-        try self.writer.interface.flush();
+        if (payload.len + 1 > max_payload_len) return error.FrameTooLarge;
+        const k: [1]u8 = .{@backingInt(kind)};
+        try self.inner.writeFrame(&.{ &k, payload });
     }
 };
 
 /// 一次性写一帧（短连接场景：发完即关，不需要持有 Conn）
 pub fn writeFrameOnce(io: std.Io, stream: std.Io.net.Stream, kind: Kind, payload: []const u8) !void {
-    if (payload.len > max_payload_len) return error.FrameTooLarge;
+    if (payload.len + 1 > max_payload_len) return error.FrameTooLarge;
     var wbuf: [8 * 1024]u8 = undefined;
     var w = stream.writer(io, &wbuf);
-    var hdr: [header_len]u8 = undefined;
-    std.mem.writeInt(u32, hdr[0..4], @intCast(payload.len), .little);
+    var hdr: [5]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], @intCast(payload.len + 1), .little);
     hdr[4] = @backingInt(kind);
     try w.interface.writeAll(&hdr);
     if (payload.len > 0) try w.interface.writeAll(payload);
@@ -101,24 +92,25 @@ test "帧收发往返（本地回环连接）" {
     defer server.deinit(io);
     const port = server.socket.address.getPort();
 
-    var accept_thread = try std.Thread.spawn(.{}, struct {
-        fn run(srv: *std.Io.net.Server, io2: std.Io, gpa2: std.mem.Allocator, p: u16, a: *const std.Io.net.IpAddress) !void {
-            _ = p;
-            _ = a;
-            const s = try srv.accept(io2);
-            defer s.close(io2);
-            var c: *Conn = try gpa2.create(Conn);
-            defer gpa2.destroy(c);
-            c.init(gpa2, io2, s);
-            var f = (try c.readFrame()) orelse return error.NoFrame;
+    const Ctx = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+
+        fn run(ctx: *@This()) void {
+            const s = ctx.srv.accept(ctx.io) catch return;
+            defer s.close(ctx.io);
+            const c = ctx.gpa.create(Conn) catch return;
+            defer ctx.gpa.destroy(c);
+            c.init(ctx.gpa, ctx.io, s);
+            var f = (c.readFrame() catch return) orelse return;
             defer f.deinit();
-            try c.writeFrame(.client_reply, f.payload);
+            c.writeFrame(.client_reply, f.payload()) catch return;
         }
-        fn threadEntry(srv: *std.Io.net.Server, io2: std.Io, gpa2: std.mem.Allocator, p: u16, a: *const std.Io.net.IpAddress) void {
-            run(srv, io2, gpa2, p, a) catch |e| log.err("测试服务端出错：{s}", .{@errorName(e)});
-        }
-    }.threadEntry, .{ &server, io, gpa, port, &addr });
-    defer accept_thread.join();
+    };
+    var ctx = Ctx{ .srv = &server, .io = io, .gpa = gpa };
+    const t = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+    defer t.join();
 
     const caddr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
     const stream = try caddr.connect(io, .{ .mode = .stream });
@@ -130,5 +122,5 @@ test "帧收发往返（本地回环连接）" {
     var reply = (try conn.readFrame()) orelse return error.NoReply;
     defer reply.deinit();
     try std.testing.expectEqual(Kind.client_reply, reply.kind);
-    try std.testing.expectEqualStrings("PING", reply.payload);
+    try std.testing.expectEqualStrings("PING", reply.payload());
 }

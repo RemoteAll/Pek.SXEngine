@@ -1,9 +1,10 @@
 ﻿# Pek.SXEngine 一键回归：构建 -> 单元测试 -> 3 节点 TCP 集成测试
 # 退出码：0 = 全部通过；1 = 有步骤失败
-# 用法： powershell -ExecutionPolicy Bypass -File tools\regression.ps1 [-SkipIntegration]
+# 用法： powershell -ExecutionPolicy Bypass -File tools\regression.ps1 [-SkipIntegration] [-SkipBench]
 
 param(
-    [switch]$SkipIntegration
+    [switch]$SkipIntegration,
+    [switch]$SkipBench
 )
 
 $ErrorActionPreference = 'Continue'
@@ -70,6 +71,39 @@ if (-not $SkipIntegration) {
     Invoke-Step -Name 'integration' -ZigArgs @('build', 'integration', '--summary', 'all', "-Drerun-nonce=$nonce") -MinTests $MinIntegrationTests
 } else {
     Write-Report '[SKIP] integration: 由 -SkipIntegration 显式跳过'
+}
+
+# bench 冒烟（4 节点 3 副本）：守护「Raft 发送退化成秒级」这类回归
+# 实测基准（2026-12-31，ReleaseFast）：rows=40000 batch=2000 约 0.4s；
+# 退化时（每条 Raft 消息新建 TCP 连接）同样规模需 30s+ 且逐批指数变慢。
+if (-not $SkipBench) {
+    $benchLog = Join-Path $env:TEMP ("sxengine-reg-bench-" + $stamp + ".txt")
+    $relOut = Join-Path $env:TEMP ("sxengine-reg-release-" + $stamp + ".txt")
+    & zig build -Doptimize=ReleaseFast *> $relOut
+    $relCode = $LASTEXITCODE
+    $benchCode = -1
+    $benchSecs = 0.0
+    if ($relCode -eq 0) {
+        $dataDir = Join-Path $env:TEMP ("sxengine-bench-" + $stamp)
+        if (Test-Path $dataDir) { Remove-Item -Recurse -Force $dataDir }
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        & (Join-Path $root 'zig-out\bin\sxbench.exe') '--nodes=4' '--replicas=3' '--rows=40000' '--batch=2000' ("--data-dir=" + $dataDir) *> $benchLog
+        $benchCode = $LASTEXITCODE
+        $sw.Stop()
+        $benchSecs = [math]::Round($sw.Elapsed.TotalSeconds, 2)
+        Remove-Item -Recurse -Force $dataDir -ErrorAction SilentlyContinue
+    }
+    if (($relCode -eq 0) -and ($benchCode -eq 0) -and ($benchSecs -le 20)) {
+        Write-Report ("[PASS] bench-smoke: exit={0} 耗时={1}s（阈值 <= 20s）" -f $benchCode, $benchSecs)
+    } else {
+        Write-Report ("[FAIL] bench-smoke: releaseExit={0} exit={1} 耗时={2}s（阈值 <= 20s）" -f $relCode, $benchCode, $benchSecs)
+        if (Test-Path $benchLog) {
+            (Get-Content -Path $benchLog -Encoding UTF8 -ErrorAction SilentlyContinue) | Select-Object -Last 10 | ForEach-Object { Write-Report $_ }
+        }
+        $script:failed = $true
+    }
+} else {
+    Write-Report '[SKIP] bench-smoke: 由 -SkipBench 显式跳过'
 }
 
 if ($script:failed) {

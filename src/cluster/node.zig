@@ -1,23 +1,32 @@
-//! 节点运行时：把 Raft 核心接到真实 TCP 上。
+﻿//! 节点运行时：多个 Raft 组（meta group 0 + 每个 vgroup 一个数据组）接到真实 TCP 上。
 //!
-//! - 当前阶段：一个 meta group（元数据 Raft 组）承载集群元数据（节点表、vgroup 分配表）
-//! - tick 线程：每 `tick_ms` 推进 Raft（选主 / 心跳），发送 outbox 消息
+//! - 组 0 = 元数据组（状态机 `Meta`：节点表 / vgroup 分配）
+//! - 组 >=1 = 数据组（状态机 `tsdb.engine.Engine`：表 + 时间序列行）
+//!   meta 提交 `create_vgroup` 后，所有副本节点自动建本地组（`reconcileVGroupsLocked`）
+//! - tick 线程：每 `tick_ms` 推进所有组（选主 / 心跳），发送 outbox 消息
 //! - 监听线程：`accept` → 每连接一个线程读帧（Raft RPC 或客户端命令）
-//! - 线程模型：`mutex` 保护 raft + meta（Raft 纯状态机自身不是线程安全的）；
+//! - 线程模型：一把 `mutex` 保护全部组（Raft 纯状态机自身不是线程安全的）；
 //!   **网络 I/O 一律在锁外做**，避免阻塞状态机。
+//! - 数据请求路由：表名 → vgroup → 组 leader；本节点不是 leader 就转发（客户端无感知）。
 
 const std = @import("std");
+const zzig = @import("zzig");
 const log = @import("../log_tag.zig");
 const types = @import("../raft/types.zig");
 const storage = @import("../raft/storage.zig");
 const raft_mod = @import("../raft/raft.zig");
 const meta_mod = @import("meta.zig");
+const shard = @import("shard.zig");
+const engine_mod = @import("../tsdb/engine.zig");
 const net = @import("../net/frame.zig");
+const client_mod = @import("../net/client.zig");
 
 const NodeId = types.NodeId;
+const Index = types.Index;
 const Message = types.Message;
 const Raft = raft_mod.Raft;
 const Meta = meta_mod.Meta;
+const Engine = engine_mod.Engine;
 
 pub const PeerAddr = struct {
     id: NodeId,
@@ -30,9 +39,54 @@ pub const Config = struct {
     listen: []const u8,
     /// 集群全部节点（含自身）的 id + 地址
     peers: []const PeerAddr,
-    /// 数据目录（放 meta / log.wal）
+    /// 数据目录（每个组落在 `<data_dir>/group-<id>/`）
     data_dir: []const u8,
     tick_ms: u64 = 20,
+};
+
+pub const meta_group_id: u32 = 0;
+
+const GroupKind = enum { meta, data };
+
+/// 一个 Raft 组：Raft 核心 + 持久化 + 应用层状态机
+const Group = struct {
+    id: u32,
+    raft: *Raft,
+    store_file: *storage.FileStore,
+    app: App,
+
+    const App = union(enum) {
+        meta: Meta,
+        data: Engine,
+    };
+};
+
+/// 待发出的 Raft 消息（带所属组 id：帧负载 = [u32 group_id][message bytes]）
+const Outbound = struct {
+    group_id: u32,
+    msg: Message,
+};
+
+const Outbox = struct {
+    gpa: std.mem.Allocator,
+    list: std.ArrayList(Outbound) = .empty,
+
+    fn deinit(self: *Outbox) void {
+        for (self.list.items) |*o| o.msg.deinit(self.gpa);
+        self.list.deinit(self.gpa);
+    }
+};
+
+/// 数据请求路由结果
+const Route = union(enum) {
+    /// 本节点是该 vgroup 的 leader，本地处理
+    local: *Group,
+    /// 转发给该节点（leader 或副本）
+    forward: NodeId,
+    /// 还没有创建任何 vgroup
+    no_vgroup,
+    /// 组存在但还没选出 leader
+    no_leader,
 };
 
 pub const Node = struct {
@@ -45,17 +99,30 @@ pub const Node = struct {
     tick_ms: u64,
 
     mutex: std.Io.Mutex = .init,
-    raft: *Raft,
-    meta: Meta,
-    store_file: *storage.FileStore,
+    groups: std.ArrayList(*Group) = .empty,
 
     listener: std.Io.net.Server,
     bind_addr: std.Io.net.IpAddress,
     running: std.atomic.Value(bool) = .init(true),
+    /// 与 peers 对齐：对端发送失败后到该时间戳（ms）之前不再尝试连接（避开同步 connect 阻塞 tick 线程）
+    peer_down_until: []std.atomic.Value(u64) = &.{},
+    /// 与 peers 对齐的**长连接**（只给发送线程用，无锁）：
+    /// 每条 Raft 消息都新建 TCP 连接会导致发送线程吞吐暴跌（实测 4 节点基准从毫秒级退化到秒级），
+    /// 并且对端每接受一条连接就 spawn 一个线程。写失败就关掉置 null，下条消息重连。
+    peer_streams: []?std.Io.net.Stream = &.{},
     /// 活动连接数：stop 时等它归零再释放内存（避免连接线程还在用 self）
     active_conns: std.atomic.Value(u32) = .init(0),
+    /// 已接受的连接清单：stop 时主动 close 这些长连接，让连接线程的 readFrame 立刻返回（否则线程不退出）
+    conn_mutex: std.Io.Mutex = .init,
+    conn_streams: std.ArrayList(std.Io.net.Stream) = .empty,
     tick_thread: ?std.Thread = null,
     serve_thread: ?std.Thread = null,
+    // 发送线程：tick / 连接线程只入队，真正的 connect + 写帧在这里做
+    // （对端宕机时 connect 可能阻塞 1~2 秒，不能让它阻塞选举计时）
+    send_mutex: std.Io.Mutex = .init,
+    send_cond: std.Io.Condition = .init,
+    send_list: std.ArrayList(Outbound) = .empty,
+    send_thread: ?std.Thread = null,
 
     // ------------------------- 启动 / 停止 -------------------------
 
@@ -88,16 +155,6 @@ pub const Node = struct {
             return error.SelfNotInPeers;
         }
 
-        const store_file = storage.FileStore.open(gpa, io, data_dir) catch |e| {
-            log.err("启动节点 {d} 失败：打开数据目录 {s} 出错：{s}", .{ cfg.id, data_dir, @errorName(e) });
-            return e;
-        };
-        errdefer store_file.close();
-
-        const ids = try gpa.alloc(NodeId, peers.len);
-        defer gpa.free(ids);
-        for (peers, 0..) |p, i| ids[i] = p.id;
-
         const bind_addr = parseListenAddr(listen) catch |e| {
             log.err("启动节点 {d} 失败：监听地址 {s} 不是 host:port 格式：{s}", .{ cfg.id, listen, @errorName(e) });
             return e;
@@ -108,13 +165,6 @@ pub const Node = struct {
         };
         errdefer listener.deinit(io);
 
-        const now = nowMs(io);
-        const raft = Raft.init(gpa, .{ .id = cfg.id, .peers = ids }, .{ .file = store_file }, now) catch |e| {
-            log.err("启动节点 {d} 失败：初始化 Raft（数据目录 {s}）出错：{s}", .{ cfg.id, data_dir, @errorName(e) });
-            return e;
-        };
-        errdefer raft.deinit();
-
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -123,14 +173,28 @@ pub const Node = struct {
             .data_dir = data_dir,
             .peers = peers,
             .tick_ms = if (cfg.tick_ms == 0) 20 else cfg.tick_ms,
-            .raft = raft,
-            .meta = Meta.init(gpa),
-            .store_file = store_file,
+            .groups = .empty,
             .listener = listener,
             .bind_addr = listenAddr(&listener, bind_addr),
         };
 
-        // 线程：监听 + tick
+        // 对端退避表（与 peers 对齐）
+        self.peer_down_until = try gpa.alloc(std.atomic.Value(u64), peers.len);
+        for (self.peer_down_until) |*p| p.* = std.atomic.Value(u64).init(0);
+
+        // 对端长连接表（懒建，发消息时才 connect）
+        self.peer_streams = try gpa.alloc(?std.Io.net.Stream, peers.len);
+        @memset(self.peer_streams, null);
+
+        // 组 0：元数据组（成员 = --peers 的节点 id）
+        const ids = try gpa.alloc(NodeId, peers.len);
+        defer gpa.free(ids);
+        for (peers, 0..) |p, i| ids[i] = p.id;
+        _ = self.createGroup(meta_group_id, .meta, ids, nowMs(io)) catch |e| {
+            log.err("启动节点 {d} 失败：初始化元数据组出错：{s}", .{ cfg.id, @errorName(e) });
+            return e;
+        };
+
         self.serve_thread = std.Thread.spawn(.{}, serveThread, .{self}) catch |e| {
             log.err("启动节点 {d} 失败：创建监听线程出错：{s}", .{ cfg.id, @errorName(e) });
             return e;
@@ -140,17 +204,21 @@ pub const Node = struct {
             self.running.store(false, .release);
             return e;
         };
+        self.send_thread = std.Thread.spawn(.{}, sendThread, .{self}) catch |e| {
+            log.err("启动节点 {d} 失败：创建发送线程出错：{s}", .{ cfg.id, @errorName(e) });
+            self.running.store(false, .release);
+            return e;
+        };
 
-        log.info("节点 {d} 已启动：监听 {s}（实际端口 {d}），peers={d}，数据目录 {s}", .{
-            self.id, self.listen, self.boundPort(), self.peers.len, self.data_dir,
+        log.info("节点 {d} 已启动：监听 {s}（实际端口 {d}），peers={d}，数据目录 {s}，Raft 组 {d} 个", .{
+            self.id, self.listen, self.boundPort(), self.peers.len, self.data_dir, self.groups.items.len,
         });
         return self;
     }
 
-    /// 停止并释放（先置停止标志 + 回连唤醒 accept，再 join 线程）
+    /// 停止并释放（先置停止标志 + 回连唤醒 accept，再 join 线程、等连接线程退出）
     pub fn stop(self: *Node) void {
         if (!self.running.swap(false, .acq_rel)) return;
-        // 唤醒阻塞在 accept 的监听线程
         if (self.bind_addr.connect(self.io, .{ .mode = .stream })) |s| {
             s.close(self.io);
         } else |_| {}
@@ -162,7 +230,21 @@ pub const Node = struct {
             t.join();
             self.serve_thread = null;
         }
-        // 等连接线程退出（最多 2 秒；正常客户端已断开，几乎立即归零）
+        // 唤醒并等发送线程退出（退出前会把队列里剩余消息发完/丢掉）
+        self.send_cond.broadcast(self.io);
+        if (self.send_thread) |t| {
+            t.join();
+            self.send_thread = null;
+        }
+        for (self.send_list.items) |*o| o.msg.deinit(self.gpa);
+        self.send_list.deinit(self.gpa);
+        // 关掉所有已接受的长连接，让仍在 readFrame 的连接线程立刻返回（否则它们永运不退出）
+        {
+            self.conn_mutex.lockUncancelable(self.io);
+            for (self.conn_streams.items) |s| s.close(self.io);
+            self.conn_streams.clearRetainingCapacity();
+            self.conn_mutex.unlock(self.io);
+        }
         var waited: u32 = 0;
         while (self.active_conns.load(.acquire) > 0 and waited < 400) : (waited += 1) {
             std.Io.sleep(self.io, .{ .nanoseconds = 5 * std.time.ns_per_ms }, .awake) catch {};
@@ -170,10 +252,19 @@ pub const Node = struct {
         if (self.active_conns.load(.acquire) > 0) {
             log.warn("节点 {d} 停止时仍有 {d} 个连接线程未退出（等待超时）", .{ self.id, self.active_conns.load(.acquire) });
         }
+        self.conn_streams.deinit(self.gpa);
         self.listener.deinit(self.io);
-        self.raft.deinit();
-        self.meta.deinit();
-        self.store_file.close();
+
+        // 关掉发往各对端的长连接（发送线程已 join，这里独占）
+        for (self.peer_streams) |maybe_s| {
+            if (maybe_s) |s| s.close(self.io);
+        }
+        self.gpa.free(self.peer_streams);
+
+        for (self.groups.items) |g| self.destroyGroup(g);
+        self.groups.deinit(self.gpa);
+
+        if (self.peer_down_until.len > 0) self.gpa.free(self.peer_down_until);
         for (self.peers) |p| self.gpa.free(p.addr);
         self.gpa.free(self.peers);
         self.gpa.free(self.listen);
@@ -183,6 +274,90 @@ pub const Node = struct {
 
     fn boundPort(self: *const Node) u16 {
         return self.listener.socket.address.getPort();
+    }
+
+    // ------------------------- 组管理 -------------------------
+
+    fn findGroup(self: *Node, id: u32) ?*Group {
+        for (self.groups.items) |g| {
+            if (g.id == id) return g;
+        }
+        return null;
+    }
+
+    fn createGroup(self: *Node, id: u32, kind: GroupKind, members: []const NodeId, now_ms: u64) !*Group {
+        const g = try self.gpa.create(Group);
+        errdefer self.gpa.destroy(g);
+
+        const dir = try std.fmt.allocPrint(self.gpa, "{s}/group-{d}", .{ self.data_dir, id });
+        defer self.gpa.free(dir);
+
+        const store_file = storage.FileStore.open(self.gpa, self.io, dir) catch |e| {
+            log.err("节点 {d} 创建组 {d} 失败：打开目录 {s} 出错：{s}", .{ self.id, id, dir, @errorName(e) });
+            return e;
+        };
+        errdefer store_file.close();
+
+        const raft = Raft.init(self.gpa, .{ .id = self.id, .peers = members }, .{ .file = store_file }, now_ms) catch |e| {
+            log.err("节点 {d} 创建组 {d} 失败：初始化 Raft 出错：{s}", .{ self.id, id, @errorName(e) });
+            return e;
+        };
+        errdefer raft.deinit();
+
+        g.* = .{
+            .id = id,
+            .raft = raft,
+            .store_file = store_file,
+            .app = switch (kind) {
+                .meta => .{ .meta = Meta.init(self.gpa) },
+                .data => .{ .data = Engine.init(self.gpa) },
+            },
+        };
+        try self.groups.append(self.gpa, g);
+        return g;
+    }
+
+    fn destroyGroup(self: *Node, g: *Group) void {
+        g.raft.deinit();
+        switch (g.app) {
+            .meta => |*m| m.deinit(),
+            .data => |*e| e.deinit(),
+        }
+        g.store_file.close();
+        self.gpa.destroy(g);
+    }
+
+    /// meta 状态机提交新的 vgroup 后：凡是自己的副本节点都在本地建数据组
+    fn reconcileVGroupsLocked(self: *Node) !void {
+        const meta_g = self.findGroup(meta_group_id) orelse return;
+        const meta = switch (meta_g.app) {
+            .meta => |*m| m,
+            else => return,
+        };
+        for (meta.vgroups.items) |v| {
+            if (self.findGroup(v.id) != null) continue;
+            var is_replica = false;
+            for (v.replicas) |r| {
+                if (r == self.id) is_replica = true;
+            }
+            if (!is_replica) continue;
+
+            // 副本必须都能在 --peers 里找到地址（MVP 限制：暂不支持动态成员变更）
+            var all_known = true;
+            for (v.replicas) |r| {
+                if (self.peerAddr(r) == null) all_known = false;
+            }
+            if (!all_known) {
+                log.warn("节点 {d}：vgroup {d} 的副本不全在 --peers 中，跳过本地建组", .{ self.id, v.id });
+                continue;
+            }
+
+            _ = self.createGroup(v.id, .data, v.replicas, nowMs(self.io)) catch |e| {
+                log.err("节点 {d}：创建数据组 vgroup {d} 失败：{s}", .{ self.id, v.id, @errorName(e) });
+                continue;
+            };
+            log.info("节点 {d}：数据组 vgroup {d} 已就绪（{d} 副本）", .{ self.id, v.id, v.replicas.len });
+        }
     }
 
     // ------------------------- 线程入口 -------------------------
@@ -206,10 +381,21 @@ pub const Node = struct {
                 continue;
             };
             _ = self.active_conns.fetchAdd(1, .acq_rel);
+            {
+                self.conn_mutex.lockUncancelable(self.io);
+                self.conn_streams.append(self.gpa, stream) catch |e| {
+                    self.conn_mutex.unlock(self.io);
+                    _ = self.active_conns.fetchSub(1, .acq_rel);
+                    stream.close(self.io);
+                    log.err("节点 {d} 登记新连接失败（内存不足）：{s}（已关闭该连接）", .{ self.id, @errorName(e) });
+                    continue;
+                };
+                self.conn_mutex.unlock(self.io);
+            }
             const t = std.Thread.spawn(.{}, connThread, .{ self, stream }) catch |e| {
                 _ = self.active_conns.fetchSub(1, .acq_rel);
                 log.err("节点 {d} 创建连接线程失败：{s}（关闭该连接）", .{ self.id, @errorName(e) });
-                stream.close(self.io);
+                self.unregisterConn(stream);
                 continue;
             };
             t.detach();
@@ -217,11 +403,27 @@ pub const Node = struct {
     }
 
     fn connThread(self: *Node, stream: std.Io.net.Stream) void {
+        // 先注销（顺带把 socket 关掉，若 stop 已关则不再重关），再减计数
         defer _ = self.active_conns.fetchSub(1, .acq_rel);
-        defer stream.close(self.io);
+        defer self.unregisterConn(stream);
         self.handleConn(stream) catch |e| {
             log.warn("节点 {d} 处理连接出错：{s}", .{ self.id, @errorName(e) });
         };
+    }
+
+    /// 从连接清单里摘掉并关闭；若清单里已经没有（stop 已经统一关过了），则不动
+    fn unregisterConn(self: *Node, stream: std.Io.net.Stream) void {
+        var found = false;
+        self.conn_mutex.lockUncancelable(self.io);
+        for (self.conn_streams.items, 0..) |c, i| {
+            if (c.socket.handle == stream.socket.handle) {
+                _ = self.conn_streams.swapRemove(i);
+                found = true;
+                break;
+            }
+        }
+        self.conn_mutex.unlock(self.io);
+        if (found) stream.close(self.io);
     }
 
     fn handleConn(self: *Node, stream: std.Io.net.Stream) !void {
@@ -234,105 +436,215 @@ pub const Node = struct {
             defer frame.deinit();
 
             switch (frame.kind) {
-                .raft => try self.onRaftFrame(frame.payload),
+                .raft => try self.onRaftFrame(frame.payload()),
                 .client_request => {
-                    const reply = try self.onClientCommand(frame.payload);
+                    const reply = try self.onClientCommand(frame.payload());
+                    defer self.gpa.free(reply);
+                    try conn.writeFrame(.client_reply, reply);
+                },
+                .ingest => {
+                    const reply = try self.onIngestFrame(frame.payload());
                     defer self.gpa.free(reply);
                     try conn.writeFrame(.client_reply, reply);
                 },
                 .client_reply => {
-                    log.warn("节点 {d} 收到意外的 client_reply 帧（忽略 {d} 字节）", .{ self.id, frame.payload.len });
+                    log.warn("节点 {d} 收到意外的 client_reply 帧（忽略 {d} 字节）", .{ self.id, frame.payload().len });
                 },
             }
         }
     }
 
-    // ------------------------- tick -------------------------
+    // ------------------------- 锁内推进（tick / apply / 出箱） -------------------------
 
     fn tickOnce(self: *Node) !void {
-        var out: std.ArrayList(Message) = .empty;
-        defer {
-            for (out.items) |*m| m.deinit(self.gpa);
-            out.deinit(self.gpa);
-        }
-
+        var out = Outbox{ .gpa = self.gpa };
+        defer out.deinit();
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-
-            try self.raft.tick(nowMs(self.io));
-            try self.applyPendingLocked();
-            try self.drainOutboxLocked(&out);
+            const now = nowMs(self.io);
+            for (self.groups.items) |g| try g.raft.tick(now);
+            try self.processLocked(&out.list);
         }
-
-        // 锁外发网络
-        self.sendMessages(out.items);
+        self.flushOutbox(&out);
     }
 
-    // ------------------------- Raft 帧 -------------------------
+    /// 锁内：应用所有组已提交条目 → 同步新 vgroup → 收集出箱
+    fn processLocked(self: *Node, out: *std.ArrayList(Outbound)) !void {
+        for (self.groups.items) |g| {
+            try applyGroupLocked(g);
+            try self.drainGroupOutboxLocked(g, out);
+        }
+        try self.reconcileVGroupsLocked();
+    }
 
-    fn onRaftFrame(self: *Node, payload: []const u8) !void {
-        var msg = types.decodeMessage(self.gpa, payload) catch |e| {
-            log.warn("节点 {d} 解码 Raft 帧失败（{d} 字节）：{s}", .{ self.id, payload.len, @errorName(e) });
+    fn applyGroupLocked(g: *Group) !void {
+        switch (g.app) {
+            .meta => |*m| {
+                const Ctx = struct {
+                    meta: *Meta,
+                    fn cb(ctx: *@This(), e: *const types.Entry) anyerror!void {
+                        if (e.kind == .command) try ctx.meta.applyBytes(e.data);
+                    }
+                };
+                var ctx = Ctx{ .meta = m };
+                try g.raft.applyPending(&ctx, Ctx.cb);
+            },
+            .data => |*eng| {
+                const Ctx = struct {
+                    engine: *Engine,
+                    fn cb(ctx: *@This(), e: *const types.Entry) anyerror!void {
+                        if (e.kind == .command) ctx.engine.applyCommand(e.data) catch |err| {
+                            log.err("节点应用数据命令失败：group entry index={d}（{d} 字节）：{s}", .{
+                                e.index, e.data.len, @errorName(err),
+                            });
+                            return err;
+                        };
+                    }
+                };
+                var ctx = Ctx{ .engine = eng };
+                try g.raft.applyPending(&ctx, Ctx.cb);
+            },
+        }
+    }
+
+    fn drainGroupOutboxLocked(self: *Node, g: *Group, out: *std.ArrayList(Outbound)) !void {
+        var taken = g.raft.takeOutbox();
+        defer taken.deinit(self.gpa);
+        if (taken.items.len == 0) return;
+        for (taken.items) |m| {
+            try out.append(self.gpa, .{ .group_id = g.id, .msg = m });
+        }
+    }
+
+    /// 锁内推进一次并检查某组是否已应用到 `idx`（等待提交用）
+    fn pumpOnce(self: *Node, check_group: ?*Group, check_idx: Index) !bool {
+        var out = Outbox{ .gpa = self.gpa };
+        defer out.deinit();
+        var done = false;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            try self.processLocked(&out.list);
+            if (check_group) |g| done = g.raft.last_applied >= check_idx;
+        }
+        self.flushOutbox(&out);
+        return done;
+    }
+
+    // ------------------------- 发送 -------------------------
+
+    fn peerIndex(self: *const Node, id: NodeId) ?usize {
+        for (self.peers, 0..) |p, i| {
+            if (p.id == id) return i;
+        }
+        return null;
+    }
+
+    /// 把 outbox 交给发送线程（不阻塞当前线程）；所有权转移：消息由发送线程释放
+    fn flushOutbox(self: *Node, out: *Outbox) void {
+        if (out.list.items.len == 0) return;
+        self.send_mutex.lockUncancelable(self.io);
+        self.send_list.appendSlice(self.gpa, out.list.items) catch |e| {
+            self.send_mutex.unlock(self.io);
+            log.err("节点 {d} 入发送队列失败（内存不足）：{d} 条消息：{s}", .{ self.id, out.list.items.len, @errorName(e) });
+            return;
+        };
+        self.send_mutex.unlock(self.io);
+        // 所有权已搬到队列：只释放容器数组，不释放消息本身
+        out.list.deinit(self.gpa);
+        out.list = .empty;
+        self.send_cond.signal(self.io);
+    }
+
+    fn sendThread(self: *Node) void {
+        while (true) {
+            var local: std.ArrayList(Outbound) = .empty;
+            {
+                self.send_mutex.lockUncancelable(self.io);
+                if (self.send_list.items.len == 0) {
+                    if (!self.running.load(.acquire)) {
+                        self.send_mutex.unlock(self.io);
+                        break;
+                    }
+                    self.send_cond.wait(self.io, &self.send_mutex) catch {};
+                    if (self.send_list.items.len == 0) {
+                        self.send_mutex.unlock(self.io);
+                        continue;
+                    }
+                }
+                local = self.send_list;
+                self.send_list = .empty;
+                self.send_mutex.unlock(self.io);
+            }
+            defer local.deinit(self.gpa);
+
+            const backoff_until = nowMs(self.io) + peer_down_backoff_ms;
+            for (local.items) |*o| {
+                defer o.msg.deinit(self.gpa);
+                self.sendOutbound(o) catch |e| {
+                    // ★ 退避期内被跳过（PeerDown）**不能再延长退避窗口**：否则每个心跳都把它续 1s，
+                    //   对端一旦被判宕机就永远不再重试 —— 节点重启后永远追不上（集成测试 rows=4 超时就是这么来的）。
+                    //   只有真的发起连接并失败，才刷新退避窗口。
+                    if (e == error.PeerDown) continue;
+                    if (self.peerIndex(o.msg.to)) |pi| {
+                        self.peer_down_until[pi].store(backoff_until, .release);
+                    }
+                    log.warn("节点 {d} 发送 Raft 消息失败：group={d} to={d} payload={s} 出错：{s}", .{
+                        self.id, o.group_id, o.msg.to, @tagName(o.msg.payload), @errorName(e),
+                    });
+                };
+            }
+        }
+    }
+
+    /// 对端失败退避窗口（ms）；退避期间不去 connect（避免对端宕机时白白阻塞发送线程）
+    const peer_down_backoff_ms: u64 = 1000;
+    /// Raft 发送的 connect 超时（ms）与轮询间隔（ms）。
+    /// 不能给 `IpAddress.connect` 传 `ConnectOptions.timeout`：Zig 0.17 Windows 的 `netConnectIpWindows`
+    /// 没实现 timeout，会直接 panic；改走 `zzig.connect.tcpWithTimeout`（单线程 io 时自动降级阻塞 connect）。
+    const rpc_connect_timeout_ms: u32 = 300;
+    const rpc_connect_poll_ms: u64 = 5;
+
+    fn sendOutbound(self: *Node, o: *const Outbound) !void {
+        const pi = self.peerIndex(o.msg.to) orelse return error.UnknownPeer;
+        if (self.peer_down_until[pi].load(.acquire) > nowMs(self.io)) return error.PeerDown;
+
+        const addr_text = self.peerAddr(o.msg.to) orelse return error.UnknownPeer;
+        const stream = self.peerStream(pi, addr_text) catch |e| {
             return e;
         };
-        defer msg.deinit(self.gpa);
-
-        var out: std.ArrayList(Message) = .empty;
-        defer {
-            for (out.items) |*m| m.deinit(self.gpa);
-            out.deinit(self.gpa);
-        }
-
-        {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-
-            try self.raft.step(msg, nowMs(self.io));
-            try self.applyPendingLocked();
-            try self.drainOutboxLocked(&out);
-        }
-
-        self.sendMessages(out.items);
-    }
-
-    fn applyPendingLocked(self: *Node) !void {
-        const Ctx = struct {
-            meta: *Meta,
-            fn cb(ctx: *@This(), e: *const types.Entry) anyerror!void {
-                if (e.kind == .command) try ctx.meta.applyBytes(e.data);
-            }
-        };
-        var ctx = Ctx{ .meta = &self.meta };
-        try self.raft.applyPending(&ctx, Ctx.cb);
-    }
-
-    fn drainOutboxLocked(self: *Node, out: *std.ArrayList(Message)) !void {
-        var taken = self.raft.takeOutbox();
-        defer taken.deinit(self.gpa);
-        try out.appendSlice(self.gpa, taken.items);
-    }
-
-    fn sendMessages(self: *Node, msgs: []const Message) void {
-        for (msgs) |*m| {
-            self.sendMessage(m) catch |e| {
-                log.warn("节点 {d} 发送 Raft 消息失败：to={d} payload={s} 出错：{s}", .{
-                    self.id, m.to, @tagName(m.payload), @errorName(e),
-                });
-            };
-        }
-    }
-
-    fn sendMessage(self: *Node, msg: *const Message) !void {
-        const addr_text = self.peerAddr(msg.to) orelse return error.UnknownPeer;
-        const addr = try parseListenAddr(addr_text);
-        const stream = try addr.connect(self.io, .{ .mode = .stream });
-        defer stream.close(self.io);
 
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(self.gpa);
-        try types.encodeMessage(msg.*, &buf, self.gpa);
-        try net.writeFrameOnce(self.io, stream, .raft, buf.items);
+        var hdr: [4]u8 = undefined;
+        std.mem.writeInt(u32, &hdr, o.group_id, .little);
+        try buf.appendSlice(self.gpa, &hdr);
+        try types.encodeMessage(o.msg, &buf, self.gpa);
+        net.writeFrameOnce(self.io, stream, .raft, buf.items) catch |e| {
+            // 写失败（对端重启 / 连接断了）：关掉并置空，下条消息重连
+            if (self.peer_streams[pi]) |s| s.close(self.io);
+            self.peer_streams[pi] = null;
+            return e;
+        };
+        // 发送成功：清掉退避
+        self.peer_down_until[pi].store(0, .release);
+    }
+
+    /// 取（或懒建）到对端的长连接（仅发送线程访问，不需要锁）
+    fn peerStream(self: *Node, pi: usize, addr_text: []const u8) !std.Io.net.Stream {
+        if (self.peer_streams[pi]) |s| return s;
+        const hp = try zzig.hostport.parse(addr_text);
+        const s = try zzig.connect.tcpWithTimeout(
+            self.io,
+            self.gpa,
+            hp.host,
+            hp.port,
+            rpc_connect_timeout_ms,
+            rpc_connect_poll_ms,
+        );
+        self.peer_streams[pi] = s;
+        return s;
     }
 
     fn peerAddr(self: *const Node, id: NodeId) ?[]const u8 {
@@ -342,54 +654,199 @@ pub const Node = struct {
         return null;
     }
 
+    // ------------------------- Raft 帧 -------------------------
+
+    fn onRaftFrame(self: *Node, payload: []const u8) !void {
+        if (payload.len < 4) {
+            log.warn("节点 {d} 收到过短的 Raft 帧（{d} 字节，缺组号）", .{ self.id, payload.len });
+            return error.BadFrame;
+        }
+        const group_id = std.mem.readInt(u32, payload[0..4], .little);
+        var msg = types.decodeMessage(self.gpa, payload[4..]) catch |e| {
+            log.warn("节点 {d} 解码组 {d} 的 Raft 帧失败（{d} 字节）：{s}", .{ self.id, group_id, payload.len, @errorName(e) });
+            return e;
+        };
+        defer msg.deinit(self.gpa);
+
+        var out = Outbox{ .gpa = self.gpa };
+        defer out.deinit();
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const g = self.findGroup(group_id) orelse {
+                log.warn("节点 {d} 收到未知组 {d} 的 Raft 消息（from={d}），忽略", .{ self.id, group_id, msg.from });
+                return;
+            };
+            try g.raft.step(msg, nowMs(self.io));
+            try self.processLocked(&out.list);
+        }
+        self.flushOutbox(&out);
+    }
+
+    // ------------------------- 路由与转发 -------------------------
+
+    /// 表名 → vgroup → 该组 leader（本地 leader 返回 .local，否则 .forward）
+    fn routeTable(self: *Node, table: []const u8) Route {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const meta_g = self.findGroup(meta_group_id) orelse return .no_vgroup;
+        const meta = switch (meta_g.app) {
+            .meta => |*m| m,
+            else => return .no_vgroup,
+        };
+        const vgs = meta.vgroups.items;
+        if (vgs.len == 0) return .no_vgroup;
+
+        const idx = shard.vgroupForTable(table, @intCast(vgs.len));
+        const vg = vgs[idx];
+
+        if (self.findGroup(vg.id)) |g| {
+            const leader = g.raft.leader_id orelse return .no_leader;
+            if (leader == self.id) return .{ .local = g };
+            return .{ .forward = leader };
+        }
+        // 本节点不是该 vgroup 的副本：转发给第一个副本（它会在自己那边继续路由到 leader）
+        for (vg.replicas) |r| {
+            if (r != self.id) return .{ .forward = r };
+        }
+        return .no_vgroup;
+    }
+
+    fn forwardToNode(self: *Node, node_id: NodeId, line: []const u8) ![]u8 {
+        const addr = self.peerAddr(node_id) orelse {
+            log.warn("节点 {d} 转发失败：找不到节点 {d} 的地址（不在 --peers 中）", .{ self.id, node_id });
+            return std.fmt.allocPrint(self.gpa, "ERR unknown_peer id={d}", .{node_id});
+        };
+        return clientCall(self.gpa, self.io, addr, line) catch |e| {
+            log.warn("节点 {d} 转发给节点 {d}（{s}）失败：{s}", .{ self.id, node_id, addr, @errorName(e) });
+            return std.fmt.allocPrint(self.gpa, "ERR forward_failed to={d} err={s}", .{ node_id, @errorName(e) });
+        };
+    }
+
+    fn proposeAndWait(self: *Node, g: *Group, bytes: []const u8, timeout_ms: u64) ![]u8 {
+        var out = Outbox{ .gpa = self.gpa };
+        defer out.deinit();
+
+        var idx: Index = 0;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            idx = g.raft.propose(bytes) catch |e| {
+                return std.fmt.allocPrint(self.gpa, "ERR propose 失败：{s}", .{@errorName(e)});
+            };
+            try self.processLocked(&out.list);
+        }
+        self.flushOutbox(&out);
+
+        const deadline = nowMs(self.io) + timeout_ms;
+        while (true) {
+            if (try self.pumpOnce(g, idx)) break;
+            if (nowMs(self.io) >= deadline) {
+                return std.fmt.allocPrint(self.gpa, "ERR timeout 等待提交超时：group={d} index={d}", .{ g.id, idx });
+            }
+            std.Io.sleep(self.io, .{ .nanoseconds = 1 * std.time.ns_per_ms }, .awake) catch {};
+        }
+
+        self.mutex.lockUncancelable(self.io);
+        const applied = g.raft.last_applied;
+        self.mutex.unlock(self.io);
+        return std.fmt.allocPrint(self.gpa, "OK group={d} index={d} applied={d}", .{ g.id, idx, applied });
+    }
+
     // ------------------------- 客户端命令 -------------------------
 
     fn onClientCommand(self: *Node, payload: []const u8) ![]u8 {
-        var aw: std.Io.Writer.Allocating = .init(self.gpa);
-        errdefer aw.deinit();
-
         const line = std.mem.trim(u8, payload, " \t\r\n");
         var it = std.mem.tokenizeAny(u8, line, " \t");
-        const cmd = it.next() orelse {
-            try aw.writer.writeAll("ERR empty command");
-            return aw.toOwnedSlice();
-        };
+        const cmd = it.next() orelse return std.fmt.allocPrint(self.gpa, "ERR empty command", .{});
+
+        // 数据命令（路由 + 转发）
+        if (std.ascii.eqlIgnoreCase(cmd, "INSERT")) return self.handleInsert(line);
+        if (std.ascii.eqlIgnoreCase(cmd, "BATCH")) return self.handleBatch(line);
+        if (std.ascii.eqlIgnoreCase(cmd, "AGG")) return self.handleAgg(line);
+        if (std.ascii.eqlIgnoreCase(cmd, "QUERY")) return self.handleQuery(line);
+        if (std.ascii.eqlIgnoreCase(cmd, "SHOW_TABLES")) return self.handleShowTables(line);
+
+        var aw: std.Io.Writer.Allocating = .init(self.gpa);
+        errdefer aw.deinit();
 
         if (std.ascii.eqlIgnoreCase(cmd, "PING")) {
             try aw.writer.writeAll("PONG");
         } else if (std.ascii.eqlIgnoreCase(cmd, "STATUS")) {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            try aw.writer.print(
-                "OK id={d} listen={s} role={s} term={d} commit={d} applied={d} leader={d} nodes={d} vgroups={d}",
-                .{
-                    self.id,
-                    self.listen,
-                    self.raft.role.name(),
-                    self.raft.term,
-                    self.raft.commit_index,
-                    self.raft.last_applied,
-                    self.raft.leader_id orelse 0,
-                    self.meta.nodes.items.len,
-                    self.meta.vgroups.items.len,
-                },
-            );
-        } else if (std.ascii.eqlIgnoreCase(cmd, "SHOW_NODES")) {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            try aw.writer.print("OK {d}", .{self.meta.nodes.items.len});
-            for (self.meta.nodes.items) |n| {
-                try aw.writer.print("\nid={d} addr={s} status={s}", .{ n.id, n.addr, @tagName(n.status) });
+            const meta_g = self.findGroup(meta_group_id);
+            var role: []const u8 = "?";
+            var term: u64 = 0;
+            var commit: u64 = 0;
+            var applied: u64 = 0;
+            var leader: NodeId = 0;
+            if (meta_g) |g| {
+                role = g.raft.role.name();
+                term = g.raft.term;
+                commit = g.raft.commit_index;
+                applied = g.raft.last_applied;
+                leader = g.raft.leader_id orelse 0;
             }
-        } else if (std.ascii.eqlIgnoreCase(cmd, "SHOW_VGROUPS")) {
+            var nodes: usize = 0;
+            var vgroups: usize = 0;
+            if (meta_g) |g| {
+                if (g.app == .meta) {
+                    nodes = g.app.meta.nodes.items.len;
+                    vgroups = g.app.meta.vgroups.items.len;
+                }
+            }
+            try aw.writer.print(
+                "OK id={d} listen={s} role={s} term={d} commit={d} applied={d} leader={d} nodes={d} vgroups={d} groups={d}",
+                .{ self.id, self.listen, role, term, commit, applied, leader, nodes, vgroups, self.groups.items.len },
+            );
+        } else if (std.ascii.eqlIgnoreCase(cmd, "GROUPS")) {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            try aw.writer.print("OK {d}", .{self.meta.vgroups.items.len});
-            for (self.meta.vgroups.items) |v| {
-                try aw.writer.print("\nid={d} replicas=", .{v.id});
-                for (v.replicas, 0..) |r, i| {
+            try aw.writer.print("OK {d}", .{self.groups.items.len});
+            for (self.groups.items) |g| {
+                try aw.writer.print("\ngroup={d} kind={s} role={s} term={d} commit={d} applied={d} leader={d} members=", .{
+                    g.id,
+                    if (g.app == .meta) "meta" else "data",
+                    g.raft.role.name(),
+                    g.raft.term,
+                    g.raft.commit_index,
+                    g.raft.last_applied,
+                    g.raft.leader_id orelse 0,
+                });
+                for (g.raft.peers, 0..) |p, i| {
                     if (i > 0) try aw.writer.writeAll(",");
-                    try aw.writer.print("{d}", .{r});
+                    try aw.writer.print("{d}", .{p});
+                }
+            }
+        } else if (std.ascii.eqlIgnoreCase(cmd, "SHOW_NODES") or std.ascii.eqlIgnoreCase(cmd, "SHOW_VGROUPS")) {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const meta_g = self.findGroup(meta_group_id) orelse {
+                try aw.writer.writeAll("ERR 元数据组未就绪");
+                return aw.toOwnedSlice();
+            };
+            const meta = switch (meta_g.app) {
+                .meta => |*m| m,
+                else => {
+                    try aw.writer.writeAll("ERR 元数据组状态机异常");
+                    return aw.toOwnedSlice();
+                },
+            };
+            if (std.ascii.eqlIgnoreCase(cmd, "SHOW_NODES")) {
+                try aw.writer.print("OK {d}", .{meta.nodes.items.len});
+                for (meta.nodes.items) |n| {
+                    try aw.writer.print("\nid={d} addr={s} status={s}", .{ n.id, n.addr, @tagName(n.status) });
+                }
+            } else {
+                try aw.writer.print("OK {d}", .{meta.vgroups.items.len});
+                for (meta.vgroups.items) |v| {
+                    try aw.writer.print("\nid={d} replicas=", .{v.id});
+                    for (v.replicas, 0..) |r, i| {
+                        if (i > 0) try aw.writer.writeAll(",");
+                        try aw.writer.print("{d}", .{r});
+                    }
                 }
             }
         } else if (std.ascii.eqlIgnoreCase(cmd, "ADD_NODE")) {
@@ -399,7 +856,7 @@ pub const Node = struct {
                 try aw.writer.print("ERR 解析节点 id 失败：{s}（{s}）", .{ id_text, @errorName(e) });
                 return aw.toOwnedSlice();
             };
-            try self.proposeCommand(&aw, .{ .add_node = .{ .id = id, .addr = addr_text } });
+            try self.proposeMetaCommand(&aw, .{ .add_node = .{ .id = id, .addr = addr_text } });
         } else if (std.ascii.eqlIgnoreCase(cmd, "SET_NODE_STATUS")) {
             const id_text = it.next() orelse return self.replyUsage(&aw, "SET_NODE_STATUS <id> <active|offline>");
             const st_text = it.next() orelse return self.replyUsage(&aw, "SET_NODE_STATUS <id> <active|offline>");
@@ -415,7 +872,7 @@ pub const Node = struct {
                 try aw.writer.print("ERR 节点状态只能是 active 或 offline，收到 {s}", .{st_text});
                 return aw.toOwnedSlice();
             };
-            try self.proposeCommand(&aw, .{ .set_node_status = .{ .id = id, .offline = offline } });
+            try self.proposeMetaCommand(&aw, .{ .set_node_status = .{ .id = id, .offline = offline } });
         } else if (std.ascii.eqlIgnoreCase(cmd, "CREATE_VGROUP")) {
             const id_text = it.next() orelse return self.replyUsage(&aw, "CREATE_VGROUP <id> <r1,r2,...>");
             const reps_text = it.next() orelse return self.replyUsage(&aw, "CREATE_VGROUP <id> <r1,r2,...>");
@@ -437,9 +894,12 @@ pub const Node = struct {
                 try aw.writer.writeAll("ERR CREATE_VGROUP 至少要一个副本节点");
                 return aw.toOwnedSlice();
             }
-            try self.proposeCommand(&aw, .{ .create_vgroup = .{ .id = id, .replicas = replicas.items } });
+            try self.proposeMetaCommand(&aw, .{ .create_vgroup = .{ .id = id, .replicas = replicas.items } });
         } else {
-            try aw.writer.print("ERR 未知命令 {s}（可用：PING / STATUS / SHOW_NODES / SHOW_VGROUPS / ADD_NODE / SET_NODE_STATUS / CREATE_VGROUP）", .{cmd});
+            try aw.writer.print(
+                "ERR 未知命令 {s}（可用：PING / STATUS / GROUPS / SHOW_NODES / SHOW_VGROUPS / ADD_NODE / SET_NODE_STATUS / CREATE_VGROUP / INSERT / AGG / QUERY / SHOW_TABLES）",
+                .{cmd},
+            );
         }
 
         return aw.toOwnedSlice();
@@ -451,72 +911,275 @@ pub const Node = struct {
         return aw.toOwnedSlice();
     }
 
-    /// 把命令编成元数据日志条目并提交；非 leader 返回带 leader 提示的错误
-    fn proposeCommand(self: *Node, aw: *std.Io.Writer.Allocating, cmd: meta_mod.Command) !void {
+    /// 元数据组（group 0）上提议一条命令；非 leader 返回带 leader 提示的错误
+    fn proposeMetaCommand(self: *Node, aw: *std.Io.Writer.Allocating, cmd: meta_mod.Command) !void {
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(self.gpa);
         try cmd.encode(self.gpa, &bytes);
 
-        var out: std.ArrayList(Message) = .empty;
-        defer {
-            for (out.items) |*m| m.deinit(self.gpa);
-            out.deinit(self.gpa);
-        }
+        const meta_g = self.findGroup(meta_group_id) orelse {
+            try aw.writer.writeAll("ERR 元数据组未就绪");
+            return;
+        };
 
-        var proposed_index: ?types.Index = null;
+        var out = Outbox{ .gpa = self.gpa };
+        defer out.deinit();
+
+        var proposed_index: ?Index = null;
         var leader_hint: NodeId = 0;
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-
-            if (self.raft.propose(bytes.items)) |idx| {
+            if (meta_g.raft.propose(bytes.items)) |idx| {
                 proposed_index = idx;
-                try self.drainOutboxLocked(&out);
+                try self.processLocked(&out.list);
             } else |e| switch (e) {
-                error.NotLeader => {
-                    leader_hint = self.raft.leader_id orelse 0;
-                },
+                error.NotLeader => leader_hint = meta_g.raft.leader_id orelse 0,
                 else => return e,
             }
         }
 
         if (proposed_index) |idx| {
-            try aw.writer.print("OK proposed index={d}（leader 提交后生效，可用 STATUS 观察 applied）", .{idx});
+            try aw.writer.print("OK proposed index={d}（leader 提交后生效，可用 STATUS / GROUPS 观察 applied）", .{idx});
         } else {
             try aw.writer.print("ERR not_leader leader={d}", .{leader_hint});
         }
 
-        // 锁外发复制消息
-        self.sendMessages(out.items);
+        self.flushOutbox(&out);
+    }
+
+    // ------------------------- 数据命令实现 -------------------------
+
+    fn handleInsert(self: *Node, line: []const u8) ![]u8 {
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        _ = it.next(); // INSERT
+        const table = it.next() orelse return self.simpleReply("ERR 用法：INSERT <table> <ts> <value>");
+        const ts_text = it.next() orelse return self.simpleReply("ERR 用法：INSERT <table> <ts> <value>");
+        const value_text = it.next() orelse return self.simpleReply("ERR 用法：INSERT <table> <ts> <value>");
+
+        const ts = std.fmt.parseInt(i64, ts_text, 10) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析时间戳失败：{s}（{s}）", .{ ts_text, @errorName(e) });
+        };
+        const value = std.fmt.parseFloat(f64, value_text) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析数值失败：{s}（{s}）", .{ value_text, @errorName(e) });
+        };
+
+        switch (self.routeTable(table)) {
+            .forward => |node_id| return self.forwardToNode(node_id, line),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}（还没有 vgroup，先 CREATE_VGROUP）", .{table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}（vgroup leader 尚未选出，稍后重试）", .{table}),
+            .local => |g| {
+                var bytes: std.ArrayList(u8) = .empty;
+                defer bytes.deinit(self.gpa);
+                engine_mod.encodeInsert(self.gpa, &bytes, table, ts, value) catch |e| {
+                    return std.fmt.allocPrint(self.gpa, "ERR 编码写入失败：{s}", .{@errorName(e)});
+                };
+                return self.proposeAndWait(g, bytes.items, 3000);
+            },
+        }
+    }
+
+    /// 批量写入：`BATCH <table> <ts> <value> <ts> <value> ...`（一次 Raft 条目 = 一批点）
+    fn handleBatch(self: *Node, line: []const u8) ![]u8 {
+        var it = std.mem.tokenizeAny(u8, line, " \t\r\n");
+        _ = it.next(); // BATCH
+        const table = it.next() orelse return self.simpleReply("ERR 用法：BATCH <table> <ts> <value> ...");
+        var pts: std.ArrayList(engine_mod.Point) = .empty;
+        defer pts.deinit(self.gpa);
+
+        while (it.next()) |ts_text| {
+            const val_text = it.next() orelse {
+                return std.fmt.allocPrint(self.gpa, "ERR BATCH 参数不成对（ts={s} 缺 value）", .{ts_text});
+            };
+            const ts = std.fmt.parseInt(i64, ts_text, 10) catch |e| {
+                return std.fmt.allocPrint(self.gpa, "ERR BATCH 解析时间戳失败：{s}（{s}）", .{ ts_text, @errorName(e) });
+            };
+            const value = std.fmt.parseFloat(f64, val_text) catch |e| {
+                return std.fmt.allocPrint(self.gpa, "ERR BATCH 解析数值失败：{s}（{s}）", .{ val_text, @errorName(e) });
+            };
+            if (pts.items.len >= engine_mod.max_batch_rows) {
+                return std.fmt.allocPrint(self.gpa, "ERR BATCH 单批最多 {d} 行", .{engine_mod.max_batch_rows});
+            }
+            try pts.append(self.gpa, .{ .ts = ts, .value = value });
+        }
+        if (pts.items.len == 0) return self.simpleReply("ERR BATCH 至少要一行（BATCH <table> <ts> <value> ...）");
+
+        switch (self.routeTable(table)) {
+            .forward => |node_id| return self.forwardToNode(node_id, line),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}（还没有 vgroup，先 CREATE_VGROUP）", .{table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}（vgroup leader 尚未选出，稍后重试）", .{table}),
+            .local => |g| {
+                var bytes: std.ArrayList(u8) = .empty;
+                defer bytes.deinit(self.gpa);
+                engine_mod.encodeInsertBatch(self.gpa, &bytes, table, pts.items) catch |e| {
+                    return std.fmt.allocPrint(self.gpa, "ERR 编码批量写入失败：{s}（{d} 行）", .{ @errorName(e), pts.items.len });
+                };
+                return self.proposeAndWait(g, bytes.items, 30000);
+            },
+        }
+    }
+
+    // ------------------------- 二进制批量写入（ingest 帧） -------------------------
+
+    /// ingest 帧 payload = 引擎命令字节（op_insert / op_insert_batch）；
+    /// 校验帧头拿表名路由，leader 本地直接把这段字节作为 Raft 命令提交（不再解码 / 重新编码）。
+    fn onIngestFrame(self: *Node, data: []const u8) ![]u8 {
+        if (data.len < 3) return self.simpleReply("ERR ingest 帧太短（缺命令头）");
+        const op = data[0];
+        if (op != 1 and op != 2) return std.fmt.allocPrint(self.gpa, "ERR ingest 未知命令 op={d}", .{op});
+        const nl = std.mem.readInt(u16, data[1..3], .little);
+        if (nl == 0 or 3 + @as(usize, nl) > data.len) return self.simpleReply("ERR ingest 表名长度非法");
+        const table = data[3 .. 3 + nl];
+
+        switch (self.routeTable(table)) {
+            .forward => |node_id| return self.forwardIngest(node_id, data),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}（还没有 vgroup，先 CREATE_VGROUP）", .{table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}（vgroup leader 尚未选出，稍后重试）", .{table}),
+            .local => |g| return self.proposeAndWait(g, data, 30000),
+        }
+    }
+
+    fn forwardIngest(self: *Node, node_id: NodeId, data: []const u8) ![]u8 {
+        const addr_text = self.peerAddr(node_id) orelse {
+            log.warn("节点 {d} 转发 ingest 失败：找不到节点 {d} 的地址", .{ self.id, node_id });
+            return std.fmt.allocPrint(self.gpa, "ERR unknown_peer id={d}", .{node_id});
+        };
+        const hp = zzig.hostport.parse(addr_text) catch |e| {
+            log.warn("节点 {d} 转发 ingest 失败：节点 {d} 地址 {s} 非法：{s}", .{ self.id, node_id, addr_text, @errorName(e) });
+            return std.fmt.allocPrint(self.gpa, "ERR bad_peer_addr id={d}", .{node_id});
+        };
+        const cli = client_mod.Client.connect(self.gpa, self.io, hp.host, hp.port) catch |e| {
+            log.warn("节点 {d} 转发 ingest 到节点 {d}（{s}）失败：{s}", .{ self.id, node_id, addr_text, @errorName(e) });
+            return std.fmt.allocPrint(self.gpa, "ERR forward_failed to={d} err={s}", .{ node_id, @errorName(e) });
+        };
+        defer cli.close();
+        return cli.callKind(.ingest, data) catch |e| {
+            log.warn("节点 {d} 转发 ingest 到节点 {d}（{s}）等待回包失败：{s}", .{ self.id, node_id, addr_text, @errorName(e) });
+            return std.fmt.allocPrint(self.gpa, "ERR forward_failed to={d} err={s}", .{ node_id, @errorName(e) });
+        };
+    }
+
+    fn handleAgg(self: *Node, line: []const u8) ![]u8 {
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        _ = it.next(); // AGG
+        const table = it.next() orelse return self.simpleReply("ERR 用法：AGG <table> <since_ts> <until_ts>");
+        const since_text = it.next() orelse return self.simpleReply("ERR 用法：AGG <table> <since_ts> <until_ts>");
+        const until_text = it.next() orelse return self.simpleReply("ERR 用法：AGG <table> <since_ts> <until_ts>");
+        const since = std.fmt.parseInt(i64, since_text, 10) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析 since_ts 失败：{s}（{s}）", .{ since_text, @errorName(e) });
+        };
+        const until = std.fmt.parseInt(i64, until_text, 10) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析 until_ts 失败：{s}（{s}）", .{ until_text, @errorName(e) });
+        };
+
+        switch (self.routeTable(table)) {
+            .forward => |node_id| return self.forwardToNode(node_id, line),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}", .{table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table}),
+            .local => |g| {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                const eng = switch (g.app) {
+                    .data => |*e| e,
+                    else => return self.simpleReply("ERR 目标组不是数据组"),
+                };
+                const agg = eng.aggregate(table, since, until) orelse {
+                    return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{table});
+                };
+                return std.fmt.allocPrint(
+                    self.gpa,
+                    "OK table={s} count={d} sum={d} avg={d} min={d} max={d} first_ts={d} last_ts={d}",
+                    .{ table, agg.count, agg.sum, agg.avg, agg.min, agg.max, agg.first_ts, agg.last_ts },
+                );
+            },
+        }
+    }
+
+    fn handleQuery(self: *Node, line: []const u8) ![]u8 {
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        _ = it.next(); // QUERY
+        const table = it.next() orelse return self.simpleReply("ERR 用法：QUERY <table> <since_ts> <until_ts> [limit]");
+        const since_text = it.next() orelse return self.simpleReply("ERR 用法：QUERY <table> <since_ts> <until_ts> [limit]");
+        const until_text = it.next() orelse return self.simpleReply("ERR 用法：QUERY <table> <since_ts> <until_ts> [limit]");
+        const since = std.fmt.parseInt(i64, since_text, 10) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析 since_ts 失败：{s}（{s}）", .{ since_text, @errorName(e) });
+        };
+        const until = std.fmt.parseInt(i64, until_text, 10) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析 until_ts 失败：{s}（{s}）", .{ until_text, @errorName(e) });
+        };
+        const limit: usize = blk: {
+            if (it.next()) |lim_text| {
+                break :blk std.fmt.parseInt(usize, lim_text, 10) catch 100;
+            }
+            break :blk 100;
+        };
+
+        switch (self.routeTable(table)) {
+            .forward => |node_id| return self.forwardToNode(node_id, line),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}", .{table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table}),
+            .local => |g| {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                const eng = switch (g.app) {
+                    .data => |*e| e,
+                    else => return self.simpleReply("ERR 目标组不是数据组"),
+                };
+                const rows = eng.rowsInRange(table, since, until) orelse {
+                    return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{table});
+                };
+                const n = @min(rows.len, limit);
+                var aw: std.Io.Writer.Allocating = .init(self.gpa);
+                errdefer aw.deinit();
+                try aw.writer.print("OK n={d}", .{n});
+                for (rows[0..n]) |p| try aw.writer.print("\n{d} {d}", .{ p.ts, p.value });
+                return aw.toOwnedSlice();
+            },
+        }
+    }
+
+    fn handleShowTables(self: *Node, line: []const u8) ![]u8 {
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        _ = it.next(); // SHOW_TABLES
+        const gid_text = it.next() orelse return self.simpleReply("ERR 用法：SHOW_TABLES <group_id>");
+        const gid = std.fmt.parseInt(u32, gid_text, 10) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析 group_id 失败：{s}（{s}）", .{ gid_text, @errorName(e) });
+        };
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const g = self.findGroup(gid) orelse {
+            return std.fmt.allocPrint(self.gpa, "ERR group_not_found group={d}", .{gid});
+        };
+        const eng = switch (g.app) {
+            .data => |*e| e,
+            else => return std.fmt.allocPrint(self.gpa, "ERR group {d} 不是数据组", .{gid}),
+        };
+        var aw: std.Io.Writer.Allocating = .init(self.gpa);
+        errdefer aw.deinit();
+        try aw.writer.print("OK {d}", .{eng.tableCount()});
+        for (eng.order.items) |t| {
+            try aw.writer.print("\n{s} rows={d}", .{ t.name, t.rows.items.len });
+        }
+        return aw.toOwnedSlice();
+    }
+
+    fn simpleReply(self: *Node, text: []const u8) ![]u8 {
+        return self.gpa.dupe(u8, text);
     }
 };
 
 // ------------------------- 工具函数 -------------------------
 
-/// 取当前时间（毫秒）
-pub fn nowMs(io: std.Io) u64 {
-    const ts = std.Io.Clock.real.now(io);
-    const ms = ts.toMilliseconds();
+/// 取当前时间（毫秒）；时间源复用 `zzig.compat.milliTimestamp()`
+pub fn nowMs(_: std.Io) u64 {
+    const ms = zzig.compat.milliTimestamp();
     return if (ms > 0) @intCast(ms) else 0;
 }
 
-/// "127.0.0.1:7301" → IpAddress（支持 IPv6 字面量 [::1]:7301 的最右冒号切分）
+/// "127.0.0.1:7301" / "[::1]:7302" → IpAddress（解析复用 `zzig.hostport`）
 pub fn parseListenAddr(text: []const u8) !std.Io.net.IpAddress {
-    var host = text;
-    var port_text: []const u8 = undefined;
-
-    if (std.mem.lastIndexOfScalar(u8, text, ':')) |ci| {
-        host = text[0..ci];
-        port_text = text[ci + 1 ..];
-    } else {
-        return error.MissingPort;
-    }
-    // 去掉 IPv6 的方括号
-    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
-        host = host[1 .. host.len - 1];
-    }
-    const port = std.fmt.parseInt(u16, port_text, 10) catch return error.BadPort;
-    return std.Io.net.IpAddress.parse(host, port);
+    return zzig.hostport.toIpAddress(text);
 }
 
 /// 监听端口 0 时，从 Socket 地址里回读实际绑定的地址
@@ -524,6 +1187,27 @@ fn listenAddr(listener: *const std.Io.net.Server, requested: std.Io.net.IpAddres
     const actual = listener.socket.address;
     if (requested.getPort() != 0) return requested;
     return actual;
+}
+
+/// 短连接客户端命令的 connect 超时（ms）与轮询间隔（ms）
+const client_connect_timeout_ms: u32 = 3000;
+const client_connect_poll_ms: u64 = 5;
+
+/// 发一条客户端命令并读回包（短连接；CLI / 节点间转发 / 集成测试共用）
+pub fn clientCall(gpa: std.mem.Allocator, io: std.Io, addr_text: []const u8, cmd: []const u8) ![]u8 {
+    const hp = try zzig.hostport.parse(addr_text);
+    const stream = try zzig.connect.tcpWithTimeout(io, gpa, hp.host, hp.port, client_connect_timeout_ms, client_connect_poll_ms);
+    defer stream.close(io);
+
+    const conn = try gpa.create(net.Conn);
+    defer gpa.destroy(conn);
+    conn.init(gpa, io, stream);
+
+    try conn.writeFrame(.client_request, cmd);
+    var frame = (try conn.readFrame()) orelse return error.ConnectionClosed;
+    defer frame.deinit();
+    if (frame.kind != .client_reply) return error.UnexpectedFrame;
+    return gpa.dupe(u8, frame.payload());
 }
 
 test "parseListenAddr：IPv4 / IPv6 / 非法输入" {

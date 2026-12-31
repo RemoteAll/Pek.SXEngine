@@ -3,5 +3,6 @@ zig-out/
 artifacts/
 Log/
 zig-test-tmp/
+zig-bench-tmp/
 data/
 *.tmp

@@ -25,6 +25,11 @@ pub const cluster = struct {
 
 pub const net = struct {
     pub const frame = @import("net/frame.zig");
+    pub const client = @import("net/client.zig");
+};
+
+pub const tsdb = struct {
+    pub const engine = @import("tsdb/engine.zig");
 };
 
 test {
@@ -38,6 +43,8 @@ test {
     _ = @import("cluster/shard.zig");
     _ = @import("cluster/node.zig");
     _ = @import("net/frame.zig");
+    _ = @import("net/client.zig");
+    _ = @import("tsdb/engine.zig");
 }
 
 // 仅用于让回归脚本通过 -Drerun-nonce 改变编译输入、强制重跑测试（见 tools/regression.ps1）

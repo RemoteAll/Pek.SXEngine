@@ -85,6 +85,25 @@ pub fn build(b: *std.Build) void {
     const integration_step = b.step("integration", "运行 3 节点 TCP 集成测试");
     integration_step.dependOn(&run_integration.step);
 
+    // 吞吐基准 sxbench（批写入点数/秒；参数直接传给 exe，如 --rows=10000000 --batch=5000 --replicas=1）
+    const bench_exe = b.addExecutable(.{
+        .name = "sxbench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zzig", .module = zzig_dep.module("zzig") },
+                .{ .name = "sxengine", .module = sx_module },
+            },
+        }),
+    });
+    b.installArtifact(bench_exe);
+    const bench_cmd = b.addRunArtifact(bench_exe);
+    bench_cmd.step.dependOn(b.getInstallStep());
+    const bench_step = b.step("bench", "运行写入吞吐基准（sxbench 默认参数）");
+    bench_step.dependOn(&bench_cmd.step);
+
     // 运行节点（无参数，打印用法）：实际启动请直接跑 zig-out/bin/sxnode
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

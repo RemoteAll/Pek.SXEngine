@@ -1,4 +1,4 @@
-//! sxnode：Pek.SXEngine 节点与管理客户端（单二进制，无外部依赖）
+﻿//! sxnode：Pek.SXEngine 节点与管理客户端（单二进制，无外部依赖）
 //!
 //! 用法：
 //!   sxnode version
@@ -58,14 +58,18 @@ fn printUsage() !void {
         \\  sxnode start --id=<n> --listen=<host:port> --peers=<id@host:port,...> --data-dir=<dir> [--tick-ms=<n>]
         \\  sxnode ctl <host:port> <命令> [参数...]
         \\
-        \\ctl 命令：
-        \\  PING
-        \\  STATUS
-        \\  SHOW_NODES
-        \\  SHOW_VGROUPS
+        \\ctl 命令（元数据）：
+        \\  PING / STATUS / GROUPS
+        \\  SHOW_NODES / SHOW_VGROUPS
         \\  ADD_NODE <id> <addr>
         \\  SET_NODE_STATUS <id> <active|offline>
         \\  CREATE_VGROUP <id> <r1,r2,...>
+        \\
+        \\ctl 命令（数据，自动路由到 vgroup leader，任意节点都可发）：
+        \\  INSERT <table> <ts_ms> <value>
+        \\  AGG <table> <since_ts> <until_ts>
+        \\  QUERY <table> <since_ts> <until_ts> [limit]
+        \\  SHOW_TABLES <group_id>
         \\
         \\示例（3 节点集群，本机起 3 个进程）：
         \\  sxnode start --id=1 --listen=127.0.0.1:7301 --peers=1@127.0.0.1:7301,2@127.0.0.1:7302,3@127.0.0.1:7303 --data-dir=data/node1
@@ -84,18 +88,18 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
     var tick_ms: u64 = 20;
 
     while (args.next()) |arg| {
-        if (optValue(arg, "id")) |v| {
+        if (zzig.cli_args.flagValue(arg, "id")) |v| {
             id = std.fmt.parseInt(u32, v, 10) catch {
                 std.debug.print("参数 --id 不是整数：{s}\n", .{v});
                 return error.BadArgs;
             };
-        } else if (optValue(arg, "listen")) |v| {
+        } else if (zzig.cli_args.flagValue(arg, "listen")) |v| {
             listen = v;
-        } else if (optValue(arg, "peers")) |v| {
+        } else if (zzig.cli_args.flagValue(arg, "peers")) |v| {
             peers_text = v;
-        } else if (optValue(arg, "data-dir")) |v| {
+        } else if (zzig.cli_args.flagValue(arg, "data-dir")) |v| {
             data_dir = v;
-        } else if (optValue(arg, "tick-ms")) |v| {
+        } else if (zzig.cli_args.flagValue(arg, "tick-ms")) |v| {
             tick_ms = std.fmt.parseInt(u64, v, 10) catch {
                 std.debug.print("参数 --tick-ms 不是整数：{s}\n", .{v});
                 return error.BadArgs;
@@ -183,34 +187,10 @@ fn runCtl(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
 
 /// 发一条客户端命令并读回包（集成测试也直接调用它）
 pub fn sendClientCommand(gpa: std.mem.Allocator, io: std.Io, addr_text: []const u8, cmd: []const u8) ![]u8 {
-    const addr = try node_mod.parseListenAddr(addr_text);
-    const stream = try addr.connect(io, .{ .mode = .stream });
-    defer stream.close(io);
-
-    const conn = try gpa.create(net.Conn);
-    defer gpa.destroy(conn);
-    conn.init(gpa, io, stream);
-
-    try conn.writeFrame(.client_request, cmd);
-    var frame = (try conn.readFrame()) orelse return error.ConnectionClosed;
-    defer frame.deinit();
-    if (frame.kind != .client_reply) return error.UnexpectedFrame;
-    return gpa.dupe(u8, frame.payload);
+    return node_mod.clientCall(gpa, io, addr_text, cmd);
 }
 
-/// 取 `--key=value` 的 value
-fn optValue(arg: []const u8, comptime key: []const u8) ?[]const u8 {
-    if (arg.len > key.len + 2 and std.mem.startsWith(u8, arg, "--") and
-        std.mem.startsWith(u8, arg[2..], key) and arg[2 + key.len] == '=')
-    {
-        return arg[2 + key.len + 1 ..];
-    }
-    return null;
-}
-
-test "optValue 解析 --key=value" {
-    try std.testing.expectEqualStrings("3", optValue("--id=3", "id").?);
-    try std.testing.expectEqualStrings("127.0.0.1:7301", optValue("--listen=127.0.0.1:7301", "listen").?);
-    try std.testing.expect(optValue("--id", "id") == null);
-    try std.testing.expect(optValue("--idx=3", "id") == null);
+// `--key=value` 参数解析已下沉到公共库 `zzig.cli_args.flagValue`（单测也随之搬到 zzig）
+test "参数解析走 zzig.cli_args（防回退成自写）" {
+    try std.testing.expectEqualStrings("3", zzig.cli_args.flagValue("--id=3", "id").?);
 }
