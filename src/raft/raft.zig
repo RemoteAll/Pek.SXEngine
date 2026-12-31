@@ -284,6 +284,10 @@ pub const Raft = struct {
         self.durable_index = self.log.lastIndex();
 
         try self.broadcastAppend();
+        // 单节点组（majority=1）：noop 一落盘就满足多数派，必须当场推一次 commit；
+        // 否则重启后只要没有新的写入，commit_index 会永远停在 snapshot_index
+        // （实测：单节点重启后元数据组 commit=0 applied=0 → 节点表/vgroup 表全空 → 查询报 no_vgroup）
+        try self.maybeAdvanceCommit();
     }
 
     fn becomeFollower(self: *Raft, new_term: Term, leader: ?NodeId, now_ms: u64) !void {
@@ -339,7 +343,6 @@ pub const Raft = struct {
         try self.maybeAdvanceCommit();
     }
 
-
     /// 快照后压缩：丢弃 ≤ index 的日志条目（内存）并截断 WAL（磁盘）。
     /// 调用方（Node）保证：index 已应用、且所有对端都已确认到 index（不需要重发）。
     pub fn compactLogTo(self: *Raft, index: Index) !void {
@@ -367,7 +370,8 @@ pub const Raft = struct {
 
     /// 回收日志条目的命令载荷（释放内存）。
     /// 安全前提：① 已应用（不会重放）；② 领导者只回收「所有对端都已确认」的位置之前的条目
-    /// （否则还要重发给落后的对端）。index/term 壳保留，一致性校验不受影响。
+    /// （否则还要重发给落后的对端）；③ **必须已经被快照覆盖**（`log.snapshot_index` 以内）。
+    /// index/term 壳保留，一致性校验不受影响。
     fn trimLogData(self: *Raft) void {
         // ★ 只有领导者能做这两条判断：它才知道每个对端已确认到哪。
         //   follower 不能裁：它随时可能当选 leader，要把这些条目重发给落后/重启的对端
@@ -379,7 +383,13 @@ pub const Raft = struct {
             if (self.match_index[i] < safe) safe = self.match_index[i];
         }
         if (safe == 0) return;
-        _ = self.log.trimDataBelow(safe);
+        // ★ 不能回收「还没被快照覆盖」的条目：它们仍在内存日志里，快照落盘时
+        //   `compactWal` 会把这一段的条目**重写进 WAL**（读的就是 entries 里的 data）。
+        //   一旦提前把 data 释放成空切片，WAL 里就落下空命令，重启重放时数据缺失
+        //   （实测：单节点快照后重启，count=12 只剩下 count=10）。
+        const upto: Index = @min(safe, self.log.snapshot_index);
+        if (upto == 0) return;
+        _ = self.log.trimDataBelow(upto);
     }
 
     // ------------------------- 复制 -------------------------

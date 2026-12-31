@@ -2,6 +2,7 @@
 //! 选主 → 多数派复制 → 客户端命令（ADD_NODE / CREATE_VGROUP）→ 非 leader 拒绝 → leader 宕机重选主 → 节点重启追平。
 
 const std = @import("std");
+const zzig = @import("zzig");
 const sxengine = @import("sxengine");
 const node_mod = sxengine.cluster.node;
 const net = sxengine.net.frame;
@@ -420,4 +421,114 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
         try std.testing.expectEqual(@as(usize, 4), st.nodes);
     }
     std.debug.print("集成测试：重启节点已从日志重放追平元数据（nodes=4）\n", .{});
+}
+
+test "数据组快照 + WAL 截断后重启恢复（1 节点）" {
+    _ = @import("test_options").rerun_nonce;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var port: u16 = 0;
+    {
+        const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try any.listen(io, .{ .reuse_address = true });
+        port = srv.socket.address.getPort();
+        srv.deinit(io);
+    }
+    const addr = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{port});
+    defer gpa.free(addr);
+    const dir = "zig-test-tmp/sx-it-snapshot";
+    const snap_path = dir ++ "/group-1/snapshot";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const peers = [_]node_mod.PeerAddr{.{ .id = 1, .addr = addr }};
+    var node: ?*node_mod.Node = try node_mod.Node.start(gpa, io, .{
+        .id = 1,
+        .listen = addr,
+        .peers = &peers,
+        .data_dir = dir,
+        .tick_ms = 20,
+        .compact_min_entries = 4,
+    });
+    defer if (node) |n| n.stop();
+
+    const cc = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addr };
+
+    // 1) 元数据组（组 0）选主
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "STATUS") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "role=leader") != null;
+        }
+    }.p);
+
+    // 2) 建元数据：节点 1 + 数据组 1（副本 [1]）
+    {
+        const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
+        defer gpa.free(cmd);
+        const r = try ctl(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    {
+        const r = try ctl(io, addr, "CREATE_VGROUP 1 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+
+    // 3) 等数据组（组 1）本地建好并选出 leader
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const gi = groupInfo(x.io, x.addr, 1) catch return false;
+            return gi.role == .leader;
+        }
+    }.p);
+
+    // 4) 写 12 条（ts=100..1200，value=1..12 → count=12 sum=78）
+    for (0..12) |k| {
+        var buf: [96]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "INSERT snap_t {d} {d}", .{ (k + 1) * 100, k + 1 });
+        const r = try ctl(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "AGG snap_t 0 100000") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "count=12") != null and std.mem.indexOf(u8, r, "sum=78") != null;
+        }
+    }.p);
+
+    // 5) 等快照真的落盘（compact_min_entries=4，写 12 条早超阈值）
+    const sc = struct { io: std.Io, path: []const u8 }{ .io = io, .path = snap_path };
+    try waitUntil(io, 200, sc, struct {
+        fn p(x: @TypeOf(sc)) !bool {
+            return zzig.fsio.exists(x.io, x.path);
+        }
+    }.p);
+    std.debug.print("集成测试：快照已落盘（{s}），开始重启节点\n", .{snap_path});
+
+    // 6) 停节点 → 同目录重启 → 查询必须还是 count=12 sum=78（不丢、不重复）
+    node.?.stop();
+    node = null;
+    node = try node_mod.Node.start(gpa, io, .{
+        .id = 1,
+        .listen = addr,
+        .peers = &peers,
+        .data_dir = dir,
+        .tick_ms = 20,
+        .compact_min_entries = 4,
+    });
+    try waitUntil(io, 300, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "AGG snap_t 0 100000") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "count=12") != null and std.mem.indexOf(u8, r, "sum=78") != null;
+        }
+    }.p);
+    std.debug.print("集成测试：快照 + WAL 截断后重启恢复一致（count=12 sum=78）\n", .{});
 }

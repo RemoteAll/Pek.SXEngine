@@ -505,3 +505,47 @@ test "随机乱序投递：所有节点已提交前缀一致" {
     // 并且确实提交了东西
     try std.testing.expect(w.applied[0].items.len > 0);
 }
+
+test "单节点：选主后 noop 立即提交（不依赖后续写入）" {
+    const gpa = std.testing.allocator;
+    const ids = [_]NodeId{1};
+    const w = try World.init(gpa, &ids, 0);
+    defer w.deinit();
+
+    _ = try w.electLeader(20);
+    const n = w.nodes[0].?;
+    // 单节点组 majority=1：noop 一落盘就该提交。否则重启后只要没有新写入，
+    // commit_index 永远停在快照点（实测：单节点重启后元数据组 commit=0 → 全空）
+    try std.testing.expectEqual(@as(types.Index, 1), n.commit_index);
+    try w.applyAll();
+    try std.testing.expectEqual(@as(types.Index, 1), n.last_applied);
+}
+
+test "日志载荷回收：快照未覆盖的条目不得回收（否则 compactWal 会写出空命令）" {
+    const gpa = std.testing.allocator;
+    const ids = [_]NodeId{1};
+    const w = try World.init(gpa, &ids, 0);
+    defer w.deinit();
+
+    _ = try w.electLeader(20);
+    const n = w.nodes[0].?;
+    _ = try n.propose("a");
+    _ = try n.propose("b");
+    try w.collectOutbox(0);
+    try w.pump();
+    try w.applyAll();
+
+    // 还没做快照（snapshot_index=0）：条目 2/3 的载荷必须留着，
+    // 否则随后 compactWal 重写 WAL 时会落下空命令 → 重启丢数据
+    try std.testing.expectEqual(@as(types.Index, 0), n.log.snapshot_index);
+    const e2 = n.log.at(2) orelse return error.MissingEntry2;
+    const e3 = n.log.at(3) orelse return error.MissingEntry3;
+    try std.testing.expectEqualStrings("a", e2.data);
+    try std.testing.expectEqualStrings("b", e3.data);
+
+    // 做过快照（到 index 2）之后：index 2 以内可以被裁掉，但 3 的载荷仍要保留
+    try n.compactLogTo(2);
+    try std.testing.expectEqual(@as(types.Index, 2), n.log.snapshot_index);
+    const e3b = n.log.at(3) orelse return error.MissingEntry3b;
+    try std.testing.expectEqualStrings("b", e3b.data);
+}
