@@ -110,6 +110,8 @@ pub const Node = struct {
     /// 每条 Raft 消息都新建 TCP 连接会导致发送线程吞吐暴跌（实测 4 节点基准从毫秒级退化到秒级），
     /// 并且对端每接受一条连接就 spawn 一个线程。写失败就关掉置 null，下条消息重连。
     peer_streams: []?std.Io.net.Stream = &.{},
+    /// 发送线程专用的帧组装缓冲（复用；仅 sendThread 访问，无锁）
+    send_buf: std.ArrayList(u8) = .empty,
     /// 活动连接数：stop 时等它归零再释放内存（避免连接线程还在用 self）
     active_conns: std.atomic.Value(u32) = .init(0),
     /// 已接受的连接清单：stop 时主动 close 这些长连接，让连接线程的 readFrame 立刻返回（否则线程不退出）
@@ -121,6 +123,9 @@ pub const Node = struct {
     // （对端宕机时 connect 可能阻塞 1~2 秒，不能让它阻塞选举计时）
     send_mutex: std.Io.Mutex = .init,
     send_cond: std.Io.Condition = .init,
+    /// 「有新的 apply 进展」条件变量：proposeAndWait 等提交改成等它，不再 sleep 轮询
+    /// （实测 Windows 上 1ms sleep 实际粒度 15.6ms，3 节点 3 副本每批 17ms 里 15ms 就是这一觉）
+    apply_cond: std.Io.Condition = .init,
     send_list: std.ArrayList(Outbound) = .empty,
     send_thread: ?std.Thread = null,
 
@@ -260,6 +265,7 @@ pub const Node = struct {
             if (maybe_s) |s| s.close(self.io);
         }
         self.gpa.free(self.peer_streams);
+        self.send_buf.deinit(self.gpa);
 
         for (self.groups.items) |g| self.destroyGroup(g);
         self.groups.deinit(self.gpa);
@@ -467,6 +473,7 @@ pub const Node = struct {
             try self.processLocked(&out.list);
         }
         self.flushOutbox(&out);
+        self.apply_cond.broadcast(self.io);
     }
 
     /// 锁内：应用所有组已提交条目 → 同步新 vgroup → 收集出箱
@@ -529,6 +536,7 @@ pub const Node = struct {
             if (check_group) |g| done = g.raft.last_applied >= check_idx;
         }
         self.flushOutbox(&out);
+        self.apply_cond.broadcast(self.io);
         return done;
     }
 
@@ -615,12 +623,12 @@ pub const Node = struct {
             return e;
         };
 
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.gpa);
         var hdr: [4]u8 = undefined;
         std.mem.writeInt(u32, &hdr, o.group_id, .little);
+        const buf = &self.send_buf;
+        buf.clearRetainingCapacity();
         try buf.appendSlice(self.gpa, &hdr);
-        try types.encodeMessage(o.msg, &buf, self.gpa);
+        try types.encodeMessage(o.msg, buf, self.gpa);
         net.writeFrameOnce(self.io, stream, .raft, buf.items) catch |e| {
             // 写失败（对端重启 / 连接断了）：关掉并置空，下条消息重连
             if (self.peer_streams[pi]) |s| s.close(self.io);
@@ -681,6 +689,7 @@ pub const Node = struct {
             try self.processLocked(&out.list);
         }
         self.flushOutbox(&out);
+        self.apply_cond.broadcast(self.io);
     }
 
     // ------------------------- 路由与转发 -------------------------
@@ -738,14 +747,25 @@ pub const Node = struct {
             try self.processLocked(&out.list);
         }
         self.flushOutbox(&out);
+        self.apply_cond.broadcast(self.io);
 
         const deadline = nowMs(self.io) + timeout_ms;
         while (true) {
             if (try self.pumpOnce(g, idx)) break;
-            if (nowMs(self.io) >= deadline) {
+            const now = nowMs(self.io);
+            if (now >= deadline) {
                 return std.fmt.allocPrint(self.gpa, "ERR timeout 等待提交超时：group={d} index={d}", .{ g.id, idx });
             }
-            std.Io.sleep(self.io, .{ .nanoseconds = 1 * std.time.ns_per_ms }, .awake) catch {};
+            // 等「有新进展」（其他线程 apply 后 broadcast），而不是 sleep 轮询
+            self.mutex.lockUncancelable(self.io);
+            if (g.raft.last_applied < idx) {
+                const wait_ms = @min(deadline - now, 200);
+                self.apply_cond.waitTimeout(self.io, &self.mutex, .{ .duration = .{
+                    .raw = .{ .nanoseconds = @as(i96, @intCast(wait_ms)) * std.time.ns_per_ms },
+                    .clock = .awake,
+                } }) catch {};
+            }
+            self.mutex.unlock(self.io);
         }
 
         self.mutex.lockUncancelable(self.io);
@@ -946,6 +966,7 @@ pub const Node = struct {
         }
 
         self.flushOutbox(&out);
+        self.apply_cond.broadcast(self.io);
     }
 
     // ------------------------- 数据命令实现 -------------------------

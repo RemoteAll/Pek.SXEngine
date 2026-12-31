@@ -207,7 +207,10 @@ pub fn main(init: std.process.Init) !void {
     var sent: u64 = 0;
     var batches_done: u64 = 0;
     var seq: i64 = 1;
+    var fill_ns: i96 = 0;
+    var call_ns: i96 = 0;
     while (sent < rows) {
+        const tf0 = std.Io.Clock.real.now(io).nanoseconds;
         {
             var p = rows_off;
             var ts = seq;
@@ -220,8 +223,11 @@ pub fn main(init: std.process.Init) !void {
             }
             seq += @intCast(batch);
         }
+        const tf1 = std.Io.Clock.real.now(io).nanoseconds;
+        fill_ns += tf1 - tf0;
 
         const reply = try cli.callKind(.ingest, cmd.items);
+        call_ns += std.Io.Clock.real.now(io).nanoseconds - tf1;
         defer gpa.free(reply);
         if (!std.mem.startsWith(u8, reply, "OK")) {
             return fail("批量写入失败（已写 {d} 点）：{s}", .{ sent, reply });
@@ -235,8 +241,11 @@ pub fn main(init: std.process.Init) !void {
     const pps: f64 = @as(f64, @floatFromInt(sent)) / elapsed_s;
 
     std.debug.print(
-        "sxbench 结果：rows={d} batch={d} batches={d} 耗时={d:.3}s 吞吐={d:.0} 点/秒（每批 {d:.3} ms）\n",
-        .{ sent, batch, batches_done, elapsed_s, pps, elapsed_s * 1000.0 / @as(f64, @floatFromInt(batches_done)) },
+        "sxbench 结果：rows={d} batch={d} batches={d} 耗时={d:.3}s 吞吐={d:.0} 点/秒（每批 {d:.3} ms；客户端填行 {d:.3} ms/批，发送+等回包 {d:.3} ms/批）\n",
+        .{
+            sent,                                                                           batch,                                                                          batches_done, elapsed_s, pps, elapsed_s * 1000.0 / @as(f64, @floatFromInt(batches_done)),
+            @as(f64, @floatFromInt(fill_ns)) / 1e6 / @as(f64, @floatFromInt(batches_done)), @as(f64, @floatFromInt(call_ns)) / 1e6 / @as(f64, @floatFromInt(batches_done)),
+        },
     );
 }
 
