@@ -334,7 +334,10 @@ pub const Node = struct {
         };
         errdefer store_file.close();
 
-        const raft = Raft.init(self.gpa, .{ .id = self.id, .peers = members }, .{ .file = store_file }, now_ms) catch |e| {
+        // 每个组用不同的随机种子：否则所有组选主结果一模一样（同一个节点当全部 vgroup 的 leader，
+        // 多 vgroup 分片等于没分）—— 实测 3 个组全部落在 node3。
+        const seed: u64 = 0x9E3779B97F4A7C15 ^ (@as(u64, id) *% 0xBF58476D1CE4E5B9);
+        const raft = Raft.init(self.gpa, .{ .id = self.id, .peers = members, .seed = seed }, .{ .file = store_file }, now_ms) catch |e| {
             log.err("节点 {d} 创建组 {d} 失败：初始化 Raft 出错：{s}", .{ self.id, id, @errorName(e) });
             return e;
         };

@@ -45,6 +45,7 @@ pub fn main(init: std.process.Init) !void {
     var table_per_conn: bool = false;
     var wal_sync: node_mod.WalSync = .strict;
     var window_ms: u64 = 5;
+    var vgroups: u32 = 1;
     var data_dir: []const u8 = "zig-bench-tmp";
     var table: []const u8 = "bench_1";
 
@@ -72,6 +73,8 @@ pub fn main(init: std.process.Init) !void {
             } else return fail("--wal-sync 只能是 strict 或 window：{s}", .{v});
         } else if (optValue(arg, "window-ms")) |v| {
             window_ms = std.fmt.parseInt(u64, v, 10) catch return fail("--window-ms 不是整数：{s}", .{v});
+        } else if (optValue(arg, "vgroups")) |v| {
+            vgroups = std.fmt.parseInt(u32, v, 10) catch return fail("--vgroups 不是整数：{s}", .{v});
         } else if (optValue(arg, "data-dir")) |v| {
             data_dir = v;
         } else if (optValue(arg, "table")) |v| {
@@ -82,6 +85,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (conns == 0 or conns > 16) return fail("--conns 必须在 1..16 之间", .{});
+    if (vgroups == 0 or vgroups > 8) return fail("--vgroups 必须在 1..8 之间", .{});
     if (batch == 0) return fail("--batch 必须 > 0", .{});
 
     if (nodes_count == 0) nodes_count = if (replicas >= 3) 3 else 1;
@@ -165,47 +169,63 @@ pub fn main(init: std.process.Init) !void {
         if (!std.mem.startsWith(u8, reply, "OK")) return fail("ADD_NODE {d} 失败：{s}", .{ i + 1, reply });
     }
     {
-        var cmd_buf: [128]u8 = undefined;
-        var w = std.Io.Writer.fixed(&cmd_buf);
-        try w.print("CREATE_VGROUP 1 ", .{});
-        for (0..replicas) |i| {
-            if (i > 0) try w.writeAll(",");
-            try w.print("{d}", .{i + 1});
+        var vg: u32 = 1;
+        while (vg <= vgroups) : (vg += 1) {
+            var cmd_buf: [128]u8 = undefined;
+            var w = std.Io.Writer.fixed(&cmd_buf);
+            try w.print("CREATE_VGROUP {d} ", .{vg});
+            for (0..replicas) |j| {
+                if (j > 0) try w.writeAll(",");
+                const node_no: usize = (@as(usize, vg - 1) + j) % nodes_count;
+                try w.print("{d}", .{node_no + 1});
+            }
+            const reply = try node_mod.clientCall(gpa, io, addrs[li], w.buffered());
+            defer gpa.free(reply);
+            if (!std.mem.startsWith(u8, reply, "OK")) return fail("CREATE_VGROUP {d} 失败：{s}", .{ vg, reply });
         }
-        const reply = try node_mod.clientCall(gpa, io, addrs[li], w.buffered());
-        defer gpa.free(reply);
-        if (!std.mem.startsWith(u8, reply, "OK")) return fail("CREATE_VGROUP 失败：{s}", .{reply});
     }
 
-    // 5) 等所有节点都建出数据组（groups=2）且 group 1 选出 leader
-    var vg_leader: ?usize = null;
+    // 5) 等每个数据组都选出 leader（组号 1..vgroups 对应 meta.vgroups 的 0..vgroups-1 下标）
+    var vg_leaders: [8]?usize = @splat(null);
     {
         var k: usize = 0;
-        while (k < 400 and vg_leader == null) : (k += 1) {
+        var ready: usize = 0;
+        while (k < 600) : (k += 1) {
+            ready = 0;
             for (addr_slice, 0..) |a, i| {
                 const reply = node_mod.clientCall(gpa, io, a, "GROUPS") catch continue;
                 defer gpa.free(reply);
                 var lines = std.mem.splitScalar(u8, reply, '\n');
                 while (lines.next()) |ln| {
-                    if (!std.mem.startsWith(u8, ln, "group=1 ")) continue;
+                    if (!std.mem.startsWith(u8, ln, "group=")) continue;
+                    const rest = ln["group=".len..];
+                    const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
+                    const gid = std.fmt.parseInt(u32, rest[0..sp], 10) catch continue;
+                    if (gid == 0 or gid > vgroups) continue;
                     if (field(ln, "role=")) |r| {
-                        if (std.mem.eql(u8, r, "leader")) vg_leader = i;
+                        if (std.mem.eql(u8, r, "leader")) vg_leaders[gid - 1] = i;
                     }
                 }
             }
-            if (vg_leader == null) sleepMs(io, 25);
+            for (vg_leaders[0..@as(usize, vgroups)]) |x| {
+                if (x != null) ready += 1;
+            }
+            if (ready >= vgroups) break;
+            sleepMs(io, 25);
         }
+        if (ready < vgroups) return fail("基准失败：等不到 vgroup leader（{d}/{d} 就绪）", .{ ready, vgroups });
     }
-    const vli = vg_leader orelse return fail("基准失败：等不到 vgroup 1 的 leader", .{});
-    std.debug.print("sxbench：nodes={d} replicas={d} wal-sync={s}({d}ms) vgroup leader=node {d}（{s}）\n", .{
-        nodes_count, replicas, @tagName(wal_sync), window_ms, vli + 1, addrs[vli],
+    std.debug.print("sxbench：nodes={d} replicas={d} vgroups={d} wal-sync={s}({d}ms) leaders=", .{
+        nodes_count, replicas, vgroups, @tagName(wal_sync), window_ms,
     });
+    for (vg_leaders[0..@as(usize, vgroups)], 0..) |x, j| {
+        std.debug.print("{s}g{d}->node{d}", .{ if (j > 0) "," else "", j + 1, (x orelse 0) + 1 });
+    }
+    std.debug.print("\n", .{});
 
     // 6) 每个连接一个线程：长连接到 vgroup leader；每线程自己拼头部（表名可每连接独立）
     const eff_batches: u64 = @max(1, rows / batch);
     const eff_conns: usize = @intCast(@min(@as(u64, conns), eff_batches));
-
-    const hp = try zzig.hostport.parse(addrs[vli]);
 
     var workers: [16]Worker = undefined;
     var err_bufs: [16][512]u8 = undefined;
@@ -213,21 +233,36 @@ pub fn main(init: std.process.Init) !void {
     var fill_slots: [16]i96 = @splat(0);
     var call_slots: [16]i96 = @splat(0);
     var err_lens: [16]usize = @splat(0);
+    var q25_slots: [16]i96 = @splat(0);
+    var q75_slots: [16]i96 = @splat(0);
     var table_names: [16][]const u8 = undefined;
     var cursor: u64 = 0;
 
+    const per_conn_table = table_per_conn or vgroups > 1;
     for (0..eff_conns) |i| {
         // 默认（同表）：批号按 i, i+conns, i+2*conns 交错分配；
         // --table-per-conn：每连接一张表，批号连续分配（ts 递增，尾插不劳表内移动）
         var start: u64 = 0;
         var count: u64 = 0;
         var stride: u64 = 1;
-        if (table_per_conn) {
+        if (per_conn_table) {
             const left = eff_batches - cursor;
             count = (left + (eff_conns - i) - 1) / (eff_conns - i);
             start = cursor;
             cursor += count;
-            table_names[i] = try std.fmt.allocPrint(gpa, "{s}_{d}", .{ table, i + 1 });
+            // 表名必须落在本连接负责的 vgroup（路由 = fnv1a32(table) % vgroups）
+            const target_vg: u32 = @intCast(i % @as(usize, vgroups));
+            var pick: u32 = 0;
+            var chosen: ?[]const u8 = null;
+            while (pick < 256) : (pick += 1) {
+                const cand = try std.fmt.allocPrint(gpa, "{s}_{d}_{d}", .{ table, i + 1, pick });
+                if (sxengine.cluster.shard.vgroupForTable(cand, vgroups) == target_vg) {
+                    chosen = cand;
+                    break;
+                }
+                gpa.free(cand);
+            }
+            table_names[i] = chosen orelse return fail("找不到落在 vgroup {d} 的表名（试了 256 个）", .{target_vg});
         } else {
             const left = eff_batches - i;
             count = (left + eff_conns - 1) / eff_conns;
@@ -235,11 +270,14 @@ pub fn main(init: std.process.Init) !void {
             stride = @intCast(eff_conns);
             table_names[i] = table;
         }
+        const my_vg: usize = if (vgroups > 1) i % @as(usize, vgroups) else 0;
+        const my_leader = vg_leaders[my_vg] orelse 0;
+        const hp_i = try zzig.hostport.parse(addrs[my_leader]);
         workers[i] = .{
             .gpa = gpa,
             .io = io,
-            .host = hp.host,
-            .port = hp.port,
+            .host = hp_i.host,
+            .port = hp_i.port,
             .batch = batch,
             .table = table_names[i],
             .batches = count,
@@ -250,9 +288,11 @@ pub fn main(init: std.process.Init) !void {
             .sent_out = &sent_slots[i],
             .fill_ns_out = &fill_slots[i],
             .call_ns_out = &call_slots[i],
+            .q25_ns = &q25_slots[i],
+            .q75_ns = &q75_slots[i],
         };
     }
-    defer if (table_per_conn) for (0..eff_conns) |i| gpa.free(table_names[i]);
+    defer if (per_conn_table) for (0..eff_conns) |i| gpa.free(table_names[i]);
 
     const t0 = std.Io.Clock.real.now(io).nanoseconds;
     var threads: [16]std.Thread = undefined;
@@ -289,10 +329,25 @@ pub fn main(init: std.process.Init) !void {
     const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed_ns)) / 1e9;
     const pps: f64 = @as(f64, @floatFromInt(sent)) / elapsed_s;
 
+    // 吞吐稳定性：前 1/4 与 后 1/4 分别算吞吐（看数据量增大后是否减速）
+    var q25_max: i96 = 0;
+    var q75_max: i96 = 0;
+    for (0..eff_conns) |i| {
+        if (q25_slots[i] > q25_max) q25_max = q25_slots[i];
+        if (q75_slots[i] > q75_max) q75_max = q75_slots[i];
+    }
+    var q1_pps: f64 = 0;
+    var q4_pps: f64 = 0;
+    if (q25_max > 0 and q75_max > 0 and elapsed_ns > q75_max) {
+        const quarter: f64 = @as(f64, @floatFromInt(sent)) / 4.0;
+        q1_pps = quarter / (@as(f64, @floatFromInt(q25_max)) / 1e9);
+        q4_pps = quarter / (@as(f64, @floatFromInt(elapsed_ns - q75_max)) / 1e9);
+    }
+
     std.debug.print(
-        "sxbench 结果：conns={d} rows={d} batch={d} batches={d} 耗时={d:.3}s 吞吐={d:.0} 点/秒（每批 {d:.3} ms；客户端填行 {d:.3} ms/批，发送+等回包 {d:.3} ms/批）\n",
+        "sxbench 结果：vgroups={d} conns={d} rows={d} batch={d} batches={d} 耗时={d:.3}s 吞吐={d:.0} 点/秒（每批 {d:.3} ms；客户端填行 {d:.3} ms/批，发送+等回包 {d:.3} ms/批）前1/4={d:.0} 后1/4={d:.0} 点/秒（稳定比={d:.2}）\n",
         .{
-            eff_conns, sent, batch, batches_done, elapsed_s, pps, elapsed_s * 1000.0 / @as(f64, @floatFromInt(batches_done)), @as(f64, @floatFromInt(fill_ns)) / 1e6 / @as(f64, @floatFromInt(batches_done)), @as(f64, @floatFromInt(call_ns)) / 1e6 / @as(f64, @floatFromInt(batches_done)),
+            vgroups, eff_conns, sent, batch, batches_done, elapsed_s, pps, elapsed_s * 1000.0 / @as(f64, @floatFromInt(batches_done)), @as(f64, @floatFromInt(fill_ns)) / 1e6 / @as(f64, @floatFromInt(batches_done)), @as(f64, @floatFromInt(call_ns)) / 1e6 / @as(f64, @floatFromInt(batches_done)), q1_pps, q4_pps, if (q1_pps > 0) q4_pps / q1_pps else 1.0,
         },
     );
 }
@@ -314,6 +369,10 @@ const Worker = struct {
     sent_out: *u64,
     fill_ns_out: *i96,
     call_ns_out: *i96,
+    /// 进度记录：完成 25% / 75% 批次时的累计耗时（ns，从该线程开始算）
+    /// 用于看「数据量越来越大时吞吐会不会掉」
+    q25_ns: *i96,
+    q75_ns: *i96,
 };
 
 fn workerMain(w: *Worker) void {
@@ -345,6 +404,10 @@ fn runWorker(w: *Worker) !void {
     const rows_off = cmd.items.len;
     try cmd.resize(w.gpa, rows_off + w.batch * 16);
 
+    const w_start_ns = std.Io.Clock.real.now(w.io).nanoseconds;
+    const q25_at: u64 = if (w.batches >= 4) w.batches / 4 else 0;
+    const q75_at: u64 = if (w.batches >= 4) (w.batches * 3) / 4 else 0;
+
     var b: u64 = 0;
     while (b < w.batches) : (b += 1) {
         const gbatch = w.start_batch + b * w.stride;
@@ -375,6 +438,12 @@ fn runWorker(w: *Worker) !void {
             return;
         }
         w.sent_out.* += w.batch;
+        const done = b + 1;
+        if (done == q25_at or done == q75_at) {
+            const mark = std.Io.Clock.real.now(w.io).nanoseconds - w_start_ns;
+            if (done == q25_at) w.q25_ns.* = mark;
+            if (done == q75_at) w.q75_ns.* = mark;
+        }
     }
 }
 

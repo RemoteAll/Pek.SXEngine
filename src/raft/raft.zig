@@ -547,7 +547,10 @@ pub const Raft = struct {
         var appended_count: usize = 0;
         var truncated_to: ?Index = null;
 
-        for (req.entries) |src| {
+        // 条目直接「搬」进日志（数据指针接管，不 clone）：一条 800KB 的数据少一次分配 + 拷贝。
+        // 搬完把源 data 置空，调用方随后的 msg.deinit 不会再释放（Entry.deinit 对空切片是空操作）。
+        for (req.entries) |*src_ptr| {
+            const src = src_ptr.*;
             if (self.log.termAt(src.index)) |t| {
                 if (t == src.term) continue; // 已有相同条目
             }
@@ -556,9 +559,9 @@ pub const Raft = struct {
                 self.log.truncateFrom(src.index);
             }
             if (src.index != self.log.lastIndex() + 1) break; // 空洞（不应出现）
-            const copy = try src.clone(self.gpa);
-            self.log.append(copy) catch |e| {
-                var tmp = copy;
+            src_ptr.data = &.{}; // 所有权转给日志
+            self.log.append(src) catch |e| {
+                var tmp = src;
                 tmp.deinit(self.gpa);
                 return e;
             };
