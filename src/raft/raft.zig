@@ -36,8 +36,12 @@ pub const Config = struct {
     id: NodeId,
     /// 组内全部成员（含自身），升序
     peers: []const NodeId,
-    election_timeout_min_ms: u64 = 300,
-    election_timeout_max_ms: u64 = 600,
+    /// 选举超时（ms）。★ 不能太小：实测（日志）follower 在「距上次 leader 消息 307ms」时
+    /// 就发起选举——单发送线程阻塞在 800KB socket 写上时会把心跳拖过 300ms，
+    /// 于是 leader 频繁换人、吞吐塌一大截（vg1_c8 稳定比 0.07–0.13）。
+    /// 心跳仍是 80ms，抬到 500–1000ms 只影响「真宕机」时的切主速度。
+    election_timeout_min_ms: u64 = 500,
+    election_timeout_max_ms: u64 = 1000,
     heartbeat_interval_ms: u64 = 80,
     seed: u64 = 0x9E3779B97F4A7C15,
     /// 快照覆盖到哪条日志（非 0 时表示 WAL 从 snapshot_index+1 开始）
@@ -96,6 +100,12 @@ pub const Raft = struct {
     inflight: []usize,
     /// 对端最近一次发送时间（ms）：超过 2×心跳未回包就回滚 send_next 重发（兑底丢包/对端挂）
     inflight_ms: []u64,
+    /// 对端最近一次「发出任何 AppendEntries（含空心跳）」的时间（ms）：窗口打满时据此补心跳
+    last_sent_ms: []u64,
+    /// 对端最近一次回包的时间（ms）：判断「在飞是否真的卡住」只能看它。
+    /// ★ 不能用 inflight_ms（发出时间）：补心跳会刷新它，对端真挂时兑底回滚就永远不触发
+    ///   （实测：旧 leader 宕机重选主用例里，重起的节点永远追不上 → applied=0）。
+    last_reply_ms: []u64,
     /// 已发到哪个索引（乐观推进）。与 next_index（已确认位置）分开，
     /// 否则每次 propose / 提交 / 心跳都会把整段未确认后缀重新发一遍（实测重复 8 份以上）
     send_next: []Index,
@@ -136,6 +146,14 @@ pub const Raft = struct {
         errdefer gpa.free(inflight_ms);
         @memset(inflight_ms, 0);
 
+        const last_sent_ms = try gpa.alloc(u64, peers.len);
+        errdefer gpa.free(last_sent_ms);
+        @memset(last_sent_ms, 0);
+
+        const last_reply_ms = try gpa.alloc(u64, peers.len);
+        errdefer gpa.free(last_reply_ms);
+        @memset(last_reply_ms, 0);
+
         const send_next = try gpa.alloc(Index, peers.len);
         errdefer gpa.free(send_next);
         @memset(send_next, 1);
@@ -152,6 +170,8 @@ pub const Raft = struct {
             .match_index = match_index,
             .inflight = inflight,
             .inflight_ms = inflight_ms,
+            .last_sent_ms = last_sent_ms,
+            .last_reply_ms = last_reply_ms,
             .send_next = send_next,
             .rng = std.Random.Xoshiro256.init(cfg.seed ^ (@as(u64, cfg.id) *% 0x9E3779B97F4A7C15)),
             .now_ms = now_ms,
@@ -193,6 +213,8 @@ pub const Raft = struct {
         self.gpa.free(self.match_index);
         self.gpa.free(self.inflight);
         self.gpa.free(self.inflight_ms);
+        self.gpa.free(self.last_sent_ms);
+        self.gpa.free(self.last_reply_ms);
         self.gpa.free(self.send_next);
         self.gpa.free(self.peers);
         self.gpa.destroy(self);
@@ -289,6 +311,8 @@ pub const Raft = struct {
         @memset(self.next_index, next);
         @memset(self.match_index, 0);
         @memset(self.inflight, 0);
+        @memset(self.last_sent_ms, 0);
+        @memset(self.last_reply_ms, now_ms);
         @memset(self.send_next, next);
 
         // 追加 noop：把此前任期的条目「带出来」提交（Raft §5.4.2）
@@ -422,13 +446,20 @@ pub const Raft = struct {
     fn sendAppend(self: *Raft, to: NodeId) !void {
         const i = self.peerPos(to) orelse return;
 
-        // 兑底：在飞消息超过 2×心跳仍未回包（丢包 / 对端挂）→ 回滚到已确认位置重发
-        if (self.inflight[i] > 0 and self.now_ms >= self.inflight_ms[i] + self.cfg.heartbeat_interval_ms * 2) {
+        // 兑底：对端超过 2×心跳没回任何包（丢包 / 对端挂）→ 回滚到已确认位置重发
+        if (self.inflight[i] > 0 and self.now_ms >= self.last_reply_ms[i] + self.cfg.heartbeat_interval_ms * 2) {
             self.inflight[i] = 0;
             self.send_next[i] = self.next_index[i];
         }
         // 窗口满：等回包释放后再续（max_inflight 越大，领导者 fsync 与从节点 fsync 越能重叠）
-        if (self.inflight[i] >= max_inflight) return;
+        // ★ 但**心跳不能被窗口压掉**：以前这里直接 return，满载时 follower 收不到任何 leader 消息，
+        //   静默超过选举超时 → 发起选举换主（实测 594ms 后换主、term 一路涨到 5、吞吐 8M 塌到 0.5M）。
+        if (self.inflight[i] >= max_inflight) {
+            if (self.now_ms >= self.last_sent_ms[i] + self.cfg.heartbeat_interval_ms) {
+                try self.sendHeartbeat(to, i);
+            }
+            return;
+        }
 
         var next = self.send_next[i];
         if (next < 1) next = 1;
@@ -436,7 +467,12 @@ pub const Raft = struct {
 
         if (next > self.log.lastIndex()) {
             // 没有新条目可发：只在没有在飞消息时发一条空 AppendEntries 当心跳
-            if (self.inflight[i] > 0) return;
+            if (self.inflight[i] > 0) {
+                if (self.now_ms >= self.last_sent_ms[i] + self.cfg.heartbeat_interval_ms) {
+                    try self.sendHeartbeat(to, i);
+                }
+                return;
+            }
             next = self.log.lastIndex() + 1;
         }
         const prev_index: Index = next - 1;
@@ -472,6 +508,7 @@ pub const Raft = struct {
         self.send_next[i] = next + take;
         self.inflight[i] += 1;
         self.inflight_ms[i] = self.now_ms;
+        self.last_sent_ms[i] = self.now_ms;
 
         try self.outbox.append(self.gpa, .{
             .from = self.id,
@@ -482,6 +519,34 @@ pub const Raft = struct {
                 .prev_log_term = prev_term,
                 .leader_commit = self.commit_index,
                 .entries = entries,
+            } },
+        });
+    }
+
+    /// 空心跳（`entries` 为空），`prev` 取「对端已确认位置」——这个位置对端一定有，
+    /// 不会被判成日志冲突（拿 lastIndex 当 prev 会把 follower 的前沿当冲突，触发回滚重发）。
+    /// 注意：心跳也占一个在飞名额（回包时递减），所以它不会被当成数据续发。
+    fn sendHeartbeat(self: *Raft, to: NodeId, i: usize) !void {
+        if (self.inflight[i] >= max_inflight + 2) {
+            // 对端既不回包也不发数据：在飞已超额，别再堆消息，交给兑底回滚
+            self.last_sent_ms[i] = self.now_ms;
+            return;
+        }
+        const confirmed = self.match_index[i];
+        const prev_index: Index = confirmed;
+        const prev_term: Term = if (prev_index == 0) 0 else (self.log.termAt(prev_index) orelse 0);
+        self.last_sent_ms[i] = self.now_ms;
+        self.inflight[i] += 1;
+        self.inflight_ms[i] = self.now_ms;
+        try self.outbox.append(self.gpa, .{
+            .from = self.id,
+            .to = to,
+            .term = self.term,
+            .payload = .{ .append_entries = .{
+                .prev_log_index = prev_index,
+                .prev_log_term = prev_term,
+                .leader_commit = self.commit_index,
+                .entries = &.{},
             } },
         });
     }
@@ -677,6 +742,7 @@ pub const Raft = struct {
         const i = self.peerPos(msg.from) orelse return;
         const reply = msg.payload.append_entries_reply;
         // 对端已回包（无论成败）：释放一个在飞名额，下面按需续发
+        self.last_reply_ms[i] = self.now_ms;
         if (self.inflight[i] > 0) self.inflight[i] -= 1;
 
         if (reply.success) {

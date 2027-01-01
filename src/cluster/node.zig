@@ -132,7 +132,14 @@ const Prof = struct {
     /// follower 数据帧的 WAL fsync（锁外）次数与纳秒
     fsync_n: std.atomic.Value(u64) = .init(0),
     fsync_ns: std.atomic.Value(u64) = .init(0),
+    /// tick 线程诊断：次数 / 等节点锁 / 锁内 / 锁外发送 / 两次 tick 的最大间隔
+    tick_n: std.atomic.Value(u64) = .init(0),
+    tick_lockwait_ns: std.atomic.Value(u64) = .init(0),
+    tick_locked_ns: std.atomic.Value(u64) = .init(0),
+    tick_send_ns: std.atomic.Value(u64) = .init(0),
+    tick_gap_max_ns: std.atomic.Value(u64) = .init(0),
 };
+
 
 fn nowNs(io: std.Io) u64 {
     return @intCast(std.Io.Clock.real.now(io).nanoseconds);
@@ -148,6 +155,8 @@ pub const Node = struct {
     data_dir: []const u8, // owned
     peers: []PeerAddr, // owned
     tick_ms: u64,
+    /// tick 线程上一次进入 tickOnce 的时刻（必须每节点一份：同进程跑多个节点时全局变量会串线）
+    tick_last_start_ns: u64 = 0,
     wal_sync: WalSync = .strict,
     wal_window_ms: u64 = 5,
     compact_min_entries: u32 = 256,
@@ -381,6 +390,17 @@ pub const Node = struct {
                 if (fn_n > 0) {
                     std.debug.print("[prof node{d}] follower 锁外 fsync: n={d} 平均={d}µs\n", .{
                         self.id, fn_n, D.avg(self.prof.fsync_ns.load(.monotonic), fn_n),
+                    });
+                }
+                const tn = self.prof.tick_n.load(.monotonic);
+                if (tn > 0) {
+                    std.debug.print("[prof node{d}] tick n={d} 平均µs: 等锁={d} 锁内={d} 锁外发送={d} | 相邻 tick 最大间隔={d}ms\n", .{
+                        self.id,
+                        tn,
+                        D.avg(self.prof.tick_lockwait_ns.load(.monotonic), tn),
+                        D.avg(self.prof.tick_locked_ns.load(.monotonic), tn),
+                        D.avg(self.prof.tick_send_ns.load(.monotonic), tn),
+                        self.prof.tick_gap_max_ns.load(.monotonic) / 1_000_000,
                     });
                 }
                 std.debug.print("[prof node{d}] apply 细项（合计µs，均摊到 raft 帧）: 引擎={d} meta={d} 出箱={d} 同步vg={d}\n", .{
@@ -680,14 +700,29 @@ pub const Node = struct {
     fn tickOnce(self: *Node) !void {
         var out = Outbox{ .gpa = self.gpa };
         defer out.deinit();
+        const tk0 = nowNs(self.io);
+        {
+            const prev = self.tick_last_start_ns;
+            self.tick_last_start_ns = tk0;
+            if (prev != 0 and tk0 > prev) {
+                const gap = tk0 - prev;
+                if (gap > self.prof.tick_gap_max_ns.load(.monotonic)) _ = self.prof.tick_gap_max_ns.swap(gap, .monotonic);
+            }
+            _ = self.prof.tick_n.fetchAdd(1, .monotonic);
+        }
         {
             self.mutex.lockUncancelable(self.io);
+            const tk1 = nowNs(self.io);
+            _ = self.prof.tick_lockwait_ns.fetchAdd(tk1 - tk0, .monotonic);
             defer self.mutex.unlock(self.io);
             const now = nowMs(self.io);
             for (self.groups.items) |g| try g.raft.tick(now);
             try self.processLocked(&out.list);
+            _ = self.prof.tick_locked_ns.fetchAdd(nowNs(self.io) - tk1, .monotonic);
         }
+        const tk2 = nowNs(self.io);
         self.flushOutbox(&out);
+        _ = self.prof.tick_send_ns.fetchAdd(nowNs(self.io) - tk2, .monotonic);
         self.apply_cond.broadcast(self.io);
         // 快照/截断：锁内只序列化，落盘在锁外（避免 18MB fsync 卡住写入）
         self.compactOutsideLock() catch |e| {

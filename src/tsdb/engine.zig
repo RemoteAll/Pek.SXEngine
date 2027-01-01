@@ -111,17 +111,54 @@ const Block = struct {
     }
 };
 
+/// 两级块索引的一页：512 个「块指针 + 块末 ts」槽。
+/// 为什么要两级：split 要往索引里插一项，单数组在 39000 块规模下每批 98 次中间插入
+/// 要搬 1530µs（`artifacts/mb_shift.zig` 实测）→ 两级后只在页内搬（≤8KB）+ 页表搬指针（76 项）。
+const chunk_cap: usize = 512;
+
+const BlockRef = struct {
+    b: *Block,
+    max_ts: i64,
+};
+
+const BlockChunk = struct {
+    refs: [chunk_cap]BlockRef = undefined,
+    len: usize = 0,
+};
+
+/// 按全局块下标顺序遍历（`iterFrom(start)` 从第 start 块开始）
+const BlockIter = struct {
+    t: *const Table,
+    ci: usize = 0,
+    off: usize = 0,
+
+    fn next(self: *BlockIter) ?*Block {
+        while (self.ci < self.t.chunks.items.len) {
+            const c = self.t.chunks.items[self.ci];
+            if (self.off < c.len) {
+                const b = c.refs[self.off].b;
+                self.off += 1;
+                return b;
+            }
+            self.ci += 1;
+            self.off = 0;
+        }
+        return null;
+    }
+};
+
 pub const Table = struct {
     name: []u8,
-    blocks: std.ArrayList(*Block) = .empty,
-    /// 每块最末 ts（与 blocks 对齐的稠密数组：二分定位块时只扫这块内存，不让指针跳转）
-    block_max_ts: std.ArrayList(i64) = .empty,
+    chunks: std.ArrayList(*BlockChunk) = .empty,
+    n_blocks: usize = 0,
     row_count: usize = 0,
 
     fn deinitTable(self: *Table, gpa: std.mem.Allocator) void {
-        for (self.blocks.items) |b| gpa.destroy(b);
-        self.blocks.deinit(gpa);
-        self.block_max_ts.deinit(gpa);
+        for (self.chunks.items) |c| {
+            for (c.refs[0..c.len]) |r| gpa.destroy(r.b);
+            gpa.destroy(c);
+        }
+        self.chunks.deinit(gpa);
         gpa.free(self.name);
     }
 
@@ -131,9 +168,113 @@ pub const Table = struct {
 
     /// 表内最大 ts（空表返回 null）
     pub fn maxTs(self: *const Table) ?i64 {
-        const n = self.blocks.items.len;
-        if (n == 0) return null;
-        return self.blocks.items[n - 1].lastTs();
+        if (self.n_blocks == 0) return null;
+        return self.blockAt(self.n_blocks - 1).lastTs();
+    }
+
+    fn blockAt(self: *const Table, i: usize) *Block {
+        var base: usize = 0;
+        for (self.chunks.items) |c| {
+            if (i < base + c.len) return c.refs[i - base].b;
+            base += c.len;
+        }
+        unreachable;
+    }
+
+    fn refAt(self: *Table, i: usize) *BlockRef {
+        var base: usize = 0;
+        for (self.chunks.items) |c| {
+            if (i < base + c.len) return &c.refs[i - base];
+            base += c.len;
+        }
+        unreachable;
+    }
+
+    fn iterFrom(self: *const Table, start: usize) BlockIter {
+        var it = BlockIter{ .t = self };
+        var skip = start;
+        while (it.ci < self.chunks.items.len) {
+            const c = self.chunks.items[it.ci];
+            if (skip < c.len) {
+                it.off = skip;
+                return it;
+            }
+            skip -= c.len;
+            it.ci += 1;
+        }
+        return it;
+    }
+
+    /// 第一个「块末 ts ≥ ts」的块下标（都不满足返回 n_blocks）：先按页顺序找页，页内二分
+    fn firstBlockWithMaxAtLeast(self: *const Table, ts: i64) usize {
+        var base: usize = 0;
+        for (self.chunks.items) |c| {
+            if (c.len == 0) continue;
+            if (c.refs[c.len - 1].max_ts < ts) {
+                base += c.len;
+                continue;
+            }
+            var lo: usize = 0;
+            var hi: usize = c.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (c.refs[mid].max_ts < ts) lo = mid + 1 else hi = mid;
+            }
+            return base + lo;
+        }
+        return self.n_blocks;
+    }
+
+    /// 在第 `at` 块位置插入一项（页满了先把该页对半拆开再插）
+    fn insertRefAt(self: *Table, gpa: std.mem.Allocator, at: usize, ref: BlockRef) !void {
+        if (self.n_blocks == 0 or at >= self.n_blocks) {
+            // 追加到尾部
+            if (self.chunks.items.len == 0 or self.chunks.items[self.chunks.items.len - 1].len == chunk_cap) {
+                const c = try gpa.create(BlockChunk);
+                c.* = .{};
+                errdefer gpa.destroy(c);
+                try self.chunks.append(gpa, c);
+            }
+            const lastc = self.chunks.items[self.chunks.items.len - 1];
+            lastc.refs[lastc.len] = ref;
+            lastc.len += 1;
+            self.n_blocks += 1;
+            return;
+        }
+        // 定位到页
+        var base: usize = 0;
+        var ci: usize = 0;
+        while (ci < self.chunks.items.len) : (ci += 1) {
+            const c = self.chunks.items[ci];
+            if (at < base + c.len) break;
+            base += c.len;
+        }
+        if (ci >= self.chunks.items.len) {
+            // 不该发生（at < n_blocks）；兜底按尾部追加
+            return self.insertRefAt(gpa, self.n_blocks, ref);
+        }
+        var off = at - base;
+        var tc = self.chunks.items[ci];
+        if (tc.len == chunk_cap) {
+            // 页满：对半拆出新页插到后面
+            const nc = try gpa.create(BlockChunk);
+            nc.* = .{};
+            const half = chunk_cap / 2;
+            @memcpy(nc.refs[0 .. chunk_cap - half], tc.refs[half..chunk_cap]);
+            nc.len = chunk_cap - half;
+            tc.len = half;
+            errdefer gpa.destroy(nc);
+            try self.chunks.insert(gpa, ci + 1, nc);
+            if (off >= half) {
+                tc = nc;
+                off -= half;
+            }
+        }
+        var k: usize = tc.len;
+        while (k > off) : (k -= 1) tc.refs[k] = tc.refs[k - 1];
+        tc.refs[off] = ref;
+        tc.len += 1;
+        self.n_blocks += 1;
     }
 
     /// 批量追加（前置条件：points 按 ts 非降序，且 points[0].ts >= 表内现有最大 ts）
@@ -141,11 +282,11 @@ pub const Table = struct {
     fn appendAscending(self: *Table, gpa: std.mem.Allocator, points: []const Point) !void {
         var i: usize = 0;
         while (i < points.len) {
-            if (self.blocks.items.len == 0) {
+            if (self.n_blocks == 0) {
                 try self.insertEmptyBlockAt(gpa, 0, points[i].ts);
             }
-            const n = self.blocks.items.len;
-            const last = self.blocks.items[n - 1];
+            const n = self.n_blocks;
+            const last = self.blockAt(n - 1);
             const room = block_cap - last.len;
             if (room == 0) {
                 try self.insertEmptyBlockAt(gpa, n, points[i].ts);
@@ -154,7 +295,7 @@ pub const Table = struct {
             const take = @min(room, points.len - i);
             @memcpy(last.pts[last.len..][0..take], points[i..][0..take]);
             last.len += take;
-            self.block_max_ts.items[n - 1] = last.lastTs();
+            self.refAt(n - 1).max_ts = last.lastTs();
             self.row_count += take;
             i += take;
         }
@@ -162,29 +303,27 @@ pub const Table = struct {
 
     /// 批量插入（points 按 ts 非降序，但位置在表的**中间**——多连接写同一张表时很常见）：
     /// 按块整段搬：每块一次二分 + 一次 memmove + 一次 memcpy，不再逐点 insertPoint
-    /// （实测多连接写同表时逐点走 insertPoint 把 apply 拖到 2–3ms/批，占满节点锁）。
     fn insertAscendingMid(self: *Table, gpa: std.mem.Allocator, points: []const Point) !void {
         var i: usize = 0;
         while (i < points.len) {
-            const n = self.blocks.items.len;
+            const n = self.n_blocks;
             if (n == 0) {
                 try self.insertEmptyBlockAt(gpa, 0, points[i].ts);
                 continue;
             }
-            var bi = firstBlockWithMaxAtLeast(self.block_max_ts.items, points[i].ts);
+            var bi = self.firstBlockWithMaxAtLeast(points[i].ts);
             if (bi >= n) bi = n - 1;
-            const b = self.blocks.items[bi];
+            const b = self.blockAt(bi);
             if (b.len == block_cap) {
                 try self.splitBlock(gpa, bi);
                 continue;
             }
-            // 本块能接收的最大 ts（不能越过下一块的首 ts，否则破坏块间不重叠）
-            const limit: i64 = if (bi + 1 < n) self.blocks.items[bi + 1].pts[0].ts else std.math.maxInt(i64);
+            const limit: i64 = if (bi + 1 < n) self.blockAt(bi + 1).pts[0].ts else std.math.maxInt(i64);
             const pos = upperBound(b.slice(), points[i].ts);
             var take: usize = 0;
             while (i + take < points.len and b.len + take < block_cap and points[i + take].ts <= limit) : (take += 1) {}
             if (take == 0) {
-                // 不该出现（ts ≤ 本块 max ≤ 下一块首 ts 且本块未满）；兑底：退回逐点不丢数据
+                // 不该出现（ts ≤ 本块 max ≤ 下一块首 ts 且本块未满）；兜底：退回逐点不丢数据
                 for (points[i..]) |p| try self.insertPoint(gpa, p);
                 return;
             }
@@ -192,7 +331,7 @@ pub const Table = struct {
             if (tail > 0) std.mem.copyBackwards(Point, b.pts[pos + take ..][0..tail], b.pts[pos..][0..tail]);
             @memcpy(b.pts[pos..][0..take], points[i..][0..take]);
             b.len += take;
-            self.block_max_ts.items[bi] = b.lastTs();
+            self.refAt(bi).max_ts = b.lastTs();
             self.row_count += take;
             i += take;
         }
@@ -208,14 +347,12 @@ pub const Table = struct {
     fn insertEmptyBlockAt(self: *Table, gpa: std.mem.Allocator, at: usize, max_ts: i64) !void {
         const b = try newBlock(gpa);
         errdefer gpa.destroy(b);
-        try self.blocks.insert(gpa, at, b);
-        errdefer _ = self.blocks.orderedRemove(at);
-        try self.block_max_ts.insert(gpa, at, max_ts);
+        try self.insertRefAt(gpa, at, .{ .b = b, .max_ts = max_ts });
     }
 
     /// 把满块从中间拆成两块（后半段搬到新块）
     fn splitBlock(self: *Table, gpa: std.mem.Allocator, bi: usize) !void {
-        const b = self.blocks.items[bi];
+        const b = self.blockAt(bi);
         const mid = b.len / 2;
         const upper = b.len - mid;
         const nb = try newBlock(gpa);
@@ -223,24 +360,22 @@ pub const Table = struct {
         @memcpy(nb.pts[0..upper], b.pts[mid..b.len]);
         nb.len = upper;
         b.len = mid;
-        try self.blocks.insert(gpa, bi + 1, nb);
-        errdefer _ = self.blocks.orderedRemove(bi + 1);
-        try self.block_max_ts.insert(gpa, bi + 1, nb.lastTs());
-        self.block_max_ts.items[bi] = b.lastTs();
+        try self.insertRefAt(gpa, bi + 1, .{ .b = nb, .max_ts = nb.lastTs() });
+        self.refAt(bi).max_ts = b.lastTs();
     }
 
     fn insertPoint(self: *Table, gpa: std.mem.Allocator, p: Point) !void {
         while (true) {
-            const n = self.blocks.items.len;
+            const n = self.n_blocks;
             if (n == 0) {
                 try self.insertEmptyBlockAt(gpa, 0, p.ts);
-                const b0 = self.blocks.items[0];
+                const b0 = self.blockAt(0);
                 b0.pts[0] = p;
                 b0.len = 1;
                 self.row_count += 1;
                 return;
             }
-            const last = self.blocks.items[n - 1];
+            const last = self.blockAt(n - 1);
             if (p.ts >= last.lastTs()) {
                 // 顺序写入（最常见）：直接尾插，不二分
                 if (last.len == block_cap) {
@@ -249,13 +384,13 @@ pub const Table = struct {
                 }
                 last.pts[last.len] = p;
                 last.len += 1;
-                self.block_max_ts.items[n - 1] = p.ts;
+                self.refAt(n - 1).max_ts = p.ts;
                 self.row_count += 1;
                 return;
             }
-            var bi = firstBlockWithMaxAtLeast(self.block_max_ts.items, p.ts);
+            var bi = self.firstBlockWithMaxAtLeast(p.ts);
             if (bi >= n) bi = n - 1;
-            const b = self.blocks.items[bi];
+            const b = self.blockAt(bi);
             if (b.len == block_cap) {
                 try self.splitBlock(gpa, bi);
                 continue;
@@ -265,7 +400,7 @@ pub const Table = struct {
             while (k > pos) : (k -= 1) b.pts[k] = b.pts[k - 1];
             b.pts[pos] = p;
             b.len += 1;
-            if (pos == b.len - 1) self.block_max_ts.items[bi] = p.ts;
+            if (pos == b.len - 1) self.refAt(bi).max_ts = p.ts;
             self.row_count += 1;
             return;
         }
@@ -298,17 +433,6 @@ fn upperBound(rows: []const Point, ts: i64) usize {
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         if (rows[mid].ts <= ts) lo = mid + 1 else hi = mid;
-    }
-    return lo;
-}
-
-/// 第一个「末 ts ≥ ts」的块下标（都不满足时返回 len）
-fn firstBlockWithMaxAtLeast(maxs: []const i64, ts: i64) usize {
-    var lo: usize = 0;
-    var hi: usize = maxs.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (maxs[mid] < ts) lo = mid + 1 else hi = mid;
     }
     return lo;
 }
@@ -418,10 +542,11 @@ pub const Engine = struct {
     /// 时间区间 [since, until] 的聚合；表不存在返回 null
     pub fn aggregate(self: *const Engine, table: []const u8, since: i64, until: i64) ?Aggregate {
         const t = self.tables.get(table) orelse return null;
-        if (t.blocks.items.len == 0) return .{ .count = 0 };
-        const start_bi = firstBlockWithMaxAtLeast(t.block_max_ts.items, since);
+        if (t.n_blocks == 0) return .{ .count = 0 };
+        const start_bi = t.firstBlockWithMaxAtLeast(since);
         var agg: Aggregate = .{ .count = 0 };
-        for (t.blocks.items[start_bi..]) |b| {
+        var it = t.iterFrom(start_bi);
+        while (it.next()) |b| {
             if (b.len == 0) continue;
             if (b.firstTs() > until) break;
             const rows = b.slice();
@@ -448,7 +573,8 @@ pub const Engine = struct {
     /// 快照序列化：每块编一条 insert_batch 命令（前面带 u32 长度），恢复时喂回 applyCommand 即可
     pub fn writeSnapshot(self: *const Engine, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
         for (self.order.items) |t| {
-            for (t.blocks.items) |b| {
+            var it = t.iterFrom(0);
+            while (it.next()) |b| {
                 if (b.len == 0) continue;
                 const cmd_len: usize = 1 + 2 + t.name.len + 4 + b.len * 16;
                 var b4: [4]u8 = undefined;
@@ -482,10 +608,11 @@ pub const Engine = struct {
         out: *std.ArrayList(Point),
     ) !?usize {
         const t = self.tables.get(table) orelse return null;
-        if (limit == 0 or t.blocks.items.len == 0) return 0;
-        const start_bi = firstBlockWithMaxAtLeast(t.block_max_ts.items, since);
+        if (limit == 0 or t.n_blocks == 0) return 0;
+        const start_bi = t.firstBlockWithMaxAtLeast(since);
         var added: usize = 0;
-        for (t.blocks.items[start_bi..]) |b| {
+        var it = t.iterFrom(start_bi);
+        while (it.next()) |b| {
             if (b.len == 0) continue;
             if (b.firstTs() > until) break;
             const rows = b.slice();
@@ -611,12 +738,17 @@ test "引擎：分块存储——乱序写入跨块仍全局有序、区间查�
     try std.testing.expectEqual(n, t.rowCount());
 
     // 块不变量：块内升序、块间 ts 区间不重叠、block_max_ts 与块末 ts 一致
-    for (t.blocks.items, 0..) |b, bi| {
-        try std.testing.expect(b.len > 0 and b.len <= block_cap);
-        var k: usize = 1;
-        while (k < b.len) : (k += 1) try std.testing.expect(b.pts[k - 1].ts <= b.pts[k].ts);
-        if (bi > 0) try std.testing.expect(t.blocks.items[bi - 1].lastTs() <= b.firstTs());
-        try std.testing.expectEqual(b.lastTs(), t.block_max_ts.items[bi]);
+    {
+        var it = t.iterFrom(0);
+        var bi: usize = 0;
+        while (it.next()) |b| : (bi += 1) {
+            try std.testing.expect(b.len > 0 and b.len <= block_cap);
+            var k: usize = 1;
+            while (k < b.len) : (k += 1) try std.testing.expect(b.pts[k - 1].ts <= b.pts[k].ts);
+            if (bi > 0) try std.testing.expect(t.blockAt(bi - 1).lastTs() <= b.firstTs());
+            try std.testing.expectEqual(b.lastTs(), t.refAt(bi).max_ts);
+        }
+        try std.testing.expectEqual(t.n_blocks, bi);
     }
 
     // 全量区间取行：应该是 0..n-1 严格升序
@@ -676,12 +808,17 @@ test "引擎：升序批次落在表中间（多连接写同表）——整块�
     try std.testing.expectEqual(@as(usize, 16_000), t.rowCount());
 
     // 块不变量：块内升序、块间不重叠、block_max_ts 与块末 ts 一致
-    for (t.blocks.items, 0..) |blk, bi| {
-        try std.testing.expect(blk.len > 0 and blk.len <= block_cap);
-        var k: usize = 1;
-        while (k < blk.len) : (k += 1) try std.testing.expect(blk.pts[k - 1].ts <= blk.pts[k].ts);
-        if (bi > 0) try std.testing.expect(t.blocks.items[bi - 1].lastTs() <= blk.firstTs());
-        try std.testing.expectEqual(blk.lastTs(), t.block_max_ts.items[bi]);
+    {
+        var it = t.iterFrom(0);
+        var bi: usize = 0;
+        while (it.next()) |blk| : (bi += 1) {
+            try std.testing.expect(blk.len > 0 and blk.len <= block_cap);
+            var k: usize = 1;
+            while (k < blk.len) : (k += 1) try std.testing.expect(blk.pts[k - 1].ts <= blk.pts[k].ts);
+            if (bi > 0) try std.testing.expect(t.blockAt(bi - 1).lastTs() <= blk.firstTs());
+            try std.testing.expectEqual(blk.lastTs(), t.refAt(bi).max_ts);
+        }
+        try std.testing.expectEqual(t.n_blocks, bi);
     }
 
     // 全量取出：必须是 0..15999 严格升序（不丢不重）

@@ -385,6 +385,35 @@ test "leader 宕机：剩余多数派重新选主并继续提交" {
     try std.testing.expectEqualStrings("after", w.applied[li].items[1]);
 }
 
+test "窗口打满仍发空心跳：follower 不会因 leader 静默而换主" {
+    const gpa = std.testing.allocator;
+    const ids = [_]NodeId{ 1, 2, 3 };
+    const w = try World.init(gpa, &ids, 0);
+    defer w.deinit();
+
+    const li = try w.electLeader(40);
+    const leader = w.nodes[li].?;
+    try std.testing.expectEqual(raft_mod.Role.leader, leader.role);
+
+    // 只搬走消息、不投递（对端回包迟到的窗口期）：连提 5 条把每个对端的在飞窗口打满
+    // （propose 内部就 broadcastAppend，同一毫秒内 inflight 直接涨到 max_inflight=4）
+    var t = w.now_ms;
+    var k: usize = 0;
+    while (k < 5) : (k += 1) _ = try leader.propose("x");
+    try w.collectOutbox(li);
+
+    // 心跳时间到：窗口已满，仍必须发出空心跳（否则 follower 静默超选举超时 → 换主）
+    t += 80;
+    try leader.tick(t);
+    var out = leader.takeOutbox();
+    defer out.deinit(gpa);
+    var hb: usize = 0;
+    for (out.items) |m| {
+        if (m.payload == .append_entries and m.payload.append_entries.entries.len == 0) hb += 1;
+    }
+    try std.testing.expect(hb >= 1);
+}
+
 test "无多数派：不能选出 leader，也不能提交" {
     const gpa = std.testing.allocator;
     const ids = [_]NodeId{ 1, 2, 3, 4, 5 };

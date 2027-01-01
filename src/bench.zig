@@ -46,6 +46,10 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     big_cache = sxengine.big_alloc.BigCache.init(parent_gpa);
     gpa = big_cache.allocator();
+    // 打开日志器：不然 log.warn/err（选主诊断、载荷已回收拒绝重发等）在 sxbench 里全被吞掉，
+    // 出问题时会变成「没看到日志」当作「没发生」（§14 踩过）
+    zzig.Logger.init(io, gpa, null) catch {};
+    defer zzig.Logger.shutdown();
 
     var rows: u64 = 10_000_000;
     var batch: usize = 5_000;
