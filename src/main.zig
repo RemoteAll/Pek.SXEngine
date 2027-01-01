@@ -59,6 +59,7 @@ fn printUsage() !void {
         \\用法：
         \\  sxnode version
         \\  sxnode start --id=<n> --listen=<host:port> --peers=<id@host:port,...> --data-dir=<dir> [--tick-ms=<n>]
+        \\               [--wal-sync=strict|window] [--window-ms=<n>]
         \\  sxnode ctl <host:port> <命令> [参数...]
         \\
         \\ctl 命令（元数据）：
@@ -89,6 +90,9 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
     var peers_text: ?[]const u8 = null;
     var data_dir: ?[]const u8 = null;
     var tick_ms: u64 = 20;
+    // WAL 落盘模式默认 window（§40：对齐 TDengine 默认口径）；要「回包即落盘」显式传 --wal-sync=strict
+    var wal_sync: node_mod.WalSync = .window;
+    var window_ms: u64 = 5;
 
     while (args.next()) |arg| {
         if (zzig.cli_args.flagValue(arg, "id")) |v| {
@@ -105,6 +109,20 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
         } else if (zzig.cli_args.flagValue(arg, "tick-ms")) |v| {
             tick_ms = std.fmt.parseInt(u64, v, 10) catch {
                 std.debug.print("参数 --tick-ms 不是整数：{s}\n", .{v});
+                return error.BadArgs;
+            };
+        } else if (zzig.cli_args.flagValue(arg, "wal-sync")) |v| {
+            if (std.mem.eql(u8, v, "strict")) {
+                wal_sync = .strict;
+            } else if (std.mem.eql(u8, v, "window")) {
+                wal_sync = .window;
+            } else {
+                std.debug.print("参数 --wal-sync 只能是 strict 或 window：{s}\n", .{v});
+                return error.BadArgs;
+            }
+        } else if (zzig.cli_args.flagValue(arg, "window-ms")) |v| {
+            window_ms = std.fmt.parseInt(u64, v, 10) catch {
+                std.debug.print("参数 --window-ms 不是整数：{s}\n", .{v});
                 return error.BadArgs;
             };
         } else {
@@ -149,6 +167,8 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
         .peers = peers.items,
         .data_dir = dir,
         .tick_ms = tick_ms,
+        .wal_sync = wal_sync,
+        .wal_window_ms = window_ms,
     }) catch |e| {
         std.debug.print("节点启动失败：{s}\n", .{@errorName(e)});
         return e;

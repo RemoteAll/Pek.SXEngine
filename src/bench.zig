@@ -57,7 +57,7 @@ pub fn main(init: std.process.Init) !void {
     var nodes_count: u32 = 0;
     var conns: usize = 1;
     var table_per_conn: bool = false;
-    var wal_sync: node_mod.WalSync = .strict;
+    var wal_sync: node_mod.WalSync = .window;
     var window_ms: u64 = 5;
     var vgroups: u32 = 1;
     var keep_data = false;

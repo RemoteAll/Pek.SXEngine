@@ -177,6 +177,7 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
             .peers = &peers,
             .data_dir = dirs[i],
             .tick_ms = 20,
+            .wal_sync = .strict,
         });
     }
 
@@ -339,6 +340,7 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
             .peers = &peers,
             .data_dir = dirs[killed],
             .tick_ms = 20,
+            .wal_sync = .strict,
         });
         const c = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addrs[killed] };
         try waitUntil(io, 250, c, struct {
@@ -406,6 +408,7 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
         .peers = &peers,
         .data_dir = dirs[li],
         .tick_ms = 20,
+        .wal_sync = .strict,
     });
     {
         const c = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addrs[li] };
@@ -451,6 +454,7 @@ test "数据组快照 + WAL 截断后重启恢复（1 节点）" {
         .data_dir = dir,
         .tick_ms = 20,
         .compact_min_entries = 4,
+        .wal_sync = .strict,
     });
     defer if (node) |n| n.stop();
 
@@ -522,6 +526,7 @@ test "数据组快照 + WAL 截断后重启恢复（1 节点）" {
         .data_dir = dir,
         .tick_ms = 20,
         .compact_min_entries = 4,
+        .wal_sync = .strict,
     });
     try waitUntil(io, 300, cc, struct {
         fn p(x: @TypeOf(cc)) !bool {

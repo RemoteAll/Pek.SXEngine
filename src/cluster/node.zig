@@ -43,7 +43,10 @@ pub const Config = struct {
     data_dir: []const u8,
     tick_ms: u64 = 20,
     /// WAL 落盘模式：strict = 每批回包前 fsync；window = 只写不 fsync，后台按窗口批量 fsync
-    wal_sync: WalSync = .strict,
+    /// ★ 默认 window（§40）：对齐 TDengine（`TSDB_DEFAULT_WAL_LEVEL` 非 Windows=1 只写不 fsync；
+    ///   Windows=2 且 `TSDB_DEFAULT_FSYNC_PERIOD=3000ms`）——它们都没有「每批 fsync 才回包」这个默认档。
+    ///   要「回包即落盘」的部署显式传 `.strict`；元数据组不受这个开关影响（永远 strict）。
+    wal_sync: WalSync = .window,
     /// 时间窗模式的刷盘间隔（ms）
     wal_window_ms: u64 = 5,
     /// 数据组快照的最小条数阈值（默认 8192；集成测试调小以便触发）
@@ -183,7 +186,7 @@ pub const Node = struct {
     tick_ms: u64,
     /// tick 线程上一次进入 tickOnce 的时刻（必须每节点一份：同进程跑多个节点时全局变量会串线）
     tick_last_start_ns: u64 = 0,
-    wal_sync: WalSync = .strict,
+    wal_sync: WalSync = .window,
     wal_window_ms: u64 = 5,
     compact_min_entries: u32 = 8192,
     flush_thread: ?std.Thread = null,
@@ -2169,4 +2172,11 @@ test "parseListenAddr：IPv4 / IPv6 / 非法输入" {
     try std.testing.expectEqual(@as(u16, 7302), a6.getPort());
     try std.testing.expectError(error.MissingPort, parseListenAddr("127.0.0.1"));
     try std.testing.expectError(error.BadPort, parseListenAddr("127.0.0.1:99999"));
+}
+
+test "默认 WAL 落盘模式是 window（§40：对齐 TDengine 默认口径，strict 要显式开）" {
+    // 防回退：默认值一旦被改回 strict，写路径就会退回「每批 fsync 才回包」（§39 实测受盘带宽限制，只有 9M）
+    const cfg: Config = .{ .id = 1, .listen = "127.0.0.1:7301", .peers = &.{}, .data_dir = "tmp" };
+    try std.testing.expectEqual(WalSync.window, cfg.wal_sync);
+    try std.testing.expectEqual(@as(u64, 5), cfg.wal_window_ms);
 }
