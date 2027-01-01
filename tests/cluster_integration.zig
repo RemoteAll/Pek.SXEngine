@@ -555,3 +555,103 @@ test "数据组快照 + WAL 截断后重启恢复（1 节点）" {
     }.p);
     std.debug.print("集成测试：快照 + WAL 截断后重启恢复一致（count=12 sum=78）\n", .{});
 }
+
+test "自动 TTL：开启 ttl_ms 后 leader 周期提议 drop_before（1 节点）" {
+    _ = @import("test_options").rerun_nonce;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var port: u16 = 0;
+    {
+        const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try any.listen(io, .{ .reuse_address = true });
+        port = srv.socket.address.getPort();
+        srv.deinit(io);
+    }
+    const addr = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{port});
+    defer gpa.free(addr);
+    const dir = "zig-test-tmp/sx-it-ttl";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const peers = [_]node_mod.PeerAddr{.{ .id = 1, .addr = addr }};
+    const node: ?*node_mod.Node = try node_mod.Node.start(gpa, io, .{
+        .id = 1,
+        .listen = addr,
+        .peers = &peers,
+        .data_dir = dir,
+        .tick_ms = 20,
+        .wal_sync = .strict,
+        .ttl_ms = 200,
+        .ttl_check_ms = 100,
+    });
+    defer if (node) |n| n.stop();
+
+    const cc = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addr };
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "STATUS") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "role=leader") != null;
+        }
+    }.p);
+    {
+        const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
+        defer gpa.free(cmd);
+        const r = try ctl(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    {
+        const r = try ctl(io, addr, "CREATE_VGROUP 1 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const gi = groupInfo(x.io, x.addr, 1) catch return false;
+            return gi.role == .leader;
+        }
+    }.p);
+
+    // 3 条老数据（ts 很小，远早于 now - 200ms）→ 自动 TTL 应把它们删掉
+    for (0..3) |k| {
+        var buf: [96]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "INSERT ttl_auto {d} {d}", .{ 100 + k * 100, k + 1 });
+        const r = try ctl(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 300, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "AGG ttl_auto 0 100000") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "count=0") != null;
+        }
+    }.p);
+    std.debug.print("集成测试：自动 TTL 已删掉过期点（count 3 → 0）\n", .{});
+
+    // 新数据（ts 远在未来）不该被删
+    {
+        var buf: [96]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "INSERT ttl_auto 9999999999999 42", .{});
+        const r = try ctl(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 100, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "AGG ttl_auto 0 99999999999999") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "count=1") != null;
+        }
+    }.p);
+    sleepMs(io, 400); // 再过两个巡检周期，确认新数据没被误删
+    {
+        const r = try ctl(io, addr, "AGG ttl_auto 0 99999999999999");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "count=1") != null);
+    }
+    std.debug.print("集成测试：自动 TTL 保留未过期数据（count=1）\n", .{});
+}

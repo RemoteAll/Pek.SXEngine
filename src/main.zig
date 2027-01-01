@@ -59,7 +59,7 @@ fn printUsage() !void {
         \\用法：
         \\  sxnode version
         \\  sxnode start --id=<n> --listen=<host:port> --peers=<id@host:port,...> --data-dir=<dir> [--tick-ms=<n>]
-        \\               [--wal-sync=strict|window] [--window-ms=<n>]
+        \\               [--wal-sync=strict|window] [--window-ms=<n>] [--ttl-ms=<n>] [--ttl-check-ms=<n>]
         \\  sxnode ctl <host:port> <命令> [参数...]
         \\
         \\ctl 命令（元数据）：
@@ -74,6 +74,8 @@ fn printUsage() !void {
         \\  AGG <table> <since_ts> <until_ts>
         \\  QUERY <table> <since_ts> <until_ts> [limit]
         \\  SHOW_TABLES <group_id>
+        \\  DROP_BEFORE <table> <cutoff_ts>      （TTL / 保留期：删 ts < cutoff，经 Raft 复制）
+        \\  DROP_TABLE <table>                   （删表，经 Raft 复制）
         \\
         \\示例（3 节点集群，本机起 3 个进程）：
         \\  sxnode start --id=1 --listen=127.0.0.1:7301 --peers=1@127.0.0.1:7301,2@127.0.0.1:7302,3@127.0.0.1:7303 --data-dir=data/node1
@@ -93,6 +95,9 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
     // WAL 落盘模式默认 window（§40：对齐 TDengine 默认口径）；要「回包即落盘」显式传 --wal-sync=strict
     var wal_sync: node_mod.WalSync = .window;
     var window_ms: u64 = 5;
+    // 第46轮：自动 TTL（0 = 关）；> 0 时 vgroup leader 周期提议 drop_before(now - ttl)
+    var ttl_ms: u64 = 0;
+    var ttl_check_ms: u64 = 1000;
 
     while (args.next()) |arg| {
         if (zzig.cli_args.flagValue(arg, "id")) |v| {
@@ -123,6 +128,16 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
         } else if (zzig.cli_args.flagValue(arg, "window-ms")) |v| {
             window_ms = std.fmt.parseInt(u64, v, 10) catch {
                 std.debug.print("参数 --window-ms 不是整数：{s}\n", .{v});
+                return error.BadArgs;
+            };
+        } else if (zzig.cli_args.flagValue(arg, "ttl-ms")) |v| {
+            ttl_ms = std.fmt.parseInt(u64, v, 10) catch {
+                std.debug.print("参数 --ttl-ms 不是整数：{s}\n", .{v});
+                return error.BadArgs;
+            };
+        } else if (zzig.cli_args.flagValue(arg, "ttl-check-ms")) |v| {
+            ttl_check_ms = std.fmt.parseInt(u64, v, 10) catch {
+                std.debug.print("参数 --ttl-check-ms 不是整数：{s}\n", .{v});
                 return error.BadArgs;
             };
         } else {
@@ -169,6 +184,8 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
         .tick_ms = tick_ms,
         .wal_sync = wal_sync,
         .wal_window_ms = window_ms,
+        .ttl_ms = ttl_ms,
+        .ttl_check_ms = ttl_check_ms,
     }) catch |e| {
         std.debug.print("节点启动失败：{s}\n", .{@errorName(e)});
         return e;

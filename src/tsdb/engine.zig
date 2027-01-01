@@ -573,6 +573,15 @@ pub const Table = struct {
         return self.blockAt(self.n_blocks - 1).lastTs();
     }
 
+    /// 第46轮：表内最小 ts（空表返回 null）——自动 TTL 用来判断「是否有过期点可删」
+    pub fn minTs(self: *const Table) ?i64 {
+        var it = self.iterFrom(0);
+        while (it.next()) |b| {
+            if (b.len > 0) return b.firstTs();
+        }
+        return null;
+    }
+
     fn blockAt(self: *const Table, i: usize) *Block {
         var base: usize = 0;
         for (self.chunks.items) |c| {
@@ -1766,6 +1775,8 @@ test "TTL：dropBefore 删掉早于 cutoff 的点（跨块 + 边界块剪前缀�
 
     try std.testing.expectEqual(@as(usize, 1500), eng.dropBefore("ttl_t", 1500).?);
     try std.testing.expectEqual(@as(usize, 1500), eng.getTable("ttl_t").?.rowCount());
+    try std.testing.expectEqual(@as(i64, 1500), eng.getTable("ttl_t").?.minTs().?);
+    try std.testing.expectEqual(@as(i64, 2999), eng.getTable("ttl_t").?.maxTs().?);
     const agg = eng.aggregate("ttl_t", 0, std.math.maxInt(i64)).?;
     try std.testing.expectEqual(@as(usize, 1500), agg.count);
     try std.testing.expectEqual(@as(i64, 1500), agg.first_ts);
@@ -1781,6 +1792,7 @@ test "TTL：dropBefore 删掉早于 cutoff 的点（跨块 + 边界块剪前缀�
     const agg2 = eng.aggregate("ttl_t", 0, std.math.maxInt(i64)).?;
     try std.testing.expectEqual(@as(usize, 1), agg2.count);
     try std.testing.expectEqual(@as(i64, 20000), agg2.first_ts);
+    try std.testing.expectEqual(@as(i64, 20000), eng.getTable("ttl_t").?.minTs().?);
 
     // 表不存在 → null
     try std.testing.expect(eng.dropBefore("nope_t", 1) == null);

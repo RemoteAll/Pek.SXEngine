@@ -53,6 +53,11 @@ pub const Config = struct {
     /// ★ 不能小：一条批量写入可以到 810KB，256 条 = 200MB 日志 → 触发一次 200MB 级别的
     ///   快照序列化（在节点锁内）+ 落盘 fsync（§29 实测：strict 被这个打到 0.6M、tick 锁内 543ms）
     compact_min_entries: u32 = 8192,
+    /// 第46轮（自动 TTL / 保留期）：> 0 时，vgroup leader 周期对本组表提议
+    /// `op_drop_before(now - ttl_ms)`（0 = 关；不传就与以前完全一样）
+    ttl_ms: u64 = 0,
+    /// 自动 TTL 的巡检间隔（ms，默认 1000）
+    ttl_check_ms: u64 = 1000,
 };
 
 /// WAL 落盘模式。
@@ -190,6 +195,10 @@ pub const Node = struct {
     wal_window_ms: u64 = 5,
     compact_min_entries: u32 = 8192,
     flush_thread: ?std.Thread = null,
+    /// 第46轮（自动 TTL）：> 0 时 leader 周期对组内表提议 `op_drop_before(now - ttl_ms)`
+    ttl_ms: u64 = 0,
+    ttl_check_ms: u64 = 1000,
+    ttl_thread: ?std.Thread = null,
     /// 第39轮 NodeWal：节点级共享 WAL 宿主（`<data_dir>/nodewal/node.wal`）——
     /// 本节点所有组的 WAL 都写进这一个文件（记录里带 gid），**一次 fsync 覆盖所有组**。
     /// §33 实测：3 节点各自 meta+3 数据组 = 10 条 fsync 流争一块盘，单次掉到 27–34ms。
@@ -287,6 +296,8 @@ pub const Node = struct {
             .wal_sync = cfg.wal_sync,
             .wal_window_ms = if (cfg.wal_window_ms == 0) 5 else cfg.wal_window_ms,
             .compact_min_entries = if (cfg.compact_min_entries == 0) 8192 else cfg.compact_min_entries,
+            .ttl_ms = cfg.ttl_ms,
+            .ttl_check_ms = if (cfg.ttl_check_ms == 0) 1000 else cfg.ttl_check_ms,
             .groups = .empty,
             .listener = listener,
             .bind_addr = listenAddr(&listener, bind_addr),
@@ -353,6 +364,14 @@ pub const Node = struct {
             self.running.store(false, .release);
             return e;
         };
+        // 第46轮：自动 TTL 巡检线程（只在 ttl_ms > 0 时起）
+        if (self.ttl_ms > 0) {
+            self.ttl_thread = std.Thread.spawn(.{}, ttlThread, .{self}) catch |e| {
+                log.err("启动节点 {d} 失败：创建自动 TTL 线程出错：{s}", .{ cfg.id, @errorName(e) });
+                self.running.store(false, .release);
+                return e;
+            };
+        }
 
         log.info("节点 {d} 已启动：监听 {s}（实际端口 {d}），peers={d}，数据目录 {s}，Raft 组 {d} 个", .{
             self.id, self.listen, self.boundPort(), self.peers.len, self.data_dir, self.groups.items.len,
@@ -373,6 +392,10 @@ pub const Node = struct {
         if (self.flush_thread) |t| {
             t.join();
             self.flush_thread = null;
+        }
+        if (self.ttl_thread) |t| {
+            t.join();
+            self.ttl_thread = null;
         }
         // 第34轮：唤醒并 join 每组的 follower 落盘线程
         for (self.groups.items) |g| {
@@ -1701,6 +1724,70 @@ pub const Node = struct {
         self.apply_cond.broadcast(self.io);
     }
 
+    /// 第46轮（自动 TTL / 保留期）：leader 周期把过期数据提议删掉。
+    /// 巡检在**独立线程**里跑（不占 tick 线程）；只对「最早点已过期」的表提议（避免空转写日志）。
+    fn ttlThread(self: *Node) void {
+        while (self.running.load(.acquire)) {
+            std.Io.sleep(self.io, .{ .nanoseconds = self.ttl_check_ms * std.time.ns_per_ms }, .awake) catch {};
+            if (!self.running.load(.acquire)) break;
+            self.autoTtlPass();
+        }
+    }
+
+    const TtlJob = struct { g: *Group, table: []u8 };
+
+    fn autoTtlPass(self: *Node) void {
+        if (self.ttl_ms == 0) return;
+        const now_ms: i64 = @intCast(nowMs(self.io));
+        const cutoff: i64 = now_ms - @as(i64, @intCast(self.ttl_ms));
+
+        // 锁内只收集候选（表名复制一份），提案在锁外（proposeAndWait 自己加锁）
+        var todo: std.ArrayList(TtlJob) = .empty;
+        defer {
+            for (todo.items) |j| self.gpa.free(j.table);
+            todo.deinit(self.gpa);
+        }
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            for (self.groups.items) |g| {
+                if (g.app != .data) continue;
+                if (g.raft.role != .leader) continue;
+                const eng = &g.app.data;
+                for (eng.order.items) |t| {
+                    const min_ts = t.minTs() orelse continue;
+                    if (min_ts >= cutoff) continue;
+                    const owned = self.gpa.dupe(u8, t.name) catch |e| {
+                        log.warn("节点 {d} 自动 TTL：复制表名 {s} 失败：{s}", .{ self.id, t.name, @errorName(e) });
+                        continue;
+                    };
+                    todo.append(self.gpa, .{ .g = g, .table = owned }) catch |e| {
+                        self.gpa.free(owned);
+                        log.warn("节点 {d} 自动 TTL：登记表 {s} 失败：{s}", .{ self.id, t.name, @errorName(e) });
+                    };
+                }
+            }
+        }
+        for (todo.items) |j| {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(self.gpa);
+            engine_mod.encodeDropBefore(self.gpa, &buf, j.table, cutoff) catch |e| {
+                log.warn("节点 {d} 自动 TTL：编码命令失败表 {s}：{s}", .{ self.id, j.table, @errorName(e) });
+                continue;
+            };
+            const reply = self.proposeAndWait(j.g, buf.items, 5000) catch |e| {
+                log.warn("节点 {d} 自动 TTL：提议失败表 {s}（cutoff={d}）：{s}", .{ self.id, j.table, cutoff, @errorName(e) });
+                continue;
+            };
+            defer self.gpa.free(reply);
+            if (std.mem.startsWith(u8, reply, "OK")) {
+                log.info("节点 {d} 自动 TTL：表 {s} 已提议 drop_before {d}", .{ self.id, j.table, cutoff });
+            } else {
+                log.warn("节点 {d} 自动 TTL：表 {s} 提议未成功（cutoff={d}）：{s}", .{ self.id, j.table, cutoff, reply });
+            }
+        }
+    }
+
     // ------------------------- 客户端命令 -------------------------
 
     fn onClientCommand(self: *Node, payload: []const u8) ![]u8 {
@@ -2247,4 +2334,10 @@ test "默认 WAL 落盘模式是 window（§40：对齐 TDengine 默认口径，
     const cfg: Config = .{ .id = 1, .listen = "127.0.0.1:7301", .peers = &.{}, .data_dir = "tmp" };
     try std.testing.expectEqual(WalSync.window, cfg.wal_sync);
     try std.testing.expectEqual(@as(u64, 5), cfg.wal_window_ms);
+}
+
+test "自动 TTL 默认关闭（§46：不传 --ttl-ms 就不会删任何数据）" {
+    const cfg: Config = .{ .id = 1, .listen = "127.0.0.1:7301", .peers = &.{}, .data_dir = "tmp" };
+    try std.testing.expectEqual(@as(u64, 0), cfg.ttl_ms);
+    try std.testing.expectEqual(@as(u64, 1000), cfg.ttl_check_ms);
 }
