@@ -72,6 +72,10 @@ pub const Raft = struct {
     durable_index: Index = 0,
     /// true = 每条日志都 fsync（严格持久）；false = 只写不 fsync（时间窗组提交，对齐 TDengine 默认 walLevel）
     wal_fsync: bool = true,
+    /// 严格模式「把 fsync 挪到锁外」：Node 处理 follower 的数据帧时临时置 true →
+    /// `handleAppendEntries` 只把记录攒进 WAL 的 pending（不 fsync、也不抬 durable_index），
+    /// 由 Node 在**解锁之后** fsync 成功再 `markDurable` + 回包（回包必须等 fsync 完成）
+    wal_sync_deferred: bool = false,
 
     // ---- 计时（毫秒） ----
     now_ms: u64 = 0,
@@ -643,10 +647,12 @@ pub const Raft = struct {
             appended_count += 1;
         }
 
-        // 先落盘再回包（wal_fsync=false 时只写不 fsync，由后台时间窗线拉盘）
+        // 先落盘再回包（wal_fsync=false 时只写不 fsync，由后台时间窗线拉盘；
+        // wal_sync_deferred=true 时也走 pending，由 Node 在锁外 fsync 后再回包）
         if (truncated_to) |from_i| try self.store.truncateFrom(from_i);
+        const defer_sync = self.wal_fsync and self.wal_sync_deferred;
         if (appended_from) |from_i| {
-            if (self.wal_fsync) {
+            if (self.wal_fsync and !defer_sync) {
                 try self.store.appendEntries(self.log.sliceFrom(from_i, appended_count));
             } else {
                 try self.store.appendEntriesNoSync(self.log.sliceFrom(from_i, appended_count));
@@ -654,7 +660,8 @@ pub const Raft = struct {
         }
 
         const verified_index: Index = prev_index + @as(Index, @intCast(req.entries.len));
-        if ((truncated_to == null or appended_from != null) and verified_index > self.durable_index) {
+        // 延迟 fsync 时不能抬 durable_index（还没落盘），等 Node 锁外 fsync 完再 markDurable
+        if (!defer_sync and (truncated_to == null or appended_from != null) and verified_index > self.durable_index) {
             self.durable_index = verified_index;
         }
         if (req.leader_commit > self.commit_index) {

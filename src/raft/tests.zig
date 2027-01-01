@@ -549,3 +549,50 @@ test "日志载荷回收：快照未覆盖的条目不得回收（否则 compact
     const e3b = n.log.at(3) orelse return error.MissingEntry3b;
     try std.testing.expectEqualStrings("b", e3b.data);
 }
+
+test "延迟 fsync：follower 的 step 不得提前抬 durable_index（markDurable 后才算落盘）" {
+    const gpa = std.testing.allocator;
+    const ids = [_]NodeId{ 1, 2, 3 };
+    const w = try World.init(gpa, &ids, 0);
+    defer w.deinit();
+
+    const li = try w.electLeader(40);
+    const leader = w.nodes[li].?;
+    const idx = try leader.propose("r1");
+    try w.collectOutbox(li);
+
+    // 找一条「带数据 AppendEntries」发给 follower 的消息
+    var picked: ?usize = null;
+    for (w.queue.items, 0..) |d, i| {
+        if (d.to == w.ids[li]) continue;
+        switch (d.msg.payload) {
+            .append_entries => |ae| if (ae.entries.len > 0) {
+                picked = i;
+                break;
+            },
+            else => {},
+        }
+    }
+    const pi = picked orelse return error.NoDataAppendFound;
+    const to_idx = w.idxOf(w.queue.items[pi].to).?;
+    const follower = w.nodes[to_idx].?;
+    const durable_before = follower.durable_index;
+
+    // 延迟模式（node.zig 把 fsync 挪到锁外）：step 后条目进内存日志，但 durable_index 不能动
+    follower.wal_sync_deferred = true;
+    _ = try w.deliverOne(pi);
+    follower.wal_sync_deferred = false;
+
+    try std.testing.expectEqual(@as(types.Index, idx), follower.log.lastIndex());
+    try std.testing.expectEqual(durable_before, follower.durable_index);
+
+    // 锁外 fsync 成功后由调用方 markDurable 推进
+    try follower.markDurable(follower.log.lastIndex());
+    try std.testing.expectEqual(@as(types.Index, idx), follower.durable_index);
+
+    // 后续复制/提交不受影响
+    try w.pump();
+    try w.step(100);
+    try w.applyAll();
+    try expectAppliedEqual(w, &.{"r1"});
+}

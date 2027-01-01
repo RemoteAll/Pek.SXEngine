@@ -124,6 +124,9 @@ const Prof = struct {
     apply_ns: std.atomic.Value(u64) = .init(0),
     send_msgs: std.atomic.Value(u64) = .init(0),
     send_ns: std.atomic.Value(u64) = .init(0),
+    /// follower 数据帧的 WAL fsync（锁外）次数与纳秒
+    fsync_n: std.atomic.Value(u64) = .init(0),
+    fsync_ns: std.atomic.Value(u64) = .init(0),
 };
 
 fn nowNs(io: std.Io) u64 {
@@ -367,6 +370,12 @@ pub const Node = struct {
                         D.avg(self.prof.step_data_ns.load(.monotonic), dn),
                         hn,
                         D.avg(self.prof.step_hb_ns.load(.monotonic), hn),
+                    });
+                }
+                const fn_n = self.prof.fsync_n.load(.monotonic);
+                if (fn_n > 0) {
+                    std.debug.print("[prof node{d}] follower 锁外 fsync: n={d} 平均={d}µs\n", .{
+                        self.id, fn_n, D.avg(self.prof.fsync_ns.load(.monotonic), fn_n),
                     });
                 }
             }
@@ -939,12 +948,27 @@ pub const Node = struct {
 
         var out = Outbox{ .gpa = self.gpa };
         defer out.deinit();
+        // ★ strict 模式下 follower 的数据帧：WAL fsync 必须挪到全局节点锁外做。
+        //   锁内 fsync 会把同节点的其它组与心跳全卡住（实测 800KB 并发 fsync 每次 17ms）
+        //   → 心跳迟到引发选主抖动 → strict 3 副本吞吐从 7M 掉到 0.4M（§22 实测）。
+        //   做法：step 时只把记录攒进 WAL pending（wal_sync_deferred），解锁后 fsync，
+        //   成功后再 markDurable，**最后才把回包发出去**（回包代表「已落盘」）。
+        const is_data_ae = switch (msg.payload) {
+            .append_entries => |ae| ae.entries.len > 0,
+            else => false,
+        };
+        var sync_group: ?*Group = null;
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             const g = self.findGroup(group_id) orelse {
                 log.warn("节点 {d} 收到未知组 {d} 的 Raft 消息（from={d}），忽略", .{ self.id, group_id, msg.from });
                 return;
+            };
+            const defer_sync = is_data_ae and self.wal_sync == .strict and g.raft.wal_fsync;
+            if (defer_sync) g.raft.wal_sync_deferred = true;
+            defer if (defer_sync) {
+                g.raft.wal_sync_deferred = false;
             };
             const ts0 = nowNs(self.io);
             try g.raft.step(msg, nowMs(self.io));
@@ -966,6 +990,24 @@ pub const Node = struct {
                     }
                 },
                 else => {},
+            }
+            if (defer_sync) sync_group = g;
+        }
+        if (sync_group) |g| {
+            const fs0 = nowNs(self.io);
+            g.store_file.syncWal() catch |e| {
+                log.err("节点 {d} 组 {d} follower WAL 落盘失败（{s}）：{s}，不回包等 leader 重发", .{
+                    self.id, g.id, g.store_file.wal_path, @errorName(e),
+                });
+                return e;
+            };
+            _ = self.prof.fsync_n.fetchAdd(1, .monotonic);
+            _ = self.prof.fsync_ns.fetchAdd(nowNs(self.io) - fs0, .monotonic);
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                try g.raft.markDurable(g.raft.log.lastIndex());
+                try self.processLocked(&out.list);
             }
         }
         self.flushOutbox(&out);

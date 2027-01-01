@@ -158,6 +158,9 @@ pub const FileStore = struct {
     pending: std.ArrayList(u8) = .empty,
     /// 保护 pending / wal_offset / WAL 文件写（后台刷盘线程与调用线程并发）
     wmutex: std.Io.Mutex = .init,
+    /// 串行化 syncWal：并发时 A 把记录从 pending 换出正在 write、B 的 fsync 先返回 →
+    /// B 就会错误地认为「已落盘」而回包（A 的写还没进盘）
+    smutex: std.Io.Mutex = .init,
     /// 诊断：时间窗模式 append 的次数 / 总纳秒 / 等锁纳秒（node.stop 时打印）
     prof_append_calls: std.atomic.Value(u64) = .init(0),
     prof_append_ns: std.atomic.Value(u64) = .init(0),
@@ -318,6 +321,8 @@ pub const FileStore = struct {
     /// 把已写入 WAL 的记录刷到磁盘（组提交：一次 fsync 覆盖之前写入的所有条目）
     /// 时间窗模式下先把 pending 里攒着的字节写进文件，再 fsync。
     pub fn syncWal(self: *FileStore) !void {
+        self.smutex.lockUncancelable(self.io);
+        defer self.smutex.unlock(self.io);
         try self.flushPending();
         self.wal_file.sync(self.io) catch |e| {
             log.err("WAL 落盘失败：{s} offset={d} fsync 出错：{s}", .{ self.wal_path, self.wal_offset, @errorName(e) });
