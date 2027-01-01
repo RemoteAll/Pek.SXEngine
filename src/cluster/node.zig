@@ -187,6 +187,17 @@ pub const Node = struct {
     wal_window_ms: u64 = 5,
     compact_min_entries: u32 = 8192,
     flush_thread: ?std.Thread = null,
+    /// 第39轮 NodeWal：节点级共享 WAL 宿主（`<data_dir>/nodewal/node.wal`）——
+    /// 本节点所有组的 WAL 都写进这一个文件（记录里带 gid），**一次 fsync 覆盖所有组**。
+    /// §33 实测：3 节点各自 meta+3 数据组 = 10 条 fsync 流争一块盘，单次掉到 27–34ms。
+    node_wal: ?*storage.FileStore = null,
+    /// 共享 WAL 的组提交锁（同一时刻只有一个线程在 fsync）
+    wal_sync_mutex: std.Io.Mutex = .init,
+    /// 共享 WAL strict：follower 回包入 deferred 后唤醒后台线程
+    wal_wake_mutex: std.Io.Mutex = .init,
+    wal_wake_cond: std.Io.Condition = .init,
+    /// 每次共享 fsync 时各组「可落盘到的上界」（只由持 wal_sync_mutex 的线程读写）
+    sync_uptos: std.ArrayList(Index) = .empty,
 
     mutex: std.Io.Mutex = .init,
     groups: std.ArrayList(*Group) = .empty,
@@ -297,6 +308,16 @@ pub const Node = struct {
         @memset(self.send_threads, null);
         self.send_bufs = try gpa.alloc(std.ArrayList(u8), peers.len);
         @memset(self.send_bufs, .empty);
+
+        // 第39轮：节点级共享 WAL（一次 fsync 覆盖本节点所有组）
+        {
+            const nw_dir = try std.fmt.allocPrint(gpa, "{s}/nodewal", .{data_dir});
+            defer gpa.free(nw_dir);
+            self.node_wal = storage.FileStore.openHost(gpa, io, nw_dir, "node.wal") catch |e| {
+                log.err("启动节点 {d} 失败：打开共享 WAL（{s}/node.wal）出错：{s}", .{ self.id, nw_dir, @errorName(e) });
+                return e;
+            };
+        }
 
         // 组 0：元数据组（成员 = --peers 的节点 id）
         const ids = try gpa.alloc(NodeId, peers.len);
@@ -521,6 +542,26 @@ pub const Node = struct {
         for (self.groups.items) |g| self.destroyGroup(g);
         self.groups.deinit(self.gpa);
 
+        // 第39轮：共享 WAL 宿主的统计与收尾（各组已销毁，句柄不再被引用）
+        if (self.node_wal) |host| {
+            const sc = host.prof_sync_calls.load(.monotonic);
+            const ac = host.prof_append_calls.load(.monotonic);
+            if (ac > 0 or sc > 0) {
+                std.debug.print("[prof node{d} 共享WAL] append={d} 次 构建={d}µs/次 | syncWal n={d} 平均={d}µs（每次 fsync 盖 {d} 条）| 文件={d}MB\n", .{
+                    self.id,
+                    ac,
+                    if (ac == 0) 0 else host.prof_append_ns.load(.monotonic) / ac / 1000,
+                    sc,
+                    if (sc == 0) 0 else host.prof_sync_ns.load(.monotonic) / sc / 1000,
+                    if (sc == 0) 0 else ac / sc,
+                    host.wal_offset / (1024 * 1024),
+                });
+            }
+            host.close();
+            self.node_wal = null;
+        }
+        self.sync_uptos.deinit(self.gpa);
+
         if (self.peer_down_until.len > 0) self.gpa.free(self.peer_down_until);
         for (self.peers) |p| self.gpa.free(p.addr);
         self.gpa.free(self.peers);
@@ -549,9 +590,18 @@ pub const Node = struct {
         const dir = try std.fmt.allocPrint(self.gpa, "{s}/group-{d}", .{ self.data_dir, id });
         defer self.gpa.free(dir);
 
-        const store_file = storage.FileStore.open(self.gpa, self.io, dir) catch |e| {
-            log.err("节点 {d} 创建组 {d} 失败：打开目录 {s} 出错：{s}", .{ self.id, id, dir, @errorName(e) });
-            return e;
+        const store_file = blk: {
+            // 第39轮：有共享 WAL 宿主时，本组 WAL 写进节点级 node.wal（带 gid），一次 fsync 覆盖所有组
+            if (self.node_wal) |host| {
+                break :blk storage.FileStore.openShared(self.gpa, self.io, dir, host, id) catch |e| {
+                    log.err("节点 {d} 创建组 {d} 失败：打开目录 {s}（共享 WAL）出错：{s}", .{ self.id, id, dir, @errorName(e) });
+                    return e;
+                };
+            }
+            break :blk storage.FileStore.open(self.gpa, self.io, dir) catch |e| {
+                log.err("节点 {d} 创建组 {d} 失败：打开目录 {s} 出错：{s}", .{ self.id, id, dir, @errorName(e) });
+                return e;
+            };
         };
         errdefer store_file.close();
 
@@ -629,7 +679,8 @@ pub const Node = struct {
         app_moved = true;
         try self.groups.append(self.gpa, g);
         // 第34轮：strict 下每组一条 follower 落盘线程（原来单线程串行刷所有组，后面的组要白等前面的 fsync）
-        if (self.wal_sync == .strict) {
+        // 第39轮：共享 WAL 下由节点级 walWorkerThread 统一做（一次 fsync 覆盖所有组），不再每组开线程
+        if (self.wal_sync == .strict and self.node_wal == null) {
             g.sync_thread = std.Thread.spawn(.{}, groupSyncThread, .{ self, g }) catch |e| blk: {
                 log.warn("节点 {d} 组 {d}：创建 follower 落盘线程失败（该组不会自动回包）：{s}", .{ self.id, id, @errorName(e) });
                 break :blk @as(?std.Thread, null);
@@ -703,6 +754,18 @@ pub const Node = struct {
                 std.Io.sleep(self.io, .{ .nanoseconds = self.wal_window_ms * std.time.ns_per_ms }, .awake) catch {};
                 if (!self.running.load(.acquire)) break;
                 self.flushWalOnce();
+            } else if (self.node_wal != null) {
+                // 第39轮：strict + 共享 WAL → 节点级组提交线程（等唤醒，最多 5ms 一轮）
+                self.wal_wake_mutex.lockUncancelable(self.io);
+                self.wal_wake_cond.waitTimeout(self.io, &self.wal_wake_mutex, .{ .duration = .{
+                    .raw = .{ .nanoseconds = @as(i96, 5) * std.time.ns_per_ms },
+                    .clock = .awake,
+                } }) catch {};
+                self.wal_wake_mutex.unlock(self.io);
+                if (!self.running.load(.acquire)) break;
+                self.wal_sync_mutex.lockUncancelable(self.io);
+                self.sharedWalSyncLocked() catch {};
+                self.wal_sync_mutex.unlock(self.io);
             } else {
                 // 第34轮：strict 的 follower 落盘已改为每组一条线程（groupSyncThread），本线程只空转
                 std.Io.sleep(self.io, .{ .nanoseconds = 50 * std.time.ns_per_ms }, .awake) catch {};
@@ -797,6 +860,14 @@ pub const Node = struct {
 
     /// 把「脏」脏的组的 WAL fsync 一次（先把指针拿进本地数组，fsync 不放锁内）
     fn flushWalOnce(self: *Node) void {
+        // 第39轮：共享 WAL → 一次 fsync 覆盖所有组
+        if (self.node_wal) |host| {
+            if (!host.wal_dirty.load(.acquire)) return;
+            host.syncWal() catch |e| {
+                log.err("节点 {d} 后台共享 WAL 落盘失败：{s} offset={d}：{s}", .{ self.id, host.wal_path, host.wal_offset, @errorName(e) });
+            };
+            return;
+        }
         var dirty: [16]*storage.FileStore = undefined;
         var n: usize = 0;
         {
@@ -1356,11 +1427,17 @@ pub const Node = struct {
         }
         self.flushOutbox(&out);
         self.apply_cond.broadcast(self.io);
-        // 第34轮：本帧有回包被推迟到落盘之后 → 立刻叫醒本组的落盘线程
+        // 第34轮：本帧有回包被推迟到落盘之后 → 立刻叫醒落盘线程
         if (sync_group) |g| {
-            g.wake_mutex.lockUncancelable(self.io);
-            g.wake_cond.broadcast(self.io);
-            g.wake_mutex.unlock(self.io);
+            if (self.node_wal != null) {
+                self.wal_wake_mutex.lockUncancelable(self.io);
+                self.wal_wake_cond.broadcast(self.io);
+                self.wal_wake_mutex.unlock(self.io);
+            } else {
+                g.wake_mutex.lockUncancelable(self.io);
+                g.wake_cond.broadcast(self.io);
+                g.wake_mutex.unlock(self.io);
+            }
         }
     }
 
@@ -1499,6 +1576,19 @@ pub const Node = struct {
     /// 并发的多个 propose 共用一次 fsync：拿到 `sync_mutex` 的线程把当前已写进 WAL 的最大索引用一次
     /// `syncWal` 刷盘，然后把 `durable_index` 推到那里，其它线程醒来发现已覆盖就直接返回。
     fn ensureDurable(self: *Node, g: *Group, idx: Index) !void {
+        // 第39轮：共享 WAL → 节点级组提交（一次 fsync 覆盖本节点所有组）
+        if (self.node_wal != null) {
+            self.wal_sync_mutex.lockUncancelable(self.io);
+            defer self.wal_sync_mutex.unlock(self.io);
+            {
+                self.mutex.lockUncancelable(self.io);
+                const done = g.raft.durable_index >= idx;
+                self.mutex.unlock(self.io);
+                if (done) return; // 前面的持锁者那次 fsync 已顺带覆盖了我的条目
+            }
+            try self.sharedWalSyncLocked();
+            return;
+        }
         g.sync_mutex.lockUncancelable(self.io);
         defer g.sync_mutex.unlock(self.io);
 
@@ -1535,6 +1625,74 @@ pub const Node = struct {
             defer self.mutex.unlock(self.io);
             try g.raft.markDurable(g.raft.log.lastIndex());
             try self.processLocked(&out.list);
+        }
+        self.flushOutbox(&out);
+        self.apply_cond.broadcast(self.io);
+    }
+
+    /// 第39轮 · 共享 WAL 的节点级落盘（调用方必须已持有 `wal_sync_mutex`）：
+    /// ① 锁内取各组「已写进 WAL 的最大索引」；② 锁外**一次 fsync 覆盖所有组**；
+    /// ③ 回锁内推进各组 durable_index、放行已落盘的 follower 回包、apply。
+    /// pending 空且偏移已被 fsync 覆盖时跳过 fsync（并发的其它线程刚刷过）。
+    fn sharedWalSyncLocked(self: *Node) !void {
+        const host = self.node_wal orelse return;
+        self.sync_uptos.clearRetainingCapacity();
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            for (self.groups.items) |gg| {
+                try self.sync_uptos.append(self.gpa, gg.raft.log.lastIndex());
+            }
+        }
+        // pending 空且偏移已被 fsync 覆盖 → 别的线程刚刷过，这次不必再 fsync
+        if (!host.isFullySynced()) {
+            const fs0 = nowNs(self.io);
+            host.syncWal() catch |e| {
+                log.err("节点 {d} 共享 WAL 落盘失败（{s} offset={d}，本轮不回包）：{s}", .{
+                    self.id, host.wal_path, host.wal_offset, @errorName(e),
+                });
+                return e;
+            };
+            _ = self.prof.fsync_n.fetchAdd(1, .monotonic);
+            _ = self.prof.fsync_ns.fetchAdd(nowNs(self.io) - fs0, .monotonic);
+        }
+
+        var out = Outbox{ .gpa = self.gpa };
+        defer out.deinit();
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            for (self.groups.items, 0..) |gg, i| {
+                const upto = self.sync_uptos.items[i];
+                if (upto > gg.raft.durable_index) {
+                    gg.raft.markDurable(upto) catch |e| {
+                        log.err("节点 {d} 组 {d} 标记落盘失败（upto={d}）：{s}", .{ self.id, gg.id, upto, @errorName(e) });
+                    };
+                }
+                if (gg.deferred.items.len == 0) continue;
+                // 只放「已确认落盘」的回包：match_index > upto 的留在队列里等下一轮
+                var k: usize = 0;
+                while (k < gg.deferred.items.len) {
+                    var o = gg.deferred.items[k];
+                    const need: Index = switch (o.msg.payload) {
+                        .append_entries_reply => |r| r.match_index,
+                        else => 0,
+                    };
+                    if (need <= upto) {
+                        out.list.append(self.gpa, o) catch {
+                            o.msg.deinit(self.gpa);
+                            _ = gg.deferred.orderedRemove(k);
+                            return error.OutOfMemory;
+                        };
+                        _ = gg.deferred.orderedRemove(k);
+                    } else {
+                        k += 1;
+                    }
+                }
+            }
+            self.processLocked(&out.list) catch |e| {
+                log.err("节点 {d} 共享 WAL 落盘后 apply 出错：{s}", .{ self.id, @errorName(e) });
+            };
         }
         self.flushOutbox(&out);
         self.apply_cond.broadcast(self.io);

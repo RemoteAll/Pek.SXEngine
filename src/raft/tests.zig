@@ -625,3 +625,26 @@ test "延迟 fsync：follower 的 step 不得提前抬 durable_index（markDurab
     try w.applyAll();
     try expectAppliedEqual(w, &.{"r1"});
 }
+
+test "重启恢复：WAL 里残留 ≤ snapshot_index 的条目应被丢弃（容忍快照与 WAL 截断之间崩溃）" {
+    const gpa = std.testing.allocator;
+    const ms = try storage.MemoryStore.init(gpa);
+    defer ms.deinit();
+    const store: storage.Store = .{ .memory = ms };
+
+    // 存储里有 1..3 三条（模拟「快照写到 index=2 之后、WAL 截断之前」崩溃）
+    const e1 = types.Entry{ .index = 1, .term = 1, .kind = .command, .data = try gpa.dupe(u8, "a") };
+    const e2 = types.Entry{ .index = 2, .term = 1, .kind = .command, .data = try gpa.dupe(u8, "b") };
+    const e3 = types.Entry{ .index = 3, .term = 1, .kind = .command, .data = try gpa.dupe(u8, "c") };
+    try store.appendEntries(&.{ e1, e2, e3 });
+    var owned = [_]types.Entry{ e1, e2, e3 };
+    for (&owned) |*e| e.deinit(gpa);
+
+    const ids = [_]NodeId{1};
+    const r = try Raft.init(gpa, .{ .id = 1, .peers = &ids, .snapshot_index = 2, .snapshot_term = 1 }, store, 0);
+    defer r.deinit();
+
+    try std.testing.expectEqual(@as(types.Index, 3), r.log.lastIndex());
+    try std.testing.expectEqual(@as(usize, 1), r.log.entries.items.len);
+    try std.testing.expectEqualStrings("c", r.log.entries.items[0].data);
+}

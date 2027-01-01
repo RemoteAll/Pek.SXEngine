@@ -139,6 +139,8 @@ const meta_size = 20;
 
 const wal_op_append: u8 = 1;
 const wal_op_truncate: u8 = 2;
+/// 第39轮：共享 WAL 里「按组丢弃 ≤ upto 的条目」（等价于快照后的 WAL 截断，但不重写整文件）
+const wal_op_drop_prefix: u8 = 3;
 /// WAL 记录头长度（u32 负载长度 + u32 校验）——头和负载同一次 write 写出
 const rec_hdr_len: usize = 8;
 
@@ -190,8 +192,31 @@ pub const FileStore = struct {
     prof_sync_ns: std.atomic.Value(u64) = .init(0),
     /// 快照文件路径（`<dir>/snapshot`）
     snapshot_path: []const u8,
+    /// 已被 fsync 覆盖到的文件偏移（组提交用：pending 空且 offset 已被覆盖 → 不必再 fsync）
+    synced_offset: u64 = 0,
+    /// 共享 WAL 模式（第39轮 NodeWal）：本组的 WAL 不写自己的 `log.wal`，而是写节点级的
+    /// `nodewal/node.wal`（记录里带 gid）→ **一次 fsync 覆盖本节点所有组**。
+    /// `host` 指向节点级 WAL 宿主（宿主自己 host == null）。
+    host: ?*FileStore = null,
+    /// 共享 WAL 模式下本组的组号（记录里带它）
+    gid: u32 = 0,
 
+    /// 打开一个组的存储目录（`<dir>/meta` + `<dir>/log.wal` + `<dir>/snapshot`）
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !*FileStore {
+        return openImpl(gpa, io, dir_path, "log.wal", null, 0);
+    }
+
+    /// 打开节点级共享 WAL 宿主（记录带 gid；宿主自己不写 meta/snapshot）
+    pub fn openHost(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, wal_name: []const u8) !*FileStore {
+        return openImpl(gpa, io, dir_path, wal_name, null, 0);
+    }
+
+    /// 打开一个「用共享 WAL 的组」：meta/snapshot 仍在自己的目录，WAL 写进 `host`（带本组 gid）
+    pub fn openShared(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, host: *FileStore, gid: u32) !*FileStore {
+        return openImpl(gpa, io, dir_path, "log.wal", host, gid);
+    }
+
+    fn openImpl(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8, wal_name: []const u8, host: ?*FileStore, gid: u32) !*FileStore {
         const self = try gpa.create(FileStore);
         errdefer gpa.destroy(self);
 
@@ -203,20 +228,30 @@ pub const FileStore = struct {
 
         const meta_path = try std.fs.path.join(gpa, &.{ dir_path, "meta" });
         errdefer gpa.free(meta_path);
-        const wal_path = try std.fs.path.join(gpa, &.{ dir_path, "log.wal" });
-        errdefer gpa.free(wal_path);
         const snapshot_path = try std.fs.path.join(gpa, &.{ dir_path, "snapshot" });
         errdefer gpa.free(snapshot_path);
 
-        const wal_file = std.Io.Dir.cwd().createFile(io, wal_path, .{ .truncate = false, .read = true }) catch |e| {
-            log.err("打开存储失败：打开 WAL 文件 {s} 出错：{s}", .{ wal_path, @errorName(e) });
-            return e;
-        };
-        errdefer wal_file.close(io);
-        const wal_offset = wal_file.length(io) catch |e| {
-            log.err("打开存储失败：读取 WAL 文件 {s} 长度出错：{s}", .{ wal_path, @errorName(e) });
-            return e;
-        };
+        var wal_path: []const u8 = undefined;
+        var wal_file: std.Io.File = undefined;
+        var wal_offset: u64 = 0;
+        if (host) |h| {
+            // 共享 WAL：不建自己的 log.wal，路径/句柄都借用宿主的（本对象不读写也不关闭它）
+            wal_path = try gpa.dupe(u8, h.wal_path);
+            wal_file = h.wal_file;
+        } else {
+            wal_path = try std.fs.path.join(gpa, &.{ dir_path, wal_name });
+            errdefer gpa.free(wal_path);
+            const wf = std.Io.Dir.cwd().createFile(io, wal_path, .{ .truncate = false, .read = true }) catch |e| {
+                log.err("打开存储失败：打开 WAL 文件 {s} 出错：{s}", .{ wal_path, @errorName(e) });
+                return e;
+            };
+            errdefer wf.close(io);
+            wal_offset = wf.length(io) catch |e| {
+                log.err("打开存储失败：读取 WAL 文件 {s} 长度出错：{s}", .{ wal_path, @errorName(e) });
+                return e;
+            };
+            wal_file = wf;
+        }
 
         self.* = .{
             .gpa = gpa,
@@ -226,6 +261,9 @@ pub const FileStore = struct {
             .snapshot_path = snapshot_path,
             .wal_file = wal_file,
             .wal_offset = wal_offset,
+            .synced_offset = wal_offset,
+            .host = host,
+            .gid = gid,
         };
         return self;
     }
@@ -236,7 +274,8 @@ pub const FileStore = struct {
         self.pc_refs.deinit(self.gpa);
         self.pc_flush_hdr.deinit(self.gpa);
         self.pc_flush_refs.deinit(self.gpa);
-        self.wal_file.close(self.io);
+        // 共享 WAL 的组借用宿主的句柄 → 不能在这里关（否则宿主 WAL 被关掉）
+        if (self.host == null) self.wal_file.close(self.io);
         self.gpa.free(self.meta_path);
         self.gpa.free(self.wal_path);
         self.gpa.free(self.snapshot_path);
@@ -296,8 +335,11 @@ pub const FileStore = struct {
         return .{ .gpa = gpa, .index = index, .term = term, .payload = payload };
     }
 
-    /// 快照后截断 WAL：用剩余条目重写 log.wal（原子替换后重新打开）
-    pub fn compactWal(self: *FileStore, entries: []const Entry) !void {
+    /// 快照后截断 WAL：
+    /// - 组内 WAL（非共享）：用剩余条目重写 log.wal（原子替换后重新打开）
+    /// - 共享 WAL：给本组写一条「丢弃 ≤ upto」的墓碑记录（不重写整个节点文件）
+    pub fn compactWal(self: *FileStore, upto: Index, entries: []const Entry) !void {
+        if (self.host) |h| return h.writeDropPrefix(self.gid, upto);
         self.wmutex.lockUncancelable(self.io);
         defer self.wmutex.unlock(self.io);
         self.rec_buf.clearRetainingCapacity();
@@ -331,11 +373,25 @@ pub const FileStore = struct {
             return e;
         };
         self.wal_offset = self.rec_buf.items.len;
+        self.synced_offset = self.wal_offset; // writeFileDurable 已 fsync
         self.pc_hdr.clearRetainingCapacity();
         self.pc_refs.clearRetainingCapacity(); // pending 里的字节已包含在重写后的 WAL 里
         self.pc_flush_hdr.clearRetainingCapacity();
         self.pc_flush_refs.clearRetainingCapacity();
         self.wal_dirty.store(false, .release);
+    }
+
+    /// 共享 WAL：写一条「本组丢弃 ≤ upto 的条目」的墓碑记录。
+    /// 不用 fsync：崩溃后重放会多出 ≤ 快照覆盖点的条目，Raft.init 会把 ≤ snapshot_index 的过滤掉。
+    fn writeDropPrefix(self: *FileStore, gid: u32, upto: Index) !void {
+        try self.flushPending(); // 顺序：先落掉攒着的记录，墓碑接在文件尾
+        self.rec_buf.clearRetainingCapacity();
+        try self.rec_buf.resize(self.gpa, rec_hdr_len);
+        const payload = &self.rec_buf;
+        try payload.append(self.gpa, wal_op_drop_prefix);
+        try appendU32(payload, self.gpa, gid);
+        try appendU64(payload, self.gpa, upto);
+        try self.finishRecord(false);
     }
 
     pub fn appendEntries(self: *FileStore, entries: []const Entry) !void {
@@ -347,13 +403,28 @@ pub const FileStore = struct {
         return self.appendEntriesImpl(entries, false);
     }
 
+    /// 共享 WAL：pending 已清空且文件偏移已被 fsync 覆盖 → 不必再 fsync（组提交判断）
+    pub fn isFullySynced(self: *FileStore) bool {
+        self.wmutex.lockUncancelable(self.io);
+        defer self.wmutex.unlock(self.io);
+        return self.pc_refs.items.len == 0 and self.synced_offset >= self.wal_offset;
+    }
+
     /// 把已写入 WAL 的记录刷到磁盘（组提交：一次 fsync 覆盖之前写入的所有条目）
     /// 时间窗模式下先把 pending 里攒着的字节写进文件，再 fsync。
     pub fn syncWal(self: *FileStore) !void {
+        if (self.host) |h| return h.syncWal();
         self.smutex.lockUncancelable(self.io);
         defer self.smutex.unlock(self.io);
         const s0: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
         try self.flushPending();
+        // 本次 fsync 能覆盖到的偏移（必须在 fsync 之前取：其后追加的记录不包含在内）
+        var covered: u64 = 0;
+        {
+            self.wmutex.lockUncancelable(self.io);
+            covered = self.wal_offset;
+            self.wmutex.unlock(self.io);
+        }
         self.wal_file.sync(self.io) catch |e| {
             log.err("WAL 落盘失败：{s} offset={d} fsync 出错：{s}", .{ self.wal_path, self.wal_offset, @errorName(e) });
             return e;
@@ -371,6 +442,7 @@ pub const FileStore = struct {
         }
         // 只有 pending 真的空才清 dirty：fsync 期间可能又有新记录攒进来（下一轮再刷）
         self.wmutex.lockUncancelable(self.io);
+        if (covered > self.synced_offset) self.synced_offset = covered;
         const empty = self.pc_refs.items.len == 0;
         self.wmutex.unlock(self.io);
         if (empty) self.wal_dirty.store(false, .release);
@@ -381,6 +453,7 @@ pub const FileStore = struct {
     /// 锁内只做「换出缓冲 + 预订文件位置」，真正的 write 在锁外做 ——
     /// 否则 write 期间 appender 全被 wmutex 挡在外面（实测 follower 的 step 会被卡 2.5–3.5ms）。
     pub fn flushPending(self: *FileStore) !void {
+        if (self.host) |h| return h.flushPending();
         self.fmutex.lockUncancelable(self.io);
         defer self.fmutex.unlock(self.io);
         var start_off: u64 = 0;
@@ -425,6 +498,12 @@ pub const FileStore = struct {
     }
 
     fn appendEntriesImpl(self: *FileStore, entries: []const Entry, sync: bool) !void {
+        if (self.host) |h| return h.appendEntriesImplGid(self.gid, entries, sync);
+        return self.appendEntriesImplGid(null, entries, sync);
+    }
+
+    /// `gid` 非空 = 共享 WAL 记录（负载里带组号）
+    fn appendEntriesImplGid(self: *FileStore, gid: ?u32, entries: []const Entry, sync: bool) !void {
         if (entries.len == 0) return;
         if (!sync) {
             // ★ 时间窗/strict：只把「小头 + 负载引用」攒进 pending（不拷贝 810KB），
@@ -434,7 +513,7 @@ pub const FileStore = struct {
             defer self.wmutex.unlock(self.io);
             const t1: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
             const cap0 = self.pc_hdr.capacity;
-            try self.buildRecordRefs(entries);
+            try self.buildRecordRefs(entries, gid);
             if (self.pc_hdr.capacity != cap0) _ = self.prof_grow_calls.fetchAdd(1, .monotonic);
             self.prof_cap_now.store(self.pc_hdr.capacity, .monotonic);
             self.wal_dirty.store(true, .release);
@@ -446,15 +525,16 @@ pub const FileStore = struct {
         }
         try self.flushPending(); // 严格模式：先把 pending 写掉，新记录接在文件尾
         self.rec_buf.clearRetainingCapacity();
-        try self.buildRecord(&self.rec_buf, entries);
+        try self.buildRecord(&self.rec_buf, entries, gid);
         try self.finishRecord(true);
     }
 
     /// 把一批条目拼成一条 WAL 记录追加进 `buf`（前 8 字节记录头 + 负载；头拼完回填）
-    fn buildRecord(self: *FileStore, buf: *std.ArrayList(u8), entries: []const Entry) !void {
+    fn buildRecord(self: *FileStore, buf: *std.ArrayList(u8), entries: []const Entry, gid: ?u32) !void {
         const start = buf.items.len;
         try buf.resize(self.gpa, start + rec_hdr_len);
         try buf.append(self.gpa, wal_op_append);
+        if (gid) |g| try appendU32(buf, self.gpa, g);
         try appendU32(buf, self.gpa, @intCast(entries.len));
         for (entries) |e| {
             try appendU64(buf, self.gpa, e.index);
@@ -477,11 +557,12 @@ pub const FileStore = struct {
 
     /// 第35轮：免拷贝拼 WAL 记录 —— 小头追加进 pc_hdr，条目负载只存切片引用；
     /// 记录头（payload 长度 + XxHash64）用流式哈希算，不把 810KB 拼成一整块。
-    fn buildRecordRefs(self: *FileStore, entries: []const Entry) !void {
+    fn buildRecordRefs(self: *FileStore, entries: []const Entry, gid: ?u32) !void {
         const rec_start = self.pc_hdr.items.len;
         const ref_start = self.pc_refs.items.len;
         try self.pc_hdr.resize(self.gpa, rec_start + rec_hdr_len);
         try self.pc_hdr.append(self.gpa, wal_op_append);
+        if (gid) |g| try appendU32(&self.pc_hdr, self.gpa, g);
         try appendU32(&self.pc_hdr, self.gpa, @intCast(entries.len));
         var hdr_start = rec_start;
         for (entries) |entry| {
@@ -522,11 +603,17 @@ pub const FileStore = struct {
     }
 
     pub fn truncateFrom(self: *FileStore, from: Index) !void {
+        if (self.host) |h| return h.truncateFromGid(self.gid, from);
+        return self.truncateFromGid(null, from);
+    }
+
+    fn truncateFromGid(self: *FileStore, gid: ?u32, from: Index) !void {
         try self.flushPending(); // 先落掉攒着的记录，再写截断标记（顺序不能反）
         self.rec_buf.clearRetainingCapacity();
         try self.rec_buf.resize(self.gpa, rec_hdr_len);
         const payload = &self.rec_buf;
         try payload.append(self.gpa, wal_op_truncate);
+        if (gid) |g| try appendU32(payload, self.gpa, g);
         try appendU64(payload, self.gpa, from);
         try self.finishRecord(true);
     }
@@ -555,6 +642,7 @@ pub const FileStore = struct {
     }
 
     /// 读取并重放 WAL + meta；尾部撕裂/CRC 错误处停止（容忍未完成写）
+    /// 共享 WAL 模式下：meta 仍读本组目录的，WAL 读节点级 node.wal（只取本组 gid 的记录）
     pub fn load(self: *FileStore, gpa: std.mem.Allocator) !Loaded {
         var loaded: Loaded = .{ .gpa = gpa };
 
@@ -580,15 +668,25 @@ pub const FileStore = struct {
         }
 
         // 2) WAL
+        if (self.host) |h| {
+            loaded.entries = try h.replayWalFile(gpa, self.gid);
+        } else {
+            loaded.entries = try self.replayWalFile(gpa, null);
+        }
+        return loaded;
+    }
+
+    /// 读本对象的 WAL 文件并重放；`filter_gid` 非空 = 共享 WAL（只取该组记录，记录里带 gid）
+    fn replayWalFile(self: *FileStore, gpa: std.mem.Allocator, filter_gid: ?u32) ![]Entry {
         const raw = zzig.fsio.readFileAlloc(self.io, gpa, self.wal_path, 1 << 30) catch |e| switch (e) {
-            error.FileNotFound => return loaded,
+            error.FileNotFound => return &.{},
             else => {
                 log.err("加载 WAL 失败：读 {s} 出错：{s}", .{ self.wal_path, @errorName(e) });
                 return e;
             },
         };
         defer gpa.free(raw);
-        if (raw.len == 0) return loaded;
+        if (raw.len == 0) return &.{};
 
         var entries: std.ArrayList(Entry) = .empty;
         errdefer {
@@ -614,13 +712,21 @@ pub const FileStore = struct {
 
             const op = payload[0];
             var cur: usize = 1;
+            var gid: u32 = 0;
+            if (filter_gid != null) {
+                if (cur + 4 > payload.len) break;
+                gid = std.mem.readInt(u32, payload[cur..][0..4], .little);
+                cur += 4;
+            }
+            const mine = filter_gid == null or filter_gid.? == gid;
+
             if (op == wal_op_append) {
                 if (cur + 4 > payload.len) break;
                 const count = std.mem.readInt(u32, payload[cur..][0..4], .little);
                 cur += 4;
                 var i: u32 = 0;
                 while (i < count) : (i += 1) {
-                    if (cur + 20 > payload.len) break;
+                    if (cur + 21 > payload.len) break;
                     const idx = std.mem.readInt(u64, payload[cur..][0..8], .little);
                     const term = std.mem.readInt(u64, payload[cur + 8 ..][0..8], .little);
                     const kind_raw = payload[cur + 16];
@@ -628,24 +734,41 @@ pub const FileStore = struct {
                     const dlen = std.mem.readInt(u32, payload[cur + 17 ..][0..4], .little);
                     cur += 21;
                     if (cur + dlen > payload.len) break;
-                    const d = try gpa.dupe(u8, payload[cur .. cur + dlen]);
+                    if (mine) {
+                        const d = try gpa.dupe(u8, payload[cur .. cur + dlen]);
+                        try entries.append(gpa, .{ .index = idx, .term = term, .kind = kind, .data = d });
+                    }
                     cur += dlen;
-                    try entries.append(gpa, .{ .index = idx, .term = term, .kind = kind, .data = d });
                 }
             } else if (op == wal_op_truncate) {
                 if (cur + 8 > payload.len) break;
                 const from = std.mem.readInt(u64, payload[cur..][0..8], .little);
-                while (entries.items.len > 0) {
-                    const last = entries.items[entries.items.len - 1];
-                    if (last.index < from) break;
-                    var e = entries.pop().?;
-                    e.deinit(gpa);
+                if (mine) {
+                    while (entries.items.len > 0) {
+                        const last = entries.items[entries.items.len - 1];
+                        if (last.index < from) break;
+                        var e = entries.pop().?;
+                        e.deinit(gpa);
+                    }
+                }
+            } else if (op == wal_op_drop_prefix) {
+                if (cur + 8 > payload.len) break;
+                const upto = std.mem.readInt(u64, payload[cur..][0..8], .little);
+                if (mine) {
+                    var k: usize = 0;
+                    while (k < entries.items.len and entries.items[k].index <= upto) : (k += 1) {
+                        entries.items[k].deinit(gpa);
+                    }
+                    if (k > 0) {
+                        const remain = entries.items.len - k;
+                        std.mem.copyForwards(Entry, entries.items[0..remain], entries.items[k..]);
+                        entries.shrinkRetainingCapacity(remain);
+                    }
                 }
             }
         }
 
-        loaded.entries = try entries.toOwnedSlice(gpa);
-        return loaded;
+        return entries.toOwnedSlice(gpa);
     }
 };
 
@@ -710,10 +833,11 @@ pub const Store = union(enum) {
         }
     }
 
-    pub fn compactWal(self: Store, entries: []const Entry) !void {
+    /// `upto` = 已被快照覆盖到哪（共享 WAL 写「丢弃 ≤ upto」墓碑；组内 WAL 重写文件，只用 entries）
+    pub fn compactWal(self: Store, upto: Index, entries: []const Entry) !void {
         switch (self) {
             .memory => |s| try s.compactWal(entries),
-            .file => |s| try s.compactWal(entries),
+            .file => |s| try s.compactWal(upto, entries),
         }
     }
 
@@ -833,7 +957,7 @@ test "快照与 WAL 截断：存快照 → 重写 WAL 只留剩余条目 → 重
             var ee = e;
             ee.deinit(gpa);
         }
-        try fs.compactWal(&.{e});
+        try fs.compactWal(2, &.{e});
     }
 
     // 读快照
@@ -901,5 +1025,80 @@ test "WAL 异步写（时间窗）：appendEntriesNoSync 只攒 pending，syncWa
         try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
         try std.testing.expectEqualStrings("async-1", loaded.entries[0].data);
         try std.testing.expectEqualStrings("async-2", loaded.entries[1].data);
+    }
+}
+
+test "共享 WAL（节点级）：多组写同一文件，一次 fsync 覆盖全部，重开按 gid 各自恢复" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sxengine-sharedwal-test";
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const nw_dir = dir ++ "/nodewal";
+    const d1 = dir ++ "/group-1";
+    const d2 = dir ++ "/group-2";
+
+    {
+        const host = try FileStore.openHost(gpa, io, nw_dir, "node.wal");
+        defer host.close();
+        const s1 = try FileStore.openShared(gpa, io, d1, host, 1);
+        defer s1.close();
+        const s2 = try FileStore.openShared(gpa, io, d2, host, 2);
+        defer s2.close();
+
+        // ★ pending 是免拷贝引用（直接指着条目的 data）→ 落盘前不能释放这些 data
+        const data_g1a = try gpa.dupe(u8, "g1-a");
+        defer gpa.free(data_g1a);
+        const e1 = Entry{ .index = 1, .term = 1, .kind = .command, .data = data_g1a };
+        try s1.appendEntriesNoSync(&.{e1});
+
+        const data_g2a = try gpa.dupe(u8, "g2-a");
+        defer gpa.free(data_g2a);
+        const e2 = Entry{ .index = 1, .term = 1, .kind = .command, .data = data_g2a };
+        try s2.appendEntriesNoSync(&.{e2});
+
+        // 一次 fsync 覆盖两个组
+        try host.syncWal();
+        try std.testing.expect(host.isFullySynced());
+
+        // 组 1 再追加一条（不 fsync）；组 2 截断到 index 1 后换成别的载荷
+        const data_g1b = try gpa.dupe(u8, "g1-b");
+        defer gpa.free(data_g1b);
+        const e3 = Entry{ .index = 2, .term = 1, .kind = .command, .data = data_g1b };
+        try s1.appendEntriesNoSync(&.{e3});
+        try s2.truncateFrom(1);
+        const data_g2b = try gpa.dupe(u8, "g2-b");
+        defer gpa.free(data_g2b);
+        const e4 = Entry{ .index = 1, .term = 2, .kind = .command, .data = data_g2b };
+        try s2.appendEntries(&.{e4});
+
+        // 组 1 快照后截断：共享 WAL 写一条「丢弃 ≤ 1」的墓碑（不重写整文件）
+        try s1.compactWal(1, &.{});
+    }
+
+    // 重开：组 1 只剩 index 2（index 1 被墓碑丢掉）；组 2 只剩 index 1 term=2
+    {
+        const host = try FileStore.openHost(gpa, io, nw_dir, "node.wal");
+        defer host.close();
+        const s1 = try FileStore.openShared(gpa, io, d1, host, 1);
+        defer s1.close();
+        const s2 = try FileStore.openShared(gpa, io, d2, host, 2);
+        defer s2.close();
+
+        var l1 = try s1.load(gpa);
+        defer l1.deinit();
+        try std.testing.expectEqual(@as(usize, 1), l1.entries.len);
+        try std.testing.expectEqual(@as(Index, 2), l1.entries[0].index);
+        try std.testing.expectEqualStrings("g1-b", l1.entries[0].data);
+
+        var l2 = try s2.load(gpa);
+        defer l2.deinit();
+        try std.testing.expectEqual(@as(usize, 1), l2.entries.len);
+        try std.testing.expectEqual(@as(Term, 2), l2.entries[0].term);
+        try std.testing.expectEqualStrings("g2-b", l2.entries[0].data);
     }
 }

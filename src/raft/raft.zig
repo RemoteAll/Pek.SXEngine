@@ -191,6 +191,9 @@ pub const Raft = struct {
         self.term = loaded.hard_state.term;
         self.voted_for = loaded.hard_state.voted_for;
         for (loaded.entries) |e| {
+            // 快照已覆盖的条目直接丢掉：崩溃若发生在「写好快照」与「截断 WAL」之间，
+            // 重放会多出 ≤ snapshot_index 的条目（共享 WAL 的墓碑记录同理），不能当错误。
+            if (e.index <= self.log.snapshot_index) continue;
             if (e.index != self.log.lastIndex() + 1) {
                 log.err("恢复 Raft 日志失败：node={d} 存储条目索引不连续（期望 {d}，实际 {d}）", .{
                     self.id, self.log.lastIndex() + 1, e.index,
@@ -397,7 +400,7 @@ pub const Raft = struct {
             return err;
         };
         self.log.compactTo(index, term);
-        try self.store.compactWal(self.log.entries.items);
+        try self.store.compactWal(index, self.log.entries.items);
     }
 
     /// 是否还有「已提交但没 apply」的条目（锁内分片 apply 用）
@@ -811,6 +814,11 @@ pub const Raft = struct {
     }
 
     fn maybeAdvanceCommit(self: *Raft) !void {
+        // 只有领导者才能靠 match_index 推进提交：follower 的 commit 只能跟 leader_commit 走。
+        // ★ 必须有这条守卫：卸任领导者转 follower 后 match_index[] 还是旧值（becomeFollower 不清它），
+        //   而共享 WAL 落盘后会对所有组 markDurable → 若让它跑 maybeAdvanceCommit，
+        //   会用陈旧 match_index 把 commit_index 错推到未真正复制的索引。
+        if (self.role != .leader) return;
         var n = self.log.lastIndex();
         while (n > self.commit_index) : (n -= 1) {
             const t = self.log.termAt(n) orelse continue;
