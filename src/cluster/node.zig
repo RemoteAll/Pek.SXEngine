@@ -152,6 +152,9 @@ const Prof = struct {
     tick_locked_ns: std.atomic.Value(u64) = .init(0),
     tick_send_ns: std.atomic.Value(u64) = .init(0),
     tick_gap_max_ns: std.atomic.Value(u64) = .init(0),
+    /// 帧解码（decodeMessage，含 810KB 的拷贝/分配）累计纳秒与次数
+    decode_ns: std.atomic.Value(u64) = .init(0),
+    decode_n: std.atomic.Value(u64) = .init(0),
     /// tick 线程在节点锁上等过的**最长时间**（平均值会掩盖「被锁住 500ms」这类尖峰）
     tick_lockwait_max_ns: std.atomic.Value(u64) = .init(0),
     tick_locked_max_ns: std.atomic.Value(u64) = .init(0),
@@ -438,6 +441,12 @@ pub const Node = struct {
                         self.prof.send_queue_max_ns.load(.monotonic) / 1_000_000,
                         self.prof.send_write_max_ns.load(.monotonic) / 1_000_000,
                         self.prof.hb_queue_max_ns.load(.monotonic) / 1_000_000,
+                    });
+                }
+                const dn2 = self.prof.decode_n.load(.monotonic);
+                if (dn2 > 0) {
+                    std.debug.print("[prof node{d}] 帧解码 n={d} 平均={d}µs（含 810KB 拷贝/分配）\n", .{
+                        self.id, dn2, D.avg(self.prof.decode_ns.load(.monotonic), dn2),
                     });
                 }
                 const tn = self.prof.tick_n.load(.monotonic);
@@ -1223,11 +1232,14 @@ pub const Node = struct {
             return error.BadFrame;
         }
         const group_id = std.mem.readInt(u32, payload[0..4], .little);
+        const dc0 = nowNs(self.io);
         var msg = types.decodeMessage(self.gpa, payload[4..]) catch |e| {
             log.warn("节点 {d} 解码组 {d} 的 Raft 帧失败（{d} 字节）：{s}", .{ self.id, group_id, payload.len, @errorName(e) });
             return e;
         };
         defer msg.deinit(self.gpa);
+        _ = self.prof.decode_ns.fetchAdd(nowNs(self.io) - dc0, .monotonic);
+        _ = self.prof.decode_n.fetchAdd(1, .monotonic);
 
         var out = Outbox{ .gpa = self.gpa };
         defer out.deinit();
