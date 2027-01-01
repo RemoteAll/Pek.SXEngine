@@ -155,6 +155,9 @@ const Prof = struct {
     /// 帧解码（decodeMessage，含 810KB 的拷贝/分配）累计纳秒与次数
     decode_ns: std.atomic.Value(u64) = .init(0),
     decode_n: std.atomic.Value(u64) = .init(0),
+    /// 读帧（conn.readFrame：810KB 的分配 + 读系统调用）累计纳秒与次数
+    read_ns: std.atomic.Value(u64) = .init(0),
+    read_n: std.atomic.Value(u64) = .init(0),
     /// tick 线程在节点锁上等过的**最长时间**（平均值会掩盖「被锁住 500ms」这类尖峰）
     tick_lockwait_max_ns: std.atomic.Value(u64) = .init(0),
     tick_locked_max_ns: std.atomic.Value(u64) = .init(0),
@@ -447,6 +450,12 @@ pub const Node = struct {
                 if (dn2 > 0) {
                     std.debug.print("[prof node{d}] 帧解码 n={d} 平均={d}µs（含 810KB 拷贝/分配）\n", .{
                         self.id, dn2, D.avg(self.prof.decode_ns.load(.monotonic), dn2),
+                    });
+                }
+                const rn = self.prof.read_n.load(.monotonic);
+                if (rn > 0) {
+                    std.debug.print("[prof node{d}] 读帧 n={d} 平均={d}µs（含 810KB 分配 + 读调用）\n", .{
+                        self.id, rn, D.avg(self.prof.read_ns.load(.monotonic), rn),
                     });
                 }
                 const tn = self.prof.tick_n.load(.monotonic);
@@ -832,7 +841,10 @@ pub const Node = struct {
         conn.init(self.gpa, self.io, stream);
 
         while (true) {
+            const rd0 = nowNs(self.io);
             var frame = (try conn.readFrame()) orelse return; // 对端关闭
+            _ = self.prof.read_ns.fetchAdd(nowNs(self.io) - rd0, .monotonic);
+            _ = self.prof.read_n.fetchAdd(1, .monotonic);
             defer frame.deinit();
 
             switch (frame.kind) {
