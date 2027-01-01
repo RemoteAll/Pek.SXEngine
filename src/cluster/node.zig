@@ -147,6 +147,9 @@ const Prof = struct {
     tick_locked_ns: std.atomic.Value(u64) = .init(0),
     tick_send_ns: std.atomic.Value(u64) = .init(0),
     tick_gap_max_ns: std.atomic.Value(u64) = .init(0),
+    /// tick 线程在节点锁上等过的**最长时间**（平均值会掩盖「被锁住 500ms」这类尖峰）
+    tick_lockwait_max_ns: std.atomic.Value(u64) = .init(0),
+    tick_locked_max_ns: std.atomic.Value(u64) = .init(0),
 };
 
 fn nowNs(io: std.Io) u64 {
@@ -435,13 +438,15 @@ pub const Node = struct {
                 }
                 const tn = self.prof.tick_n.load(.monotonic);
                 if (tn > 0) {
-                    std.debug.print("[prof node{d}] tick n={d} 平均µs: 等锁={d} 锁内={d} 锁外发送={d} | 相邻 tick 最大间隔={d}ms\n", .{
+                    std.debug.print("[prof node{d}] tick n={d} 平均µs: 等锁={d} 锁内={d} 锁外发送={d} | 最大ms: 相邻间隔={d} 等锁={d} 锁内={d}\n", .{
                         self.id,
                         tn,
                         D.avg(self.prof.tick_lockwait_ns.load(.monotonic), tn),
                         D.avg(self.prof.tick_locked_ns.load(.monotonic), tn),
                         D.avg(self.prof.tick_send_ns.load(.monotonic), tn),
                         self.prof.tick_gap_max_ns.load(.monotonic) / 1_000_000,
+                        self.prof.tick_lockwait_max_ns.load(.monotonic) / 1_000_000,
+                        self.prof.tick_locked_max_ns.load(.monotonic) / 1_000_000,
                     });
                 }
                 std.debug.print("[prof node{d}] apply 细项（合计µs，均摊到 raft 帧）: 引擎={d} meta={d} 出箱={d} 同步vg={d}\n", .{
@@ -751,20 +756,38 @@ pub const Node = struct {
             }
             _ = self.prof.tick_n.fetchAdd(1, .monotonic);
         }
-        {
-            self.mutex.lockUncancelable(self.io);
-            const tk1 = nowNs(self.io);
-            _ = self.prof.tick_lockwait_ns.fetchAdd(tk1 - tk0, .monotonic);
-            defer self.mutex.unlock(self.io);
-            const now = nowMs(self.io);
-            for (self.groups.items) |g| try g.raft.tick(now);
-            try self.processLocked(&out.list);
-            _ = self.prof.tick_locked_ns.fetchAdd(nowNs(self.io) - tk1, .monotonic);
+        // 锁内 apply 有时间预算（见 apply_budget_ns）：预算用完先放锁（把出箱/心跳发出去），
+        // 还有积压就再抢一次锁接着做 —— 一次都不超过 ~2ms，tick/心跳不会再被几百毫秒的 apply 挡住。
+        const max_apply_rounds: usize = 16;
+        var rounds: usize = 0;
+        while (rounds < max_apply_rounds) : (rounds += 1) {
+            var more = false;
+            {
+                self.mutex.lockUncancelable(self.io);
+                const tk1 = nowNs(self.io);
+                _ = self.prof.tick_lockwait_ns.fetchAdd(tk1 - tk0, .monotonic);
+                if (tk1 - tk0 > self.prof.tick_lockwait_max_ns.load(.monotonic)) {
+                    _ = self.prof.tick_lockwait_max_ns.swap(tk1 - tk0, .monotonic);
+                }
+                defer self.mutex.unlock(self.io);
+                const now = nowMs(self.io);
+                if (rounds == 0) {
+                    for (self.groups.items) |g| try g.raft.tick(now);
+                }
+                try self.processLocked(&out.list);
+                more = self.hasPendingApplyLocked();
+                const tk1b = nowNs(self.io);
+                _ = self.prof.tick_locked_ns.fetchAdd(tk1b - tk1, .monotonic);
+                if (tk1b - tk1 > self.prof.tick_locked_max_ns.load(.monotonic)) {
+                    _ = self.prof.tick_locked_max_ns.swap(tk1b - tk1, .monotonic);
+                }
+            }
+            const tk2 = nowNs(self.io);
+            self.flushOutbox(&out);
+            _ = self.prof.tick_send_ns.fetchAdd(nowNs(self.io) - tk2, .monotonic);
+            self.apply_cond.broadcast(self.io);
+            if (!more) break;
         }
-        const tk2 = nowNs(self.io);
-        self.flushOutbox(&out);
-        _ = self.prof.tick_send_ns.fetchAdd(nowNs(self.io) - tk2, .monotonic);
-        self.apply_cond.broadcast(self.io);
         // 快照/截断：锁内只序列化，落盘在锁外（避免 18MB fsync 卡住写入）
         self.compactOutsideLock() catch |e| {
             log.warn("节点 {d} 快照任务出错：{s}", .{ self.id, @errorName(e) });
@@ -834,7 +857,7 @@ pub const Node = struct {
     fn processLocked(self: *Node, out: *std.ArrayList(Outbound)) !void {
         for (self.groups.items) |g| {
             const a0 = nowNs(self.io);
-            try applyGroupLocked(g);
+            try self.applyGroupLocked(g);
             const a1 = nowNs(self.io);
             if (g.app == .meta) {
                 _ = self.prof.apply_meta_ns.fetchAdd(a1 - a0, .monotonic);
@@ -849,7 +872,13 @@ pub const Node = struct {
         _ = self.prof.reconcile_ns.fetchAdd(nowNs(self.io) - r0, .monotonic);
     }
 
-    fn applyGroupLocked(g: *Group) !void {
+    /// 一次持锁内 apply 的时间预算（纳秒）：**不能**把「已提交但未 apply」的条目一股脑全做完 ——
+    /// 实测 strict 场景 tick 线程锁内最长 531ms、b2000 最长 1532ms，期间心跳发不出去 →
+    /// follower 静默超选举超时 → 换主（`ERR no_leader` 就是这么来的）。预算用完就释放锁，剩下的下一次接着做。
+    const apply_budget_ns: u64 = 2 * std.time.ns_per_ms;
+
+    fn applyGroupLocked(self: *Node, g: *Group) !void {
+        const deadline = nowNs(self.io) + apply_budget_ns;
         switch (g.app) {
             .meta => |*m| {
                 const Ctx = struct {
@@ -859,7 +888,9 @@ pub const Node = struct {
                     }
                 };
                 var ctx = Ctx{ .meta = m };
-                try g.raft.applyPending(&ctx, Ctx.cb);
+                while (try g.raft.applyOne(&ctx, Ctx.cb)) {
+                    if (nowNs(self.io) >= deadline) break;
+                }
             },
             .data => |*eng| {
                 const Ctx = struct {
@@ -874,9 +905,19 @@ pub const Node = struct {
                     }
                 };
                 var ctx = Ctx{ .engine = eng };
-                try g.raft.applyPending(&ctx, Ctx.cb);
+                while (try g.raft.applyOne(&ctx, Ctx.cb)) {
+                    if (nowNs(self.io) >= deadline) break;
+                }
             },
         }
+    }
+
+    /// 还有组「已提交但没 apply」吗（tick 里据此决定要不要再抢一次锁接着做）
+    fn hasPendingApplyLocked(self: *Node) bool {
+        for (self.groups.items) |g| {
+            if (g.raft.hasPendingApply()) return true;
+        }
+        return false;
     }
 
     fn drainGroupOutboxLocked(self: *Node, g: *Group, out: *std.ArrayList(Outbound)) !void {

@@ -13,6 +13,15 @@
 const std = @import("std");
 const log = @import("../log_tag.zig");
 
+fn nowNsEngine() u64 {
+    var q: i64 = 0;
+    _ = std.os.windows.ntdll.RtlQueryPerformanceCounter(&q);
+    var f: i64 = 0;
+    _ = std.os.windows.ntdll.RtlQueryPerformanceFrequency(&f);
+    const fv: i64 = if (f == 0) 10_000_000 else f;
+    return @intCast(@divTrunc(@as(i128, q) * 1_000_000_000, @as(i128, fv)));
+}
+
 pub const Point = struct {
     ts: i64,
     value: f64,
@@ -444,12 +453,30 @@ pub const Engine = struct {
     order: std.ArrayList(*Table) = .empty,
     /// 批量写入的复用缓冲（避免每批 malloc 800KB）
     scratch: std.ArrayList(Point) = .empty,
+    /// 诊断：批量 apply 的解码 / 插入耗时（ns，累计）与批次数
+    prof_decode_ns: u64 = 0,
+    prof_insert_ns: u64 = 0,
+    prof_batches: u64 = 0,
+    prof_rows: u64 = 0,
+    prof_tail: u64 = 0,
+    prof_mid: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Engine {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *Engine) void {
+        if (self.prof_batches > 0) {
+            const nb = self.prof_batches;
+            std.debug.print("[prof engine] 批量 apply n={d} 行={d} 平均us: 解码={d} 插入={d} | 尾插={d} 中间插={d}\n", .{
+                nb,
+                self.prof_rows,
+                self.prof_decode_ns / nb / 1000,
+                self.prof_insert_ns / nb / 1000,
+                self.prof_tail,
+                self.prof_mid,
+            });
+        }
         for (self.order.items) |t| {
             t.deinitTable(self.gpa);
             self.gpa.destroy(t);
@@ -510,6 +537,7 @@ pub const Engine = struct {
                 const need = hdr + @as(usize, count) * 16;
                 if (count == 0 or count > max_batch_rows or data.len != need) return error.BadCommand;
                 const cur = hdr;
+                const te0 = nowNsEngine();
                 const t = try self.findOrCreateTable(name);
                 // 先整体校验再写入，避免半批成功；顺便解成 Point 放进复用缓冲
                 try self.scratch.ensureTotalCapacity(self.gpa, count);
@@ -526,6 +554,7 @@ pub const Engine = struct {
                     self.scratch.appendAssumeCapacity(.{ .ts = ts, .value = value });
                 }
                 const pts = self.scratch.items;
+                const te1 = nowNsEngine();
                 // 顺序写入主路径（整批接在表尾且本身升序）：块内 memcpy，不逐点二分
                 const at_tail = if (t.maxTs()) |m| pts[0].ts >= m else true;
                 if (ascending) {
@@ -534,6 +563,12 @@ pub const Engine = struct {
                 } else {
                     for (pts) |p| try t.insertPoint(self.gpa, p);
                 }
+                const te2 = nowNsEngine();
+                self.prof_decode_ns += te1 - te0;
+                self.prof_insert_ns += te2 - te1;
+                self.prof_batches += 1;
+                self.prof_rows += count;
+                if (ascending and at_tail) self.prof_tail += 1 else self.prof_mid += 1;
             },
             else => return error.BadCommand,
         }

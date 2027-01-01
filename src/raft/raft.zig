@@ -395,6 +395,30 @@ pub const Raft = struct {
         try self.store.compactWal(self.log.entries.items);
     }
 
+    /// 是否还有「已提交但没 apply」的条目（锁内分片 apply 用）
+    pub fn hasPendingApply(self: *const Raft) bool {
+        return self.last_applied < self.commit_index;
+    }
+
+    /// 应用**一条**已提交条目（返回是否干了活）。
+    /// 配合调用方的「锁内时间预算」：一次持锁不把几十条大命令一起 apply ——
+    /// 实测 strict 的 tick 线程锁内最长 531ms、b2000 1532ms，期间心跳发不出去 → follower 选举超时换主。
+    pub fn applyOne(self: *Raft, ctx: anytype, comptime callback: anytype) !bool {
+        if (self.last_applied >= self.commit_index) {
+            self.trimLogData();
+            return false;
+        }
+        const idx = self.last_applied + 1;
+        const e = self.log.at(idx) orelse {
+            // 已被快照压缩：视为已应用
+            self.last_applied = idx;
+            return true;
+        };
+        try callback(ctx, e);
+        self.last_applied = idx;
+        return true;
+    }
+
     /// 逐条把已提交条目交给状态机；回调返回错误时停在当前条目（下次重试）
     pub fn applyPending(self: *Raft, ctx: anytype, comptime callback: anytype) !void {
         while (self.last_applied < self.commit_index) {
