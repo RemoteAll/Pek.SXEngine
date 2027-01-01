@@ -16,7 +16,12 @@ const sxengine = @import("sxengine");
 const node_mod = sxengine.cluster.node;
 const client_mod = sxengine.net.client;
 
-const gpa = std.heap.smp_allocator;
+const parent_gpa = std.heap.smp_allocator;
+
+/// 写入热路径的 800KB 级缓冲走大块缓存复用（实测：新分配 810KB 要 203µs，复用只 18µs）。
+/// 注：`BigCache.init` 会预分配桶容量，不能放到容器级 comptime 初始化，改在 main 里赋值。
+var big_cache: sxengine.big_alloc.BigCache = undefined;
+var gpa: std.mem.Allocator = parent_gpa;
 
 /// 遇到 `ERR no_leader`（选主抖动的短暂无主）时同一批最多重试多少次（每次隔 10ms）
 const no_leader_retries: usize = 250;
@@ -39,6 +44,8 @@ fn field(reply: []const u8, comptime key: []const u8) ?[]const u8 {
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
+    big_cache = sxengine.big_alloc.BigCache.init(parent_gpa);
+    gpa = big_cache.allocator();
 
     var rows: u64 = 10_000_000;
     var batch: usize = 5_000;

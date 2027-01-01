@@ -160,6 +160,44 @@ pub const Table = struct {
         }
     }
 
+    /// 批量插入（points 按 ts 非降序，但位置在表的**中间**——多连接写同一张表时很常见）：
+    /// 按块整段搬：每块一次二分 + 一次 memmove + 一次 memcpy，不再逐点 insertPoint
+    /// （实测多连接写同表时逐点走 insertPoint 把 apply 拖到 2–3ms/批，占满节点锁）。
+    fn insertAscendingMid(self: *Table, gpa: std.mem.Allocator, points: []const Point) !void {
+        var i: usize = 0;
+        while (i < points.len) {
+            const n = self.blocks.items.len;
+            if (n == 0) {
+                try self.insertEmptyBlockAt(gpa, 0, points[i].ts);
+                continue;
+            }
+            var bi = firstBlockWithMaxAtLeast(self.block_max_ts.items, points[i].ts);
+            if (bi >= n) bi = n - 1;
+            const b = self.blocks.items[bi];
+            if (b.len == block_cap) {
+                try self.splitBlock(gpa, bi);
+                continue;
+            }
+            // 本块能接收的最大 ts（不能越过下一块的首 ts，否则破坏块间不重叠）
+            const limit: i64 = if (bi + 1 < n) self.blocks.items[bi + 1].pts[0].ts else std.math.maxInt(i64);
+            const pos = upperBound(b.slice(), points[i].ts);
+            var take: usize = 0;
+            while (i + take < points.len and b.len + take < block_cap and points[i + take].ts <= limit) : (take += 1) {}
+            if (take == 0) {
+                // 不该出现（ts ≤ 本块 max ≤ 下一块首 ts 且本块未满）；兑底：退回逐点不丢数据
+                for (points[i..]) |p| try self.insertPoint(gpa, p);
+                return;
+            }
+            const tail = b.len - pos;
+            if (tail > 0) std.mem.copyBackwards(Point, b.pts[pos + take ..][0..tail], b.pts[pos..][0..tail]);
+            @memcpy(b.pts[pos..][0..take], points[i..][0..take]);
+            b.len += take;
+            self.block_max_ts.items[bi] = b.lastTs();
+            self.row_count += take;
+            i += take;
+        }
+    }
+
     fn newBlock(gpa: std.mem.Allocator) !*Block {
         const b = try gpa.create(Block);
         b.* = .{};
@@ -366,8 +404,9 @@ pub const Engine = struct {
                 const pts = self.scratch.items;
                 // 顺序写入主路径（整批接在表尾且本身升序）：块内 memcpy，不逐点二分
                 const at_tail = if (t.maxTs()) |m| pts[0].ts >= m else true;
-                if (ascending and at_tail) {
-                    try t.appendAscending(self.gpa, pts);
+                if (ascending) {
+                    // 整批接在表尾：块内直接 memcpy
+                    if (at_tail) try t.appendAscending(self.gpa, pts) else try t.insertAscendingMid(self.gpa, pts);
                 } else {
                     for (pts) |p| try t.insertPoint(self.gpa, p);
                 }
@@ -405,7 +444,6 @@ pub const Engine = struct {
         if (agg.count > 0) agg.avg = agg.sum / @as(f64, @floatFromInt(agg.count));
         return agg;
     }
-
 
     /// 快照序列化：每块编一条 insert_batch 命令（前面带 u32 长度），恢复时喂回 applyCommand 即可
     pub fn writeSnapshot(self: *const Engine, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
@@ -608,6 +646,51 @@ test "引擎：分块存储——乱序写入跨块仍全局有序、区间查�
     // 区间之外：空集
     const none = eng.aggregate("chunked", 9000, 9999).?;
     try std.testing.expectEqual(@as(usize, 0), none.count);
+}
+
+test "引擎：升序批次落在表中间（多连接写同表）——整块批量插入仍全局有序" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+
+    // 16 批×1000 点（> block_cap=512，必然拆块），ts = 批号*1000 + 行号；
+    // 批的落地顺序打乱 → 除第一批外都不在表尾（at_tail=false）→ 走 insertAscendingMid
+    const order = [_]usize{ 8, 4, 12, 0, 10, 6, 14, 2, 15, 7, 11, 3, 13, 5, 9, 1 };
+    for (order) |b| {
+        pts.clearRetainingCapacity();
+        var j: usize = 0;
+        while (j < 1000) : (j += 1) {
+            const ts: i64 = @intCast(b * 1000 + j);
+            try pts.append(gpa, .{ .ts = ts, .value = @floatFromInt(ts) });
+        }
+        buf.clearRetainingCapacity();
+        try encodeInsertBatch(gpa, &buf, "mid", pts.items);
+        try eng.applyCommand(buf.items);
+    }
+
+    const t = eng.getTable("mid").?;
+    try std.testing.expectEqual(@as(usize, 16_000), t.rowCount());
+
+    // 块不变量：块内升序、块间不重叠、block_max_ts 与块末 ts 一致
+    for (t.blocks.items, 0..) |blk, bi| {
+        try std.testing.expect(blk.len > 0 and blk.len <= block_cap);
+        var k: usize = 1;
+        while (k < blk.len) : (k += 1) try std.testing.expect(blk.pts[k - 1].ts <= blk.pts[k].ts);
+        if (bi > 0) try std.testing.expect(t.blocks.items[bi - 1].lastTs() <= blk.firstTs());
+        try std.testing.expectEqual(blk.lastTs(), t.block_max_ts.items[bi]);
+    }
+
+    // 全量取出：必须是 0..15999 严格升序（不丢不重）
+    var got: std.ArrayList(Point) = .empty;
+    defer got.deinit(gpa);
+    _ = (try eng.appendRange("mid", 0, 15_999, 20_000, &got)).?;
+    try std.testing.expectEqual(@as(usize, 16_000), got.items.len);
+    var i: usize = 0;
+    while (i < 16_000) : (i += 1) try std.testing.expectEqual(@as(i64, @intCast(i)), got.items[i].ts);
 }
 
 test "引擎：快照序列化与回放（writeSnapshot → applyCommand 重建同一张表）" {

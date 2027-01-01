@@ -22,7 +22,10 @@ const net = sxengine.net.frame;
 const version = "0.1.0";
 
 pub fn main(init: std.process.Init) !void {
-    const gpa = init.gpa;
+    // 写入热路径的 800KB 级缓冲走大块缓存复用（实测：新分配 810KB 要 203µs，复用只 18µs）
+    var big_cache = sxengine.big_alloc.BigCache.init(init.gpa);
+    defer big_cache.deinit();
+    const gpa = big_cache.allocator();
     const io = init.io;
 
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);

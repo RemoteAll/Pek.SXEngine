@@ -122,6 +122,11 @@ const Prof = struct {
     step_hb_n: std.atomic.Value(u64) = .init(0),
     step_hb_ns: std.atomic.Value(u64) = .init(0),
     apply_ns: std.atomic.Value(u64) = .init(0),
+    /// apply（processLocked）细项：引擎 apply / 收集出箱 / 同步 vgroup
+    apply_eng_ns: std.atomic.Value(u64) = .init(0),
+    apply_meta_ns: std.atomic.Value(u64) = .init(0),
+    outbox_ns: std.atomic.Value(u64) = .init(0),
+    reconcile_ns: std.atomic.Value(u64) = .init(0),
     send_msgs: std.atomic.Value(u64) = .init(0),
     send_ns: std.atomic.Value(u64) = .init(0),
     /// follower 数据帧的 WAL fsync（锁外）次数与纳秒
@@ -378,6 +383,13 @@ pub const Node = struct {
                         self.id, fn_n, D.avg(self.prof.fsync_ns.load(.monotonic), fn_n),
                     });
                 }
+                std.debug.print("[prof node{d}] apply 细项（合计µs，均摊到 raft 帧）: 引擎={d} meta={d} 出箱={d} 同步vg={d}\n", .{
+                    self.id,
+                    D.avg(self.prof.apply_eng_ns.load(.monotonic), nm),
+                    D.avg(self.prof.apply_meta_ns.load(.monotonic), nm),
+                    D.avg(self.prof.outbox_ns.load(.monotonic), nm),
+                    D.avg(self.prof.reconcile_ns.load(.monotonic), nm),
+                });
             }
             for (self.groups.items) |g| {
                 const c = g.store_file.prof_append_calls.load(.monotonic);
@@ -744,10 +756,20 @@ pub const Node = struct {
     /// 锁内：应用所有组已提交条目 → 同步新 vgroup → 收集出箱
     fn processLocked(self: *Node, out: *std.ArrayList(Outbound)) !void {
         for (self.groups.items) |g| {
+            const a0 = nowNs(self.io);
             try applyGroupLocked(g);
+            const a1 = nowNs(self.io);
+            if (g.app == .meta) {
+                _ = self.prof.apply_meta_ns.fetchAdd(a1 - a0, .monotonic);
+            } else {
+                _ = self.prof.apply_eng_ns.fetchAdd(a1 - a0, .monotonic);
+            }
             try self.drainGroupOutboxLocked(g, out);
+            _ = self.prof.outbox_ns.fetchAdd(nowNs(self.io) - a1, .monotonic);
         }
+        const r0 = nowNs(self.io);
         try self.reconcileVGroupsLocked();
+        _ = self.prof.reconcile_ns.fetchAdd(nowNs(self.io) - r0, .monotonic);
     }
 
     fn applyGroupLocked(g: *Group) !void {

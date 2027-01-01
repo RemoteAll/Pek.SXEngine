@@ -9,6 +9,7 @@
 const std = @import("std");
 
 pub const log_tag = @import("log_tag.zig");
+pub const big_alloc = @import("big_alloc.zig");
 
 pub const raft = struct {
     pub const types = @import("raft/types.zig");
@@ -34,6 +35,7 @@ pub const tsdb = struct {
 
 test {
     _ = @import("log_tag.zig");
+    _ = @import("big_alloc.zig");
     _ = @import("raft/types.zig");
     _ = @import("raft/log.zig");
     _ = @import("raft/storage.zig");

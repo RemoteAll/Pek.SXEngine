@@ -156,8 +156,14 @@ pub const FileStore = struct {
     wal_dirty: std.atomic.Value(bool) = .init(false),
     /// 时间窗模式：待写进 WAL 文件的字节（`appendEntriesNoSync` 只拼进这里，真正写盘交给后台线程）
     pending: std.ArrayList(u8) = .empty,
+    /// ping-pong 的另一半：flushPending 把 pending 换到这里写出去，写完清空留着下次用。
+    /// （以前是「pending 非空就直接丢掉 local」——结果每次写盘后都要从 0 重新长 800KB 级缓冲，
+    ///  实测 follower step 1226µs、leader 锁内 1216µs 里有 800µs 就是这波重复增长+拷贝）
+    flushing: std.ArrayList(u8) = .empty,
     /// 保护 pending / wal_offset / WAL 文件写（后台刷盘线程与调用线程并发）
     wmutex: std.Io.Mutex = .init,
+    /// 串行化 flushPending（带上 flushing 缓冲后，不能两个线程同时换出）
+    fmutex: std.Io.Mutex = .init,
     /// 串行化 syncWal：并发时 A 把记录从 pending 换出正在 write、B 的 fsync 先返回 →
     /// B 就会错误地认为「已落盘」而回包（A 的写还没进盘）
     smutex: std.Io.Mutex = .init,
@@ -210,6 +216,7 @@ pub const FileStore = struct {
     pub fn close(self: *FileStore) void {
         self.rec_buf.deinit(self.gpa);
         self.pending.deinit(self.gpa);
+        self.flushing.deinit(self.gpa);
         self.wal_file.close(self.io);
         self.gpa.free(self.meta_path);
         self.gpa.free(self.wal_path);
@@ -306,6 +313,7 @@ pub const FileStore = struct {
         };
         self.wal_offset = self.rec_buf.items.len;
         self.pending.clearRetainingCapacity(); // pending 里的字节已包含在重写后的 WAL 里
+        self.flushing.clearRetainingCapacity();
         self.wal_dirty.store(false, .release);
     }
 
@@ -340,33 +348,28 @@ pub const FileStore = struct {
     /// 锁内只做「换出缓冲 + 预订文件位置」，真正的 write 在锁外做 ——
     /// 否则 write 期间 appender 全被 wmutex 挡在外面（实测 follower 的 step 会被卡 2.5–3.5ms）。
     pub fn flushPending(self: *FileStore) !void {
-        var local: std.ArrayList(u8) = .empty;
+        self.fmutex.lockUncancelable(self.io);
+        defer self.fmutex.unlock(self.io);
         var start_off: u64 = 0;
         {
             self.wmutex.lockUncancelable(self.io);
             defer self.wmutex.unlock(self.io);
             if (self.pending.items.len == 0) return;
-            local = self.pending;
-            self.pending = .empty;
+            // ping-pong 换手：pending → flushing（两边容量都留着，不再重新增长）
+            std.mem.swap(std.ArrayList(u8), &self.pending, &self.flushing);
             start_off = self.wal_offset;
-            self.wal_offset += local.items.len;
+            self.wal_offset += self.flushing.items.len;
         }
-        var owned = true;
-        defer if (owned) local.deinit(self.gpa);
+        defer {
+            self.wmutex.lockUncancelable(self.io);
+            self.flushing.clearRetainingCapacity();
+            self.wmutex.unlock(self.io);
+        }
 
-        self.wal_file.writePositionalAll(self.io, local.items, start_off) catch |e| {
-            log.err("写 WAL 失败（后台刷 pending）：{s} offset={d} 写 {d} 字节出错：{s}", .{ self.wal_path, start_off, local.items.len, @errorName(e) });
+        self.wal_file.writePositionalAll(self.io, self.flushing.items, start_off) catch |e| {
+            log.err("写 WAL 失败（后台刷 pending）：{s} offset={d} 写 {d} 字节出错：{s}", .{ self.wal_path, start_off, self.flushing.items.len, @errorName(e) });
             return e;
         };
-
-        // 把写完的缓冲还给 pending（容量复用；这期间若有新记录攒进来就接在它后面）
-        self.wmutex.lockUncancelable(self.io);
-        if (self.pending.items.len == 0) {
-            local.clearRetainingCapacity();
-            self.pending = local;
-            owned = false;
-        }
-        self.wmutex.unlock(self.io);
     }
 
     fn appendEntriesImpl(self: *FileStore, entries: []const Entry, sync: bool) !void {
