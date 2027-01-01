@@ -52,10 +52,15 @@ powershell -ExecutionPolicy Bypass -File tools\regression.ps1   # 一键回归
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 DROP_TABLE sensor_1           # 删表（经 Raft 复制）
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 SHOW_PARTITIONS sensor_1 60000   # 时间分区视图（按 60s 分区统计）
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 DROP_PART_BEFORE sensor_1 60000 250000  # 分区级 TTL：只删整分区
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 FLUSH_SST sensor_1 250000               # SST 落盘：ts < cutoff 的整块写段文件并移出内存
 ```
 
 自动 TTL（保留期）：`sxnode start ... --ttl-ms=<n>`（默认 0 = 关），`--ttl-check-ms`（巡检间隔，默认 1000ms），
 `--ttl-partition-ms=<w>`（> 0 时 cutoff 对齐分区起点，只删整分区）。
+
+SST 落盘（冷数据出内存）：`FLUSH_SST <table> <cutoff_ts>` 把 `ts < cutoff` 的整块压成段文件
+（`<group_dir>/sst/<table>.<min_ts>.sst`，帧与 WAL 同一套压缩编码）并从内存移除；
+聚合 / 区间查询 / 窗口聚合 / 快照都会自动合并段内数据，重启或主从切换不丢。
 ```
 
 写入载荷会自动压缩（`--wal-sync=strict` 档）：时间戳等步长时省掉时间戳，值列再用整数 delta / XOR varint 编码，

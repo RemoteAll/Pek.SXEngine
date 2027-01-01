@@ -78,6 +78,7 @@ fn printUsage() !void {
         \\  DROP_TABLE <table>                   （删表，经 Raft 复制）
         \\  SHOW_PARTITIONS <table> <partition_ms>       （时间分区视图：逐分区点数/时间范围）
         \\  DROP_PART_BEFORE <table> <partition_ms> <cutoff_ts>  （分区级 TTL：只删整分区）
+        \\  FLUSH_SST <table> <cutoff_ts>                （SST 落盘：把 ts < cutoff 的整块写段文件并从内存移除）
         \\
         \\示例（3 节点集群，本机起 3 个进程）：
         \\  sxnode start --id=1 --listen=127.0.0.1:7301 --peers=1@127.0.0.1:7301,2@127.0.0.1:7302,3@127.0.0.1:7303 --data-dir=data/node1

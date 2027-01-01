@@ -541,6 +541,17 @@ test "数据组快照 + WAL 截断后重启恢复（1 节点）" {
         }
     }.p);
 
+    // 4b) 第49轮（SST 落盘）：FLUSH_SST 命令可用（不足一块时 flushed=0，数据不受影响）
+    {
+        const r = try ctl(io, addr, "FLUSH_SST snap_t 500");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "flushed=0") != null);
+        const r2 = try ctl(io, addr, "AGG snap_t 0 100000");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.indexOf(u8, r2, "count=12") != null);
+    }
+
     // 5) 等快照真的落盘（compact_min_entries=4，写 12 条早超阈值）
     const sc = struct { io: std.Io, path: []const u8 }{ .io = io, .path = snap_path };
     try waitUntil(io, 200, sc, struct {

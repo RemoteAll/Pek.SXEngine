@@ -644,6 +644,17 @@ pub const Node = struct {
                 eng.enablePrefault() catch |e| {
                     log.warn("节点 {d} 组 {d}：块预缺页池启动失败（回退为普通分配）：{s}", .{ self.id, id, @errorName(e) });
                 };
+                // 第49轮（SST 落盘）：段目录 = <group_dir>/sst
+                {
+                    const sst_dir = std.fmt.allocPrint(self.gpa, "{s}/sst", .{dir}) catch |e| {
+                        log.warn("节点 {d} 组 {d}：拼 SST 目录失败：{s}", .{ self.id, id, @errorName(e) });
+                        break :blk .{ .data = eng };
+                    };
+                    defer self.gpa.free(sst_dir);
+                    eng.enableSegments(self.io, sst_dir) catch |e| {
+                        log.warn("节点 {d} 组 {d}：启用 SST 段目录 {s} 失败：{s}", .{ self.id, id, sst_dir, @errorName(e) });
+                    };
+                }
                 break :blk .{ .data = eng };
             },
         };
@@ -1813,6 +1824,7 @@ pub const Node = struct {
         if (std.ascii.eqlIgnoreCase(cmd, "DROP_TABLE")) return self.handleDropTable(line);
         if (std.ascii.eqlIgnoreCase(cmd, "SHOW_PARTITIONS")) return self.handleShowPartitions(line);
         if (std.ascii.eqlIgnoreCase(cmd, "DROP_PART_BEFORE")) return self.handleDropPartBefore(line);
+        if (std.ascii.eqlIgnoreCase(cmd, "FLUSH_SST")) return self.handleFlushSst(line);
 
         var aw: std.Io.Writer.Allocating = .init(self.gpa);
         errdefer aw.deinit();
@@ -1943,7 +1955,7 @@ pub const Node = struct {
             try self.proposeMetaCommand(&aw, .{ .create_vgroup = .{ .id = id, .replicas = replicas.items } });
         } else {
             try aw.writer.print(
-                "ERR 未知命令 {s}（可用：PING / STATUS / GROUPS / SHOW_NODES / SHOW_VGROUPS / ADD_NODE / SET_NODE_STATUS / CREATE_VGROUP / INSERT / AGG / QUERY / SHOW_TABLES / DROP_BEFORE / DROP_TABLE / SHOW_PARTITIONS / DROP_PART_BEFORE）",
+                "ERR 未知命令 {s}（可用：PING / STATUS / GROUPS / SHOW_NODES / SHOW_VGROUPS / ADD_NODE / SET_NODE_STATUS / CREATE_VGROUP / INSERT / AGG / QUERY / SHOW_TABLES / DROP_BEFORE / DROP_TABLE / SHOW_PARTITIONS / DROP_PART_BEFORE / FLUSH_SST）",
                 .{cmd},
             );
         }
@@ -2239,6 +2251,42 @@ pub const Node = struct {
         }
     }
 
+    /// 第49轮（SST 落盘）：`FLUSH_SST <table> <cutoff_ts>` —— 把最后一点 < cutoff 的块落成一个段文件
+    /// 并从内存移除（本地操作，不写 Raft：逻辑数据未变，只是本节点内存/盘上的存放方式）；
+    /// 快照会带上段内容（writeSnapshot），因此主从切换/重启不丢数据。
+    fn handleFlushSst(self: *Node, line: []const u8) ![]u8 {
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        _ = it.next(); // FLUSH_SST
+        const table = it.next() orelse return self.simpleReply("ERR 用法：FLUSH_SST <table> <cutoff_ts>");
+        const cutoff_text = it.next() orelse return self.simpleReply("ERR 用法：FLUSH_SST <table> <cutoff_ts>");
+        const cutoff = std.fmt.parseInt(i64, cutoff_text, 10) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析 cutoff_ts 失败：{s}（{s}）", .{ cutoff_text, @errorName(e) });
+        };
+        switch (self.routeTable(table)) {
+            .forward => |node_id| return self.forwardToNode(node_id, line),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}", .{table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table}),
+            .local => |g| {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                const eng = switch (g.app) {
+                    .data => |*e| e,
+                    else => return self.simpleReply("ERR 目标组不是数据组"),
+                };
+                const res = eng.flushToSegment(table, cutoff) catch |e| {
+                    return std.fmt.allocPrint(self.gpa, "ERR 落盘段失败 table={s} cutoff={d}：{s}", .{ table, cutoff, @errorName(e) });
+                };
+                if (res == null) {
+                    return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{table});
+                }
+                const t = eng.getTable(table).?;
+                return std.fmt.allocPrint(self.gpa, "OK table={s} flushed={d} mem_rows={d} segs={d} seg_points={d}", .{
+                    table, res.?, t.rowCount(), t.segments.items.len, t.segPoints(),
+                });
+            },
+        }
+    }
+
     /// 第48轮（时间分区）：`SHOW_PARTITIONS <table> <partition_ms>` —— 逐分区列出点数与时间范围
     fn handleShowPartitions(self: *Node, line: []const u8) ![]u8 {
         var it = std.mem.tokenizeAny(u8, line, " \t");
@@ -2377,7 +2425,7 @@ pub const Node = struct {
         errdefer aw.deinit();
         try aw.writer.print("OK {d}", .{eng.tableCount()});
         for (eng.order.items) |t| {
-            try aw.writer.print("\n{s} rows={d}", .{ t.name, t.rowCount() });
+            try aw.writer.print("\n{s} rows={d} mem_rows={d} segs={d}", .{ t.name, t.rowCount() + t.segPoints(), t.rowCount(), t.segments.items.len });
         }
         return aw.toOwnedSlice();
     }
