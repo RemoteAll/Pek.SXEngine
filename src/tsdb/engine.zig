@@ -11,8 +11,8 @@
 //! 后续：多列 schema、列式块存储（SST）+ 压缩、时间分区 + TTL、降采样。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const log = @import("../log_tag.zig");
-
 
 /// 8KB 块（`Block`）的分配器 + 后台预缺页线程。
 /// 实测（§27 微基准 `artifacts/mb_apply2.zig`）：同一份 5 万点批次的 apply，
@@ -174,12 +174,25 @@ pub const BlockArena = struct {
 };
 
 fn nowNsEngine() u64 {
-    var q: i64 = 0;
-    _ = std.os.windows.ntdll.RtlQueryPerformanceCounter(&q);
-    var f: i64 = 0;
-    _ = std.os.windows.ntdll.RtlQueryPerformanceFrequency(&f);
-    const fv: i64 = if (f == 0) 10_000_000 else f;
-    return @intCast(@divTrunc(@as(i128, q) * 1_000_000_000, @as(i128, fv)));
+    // 只用于 apply 的统计埋点（prof_decode_ns / prof_insert_ns）—— 必须跨平台：
+    // 原来只用 Windows 的 ntdll.RtlQueryPerformanceCounter，Linux 上直接编译失败（§41）。
+    switch (builtin.os.tag) {
+        .windows => {
+            var q: i64 = 0;
+            _ = std.os.windows.ntdll.RtlQueryPerformanceCounter(&q);
+            var f: i64 = 0;
+            _ = std.os.windows.ntdll.RtlQueryPerformanceFrequency(&f);
+            const fv: i64 = if (f == 0) 10_000_000 else f;
+            return @intCast(@divTrunc(@as(i128, q) * 1_000_000_000, @as(i128, fv)));
+        },
+        .linux => {
+            var ts: std.os.linux.timespec = undefined;
+            _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+            return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+        },
+        // 其它平台暂只影响埋点读数，不影响正确性
+        else => return 0,
+    }
 }
 
 pub const Point = struct {

@@ -175,7 +175,15 @@ fn resizeImpl(ctx: *anyopaque, buf: []u8, alignment: Alignment, new_len: usize, 
 
 fn remapImpl(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ra: usize) ?[*]u8 {
     const self: *BigCache = @ptrCast(@alignCast(ctx));
-    if (memory.len < min_cached_bytes) return self.parent.rawRemap(memory, alignment, new_len, ra);
+    // ★ 不能跨 64KB 档位（与 resizeImpl 同一条规矩）：free 按 buf.len 决定走「透传父分配器」还是「自己的头」。
+    //   跨档后指针语义不一致：<64KB 的块 remap 成 ≥64KB 会交给父分配器拿到无头指针，
+    //   之后按 ≥64KB 释放时去读 ptr-32 的 hdr 拿到垃圾 → 走错分支 → 堆损坏/段错误。
+    //   实测（§41）：Linux 上 batch=2000（32KB 载荷，< 64KB 不进缓存）+ 多连接时 ArrayList 跨档 → 稳定段错误。
+    if (memory.len < min_cached_bytes) {
+        if (new_len >= min_cached_bytes) return null;
+        return self.parent.rawRemap(memory, alignment, new_len, ra);
+    }
+    if (new_len < min_cached_bytes) return null;
     // 块内还装得下就直接给回同一指针（ArrayList 增长时不用 alloc + copy + free；
     // 之前一律返回 null，每个批都白白多一次 800KB 拷贝）
     const hdr: *const Header = @ptrCast(@alignCast(memory.ptr - header_bytes));
@@ -250,4 +258,21 @@ test "大块缓存分配器：复用同一块、对齐正确、deinit 不泄漏"
     const q = a.rawAlloc(200 * 1024, big_align, @returnAddress()).?;
     try std.testing.expect(@intFromPtr(q) % 4096 == 0);
     a.rawFree(q[0 .. 200 * 1024], big_align, @returnAddress());
+}
+
+test "大块缓存分配器：remap 不得跨 64KB 档位（否则 free 会走错分支 → Linux 段错误）" {
+    const gpa = std.testing.allocator;
+    var bc = BigCache.init(gpa);
+    defer bc.deinit();
+    const a = bc.allocator();
+
+    // <64KB → ≥64KB：必须拒绝（返回 null，让调用方走 alloc + copy + free）
+    const p = try a.alloc(u8, 32 * 1024);
+    defer a.free(p);
+    try std.testing.expect(a.remap(p, 128 * 1024) == null);
+
+    // ≥64KB → <64KB：也必须拒绝（否则 free 会按 <64KB 透传给父分配器）
+    const q = try a.alloc(u8, 128 * 1024);
+    defer a.free(q);
+    try std.testing.expect(a.remap(q, 32 * 1024) == null);
 }
