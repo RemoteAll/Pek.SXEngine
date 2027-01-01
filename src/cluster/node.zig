@@ -353,6 +353,14 @@ pub const Node = struct {
                     },
                 );
             }
+            for (self.groups.items) |g| {
+                const c = g.store_file.prof_append_calls.load(.monotonic);
+                if (c == 0) continue;
+                std.debug.print("[prof node{d} g{d}] wal append(w) calls={d} 平均µs: 构建={d} 等锁={d}\n", .{
+                    self.id,                                                 g.id,                                                         c,
+                    g.store_file.prof_append_ns.load(.monotonic) / c / 1000, g.store_file.prof_append_lock_ns.load(.monotonic) / c / 1000,
+                });
+            }
         }
 
         for (self.groups.items) |g| self.destroyGroup(g);

@@ -154,6 +154,14 @@ pub const FileStore = struct {
     rec_buf: std.ArrayList(u8) = .empty,
     /// 是否有已写入但尚未 fsync 的数据（时间窗组提交：后台线程只刷脏的）
     wal_dirty: std.atomic.Value(bool) = .init(false),
+    /// 时间窗模式：待写进 WAL 文件的字节（`appendEntriesNoSync` 只拼进这里，真正写盘交给后台线程）
+    pending: std.ArrayList(u8) = .empty,
+    /// 保护 pending / wal_offset / WAL 文件写（后台刷盘线程与调用线程并发）
+    wmutex: std.Io.Mutex = .init,
+    /// 诊断：时间窗模式 append 的次数 / 总纳秒 / 等锁纳秒（node.stop 时打印）
+    prof_append_calls: std.atomic.Value(u64) = .init(0),
+    prof_append_ns: std.atomic.Value(u64) = .init(0),
+    prof_append_lock_ns: std.atomic.Value(u64) = .init(0),
     /// 快照文件路径（`<dir>/snapshot`）
     snapshot_path: []const u8,
 
@@ -198,6 +206,7 @@ pub const FileStore = struct {
 
     pub fn close(self: *FileStore) void {
         self.rec_buf.deinit(self.gpa);
+        self.pending.deinit(self.gpa);
         self.wal_file.close(self.io);
         self.gpa.free(self.meta_path);
         self.gpa.free(self.wal_path);
@@ -260,6 +269,8 @@ pub const FileStore = struct {
 
     /// 快照后截断 WAL：用剩余条目重写 log.wal（原子替换后重新打开）
     pub fn compactWal(self: *FileStore, entries: []const Entry) !void {
+        self.wmutex.lockUncancelable(self.io);
+        defer self.wmutex.unlock(self.io);
         self.rec_buf.clearRetainingCapacity();
         if (entries.len > 0) {
             var need: usize = rec_hdr_len + 1 + 4;
@@ -291,6 +302,7 @@ pub const FileStore = struct {
             return e;
         };
         self.wal_offset = self.rec_buf.items.len;
+        self.pending.clearRetainingCapacity(); // pending 里的字节已包含在重写后的 WAL 里
         self.wal_dirty.store(false, .release);
     }
 
@@ -304,36 +316,97 @@ pub const FileStore = struct {
     }
 
     /// 把已写入 WAL 的记录刷到磁盘（组提交：一次 fsync 覆盖之前写入的所有条目）
+    /// 时间窗模式下先把 pending 里攒着的字节写进文件，再 fsync。
     pub fn syncWal(self: *FileStore) !void {
+        try self.flushPending();
         self.wal_file.sync(self.io) catch |e| {
             log.err("WAL 落盘失败：{s} offset={d} fsync 出错：{s}", .{ self.wal_path, self.wal_offset, @errorName(e) });
             return e;
         };
-        self.wal_dirty.store(false, .release);
+        // 只有 pending 真的空才清 dirty：fsync 期间可能又有新记录攒进来（下一轮再刷）
+        self.wmutex.lockUncancelable(self.io);
+        const empty = self.pending.items.len == 0;
+        self.wmutex.unlock(self.io);
+        if (empty) self.wal_dirty.store(false, .release);
+    }
+
+    /// 把 pending 里攒着的 WAL 字节写进文件（不 fsync）。
+    /// 时间窗模式下 `appendEntriesNoSync` 只在内存里攒，800KB 的 write 系统调用从调用线程挪到这里。
+    /// 锁内只做「换出缓冲 + 预订文件位置」，真正的 write 在锁外做 ——
+    /// 否则 write 期间 appender 全被 wmutex 挡在外面（实测 follower 的 step 会被卡 2.5–3.5ms）。
+    pub fn flushPending(self: *FileStore) !void {
+        var local: std.ArrayList(u8) = .empty;
+        var start_off: u64 = 0;
+        {
+            self.wmutex.lockUncancelable(self.io);
+            defer self.wmutex.unlock(self.io);
+            if (self.pending.items.len == 0) return;
+            local = self.pending;
+            self.pending = .empty;
+            start_off = self.wal_offset;
+            self.wal_offset += local.items.len;
+        }
+        var owned = true;
+        defer if (owned) local.deinit(self.gpa);
+
+        self.wal_file.writePositionalAll(self.io, local.items, start_off) catch |e| {
+            log.err("写 WAL 失败（后台刷 pending）：{s} offset={d} 写 {d} 字节出错：{s}", .{ self.wal_path, start_off, local.items.len, @errorName(e) });
+            return e;
+        };
+
+        // 把写完的缓冲还给 pending（容量复用；这期间若有新记录攒进来就接在它后面）
+        self.wmutex.lockUncancelable(self.io);
+        if (self.pending.items.len == 0) {
+            local.clearRetainingCapacity();
+            self.pending = local;
+            owned = false;
+        }
+        self.wmutex.unlock(self.io);
     }
 
     fn appendEntriesImpl(self: *FileStore, entries: []const Entry, sync: bool) !void {
         if (entries.len == 0) return;
-        // 复用缓冲：前 8 字节预留给记录头，头和负载**一次 write** 写出（原来分两次 write，多一次系统调用）
-        var need: usize = rec_hdr_len + 1 + 4;
-        for (entries) |e| need += 8 + 8 + 1 + 4 + e.data.len;
-        self.rec_buf.clearRetainingCapacity();
-        try self.rec_buf.ensureTotalCapacity(self.gpa, need);
-        try self.rec_buf.resize(self.gpa, rec_hdr_len);
-        const payload = &self.rec_buf;
-        try payload.append(self.gpa, wal_op_append);
-        try appendU32(payload, self.gpa, @intCast(entries.len));
-        for (entries) |e| {
-            try appendU64(payload, self.gpa, e.index);
-            try appendU64(payload, self.gpa, e.term);
-            try payload.append(self.gpa, @backingInt(e.kind));
-            try appendU32(payload, self.gpa, @intCast(e.data.len));
-            try payload.appendSlice(self.gpa, e.data);
+        if (!sync) {
+            // ★ 时间窗模式：只把记录拼进 pending（内存），write 交给后台刷盘线程——
+            //   follower 的 step / leader 的 proposeNoSync 都在调用线程里，以前被这次 write 卡 2–3ms
+            const t0: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
+            self.wmutex.lockUncancelable(self.io);
+            defer self.wmutex.unlock(self.io);
+            const t1: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
+            try self.buildRecord(&self.pending, entries);
+            self.wal_dirty.store(true, .release);
+            const t2: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
+            _ = self.prof_append_lock_ns.fetchAdd(t1 - t0, .monotonic);
+            _ = self.prof_append_ns.fetchAdd(t2 - t1, .monotonic);
+            _ = self.prof_append_calls.fetchAdd(1, .monotonic);
+            return;
         }
-        try self.finishRecord(sync);
+        try self.flushPending(); // 严格模式：先把 pending 写掉，新记录接在文件尾
+        self.rec_buf.clearRetainingCapacity();
+        try self.buildRecord(&self.rec_buf, entries);
+        try self.finishRecord(true);
+    }
+
+    /// 把一批条目拼成一条 WAL 记录追加进 `buf`（前 8 字节记录头 + 负载；头拼完回填）
+    fn buildRecord(self: *FileStore, buf: *std.ArrayList(u8), entries: []const Entry) !void {
+        const start = buf.items.len;
+        try buf.resize(self.gpa, start + rec_hdr_len);
+        try buf.append(self.gpa, wal_op_append);
+        try appendU32(buf, self.gpa, @intCast(entries.len));
+        for (entries) |e| {
+            try appendU64(buf, self.gpa, e.index);
+            try appendU64(buf, self.gpa, e.term);
+            try buf.append(self.gpa, @backingInt(e.kind));
+            try appendU32(buf, self.gpa, @intCast(e.data.len));
+            try buf.appendSlice(self.gpa, e.data);
+        }
+        const rec = buf.items[start..];
+        std.mem.writeInt(u32, rec[0..4], @intCast(rec.len - rec_hdr_len), .little);
+        std.mem.writeInt(u32, rec[4..8], recordHash(rec[rec_hdr_len..]), .little);
     }
 
     pub fn truncateFrom(self: *FileStore, from: Index) !void {
+        try self.flushPending(); // 先落掉攒着的记录，再写截断标记（顺序不能反）
         self.rec_buf.clearRetainingCapacity();
         try self.rec_buf.resize(self.gpa, rec_hdr_len);
         const payload = &self.rec_buf;
@@ -349,11 +422,15 @@ pub const FileStore = struct {
         std.mem.writeInt(u32, buf[0..4], @intCast(payload_len), .little);
         std.mem.writeInt(u32, buf[4..8], recordHash(buf[rec_hdr_len..]), .little);
 
-        self.wal_file.writePositionalAll(self.io, buf, self.wal_offset) catch |e| {
-            log.err("写 WAL 失败：{s} offset={d} 写记录 {d} 字节出错：{s}", .{ self.wal_path, self.wal_offset, buf.len, @errorName(e) });
-            return e;
-        };
-        self.wal_offset += buf.len;
+        {
+            self.wmutex.lockUncancelable(self.io);
+            defer self.wmutex.unlock(self.io);
+            self.wal_file.writePositionalAll(self.io, buf, self.wal_offset) catch |e| {
+                log.err("写 WAL 失败：{s} offset={d} 写记录 {d} 字节出错：{s}", .{ self.wal_path, self.wal_offset, buf.len, @errorName(e) });
+                return e;
+            };
+            self.wal_offset += buf.len;
+        }
         if (sync) {
             try self.syncWal();
         } else {
@@ -651,4 +728,54 @@ test "快照与 WAL 截断：存快照 → 重写 WAL 只留剩余条目 → 重
     try std.testing.expectEqual(@as(usize, 1), loaded.entries.len);
     try std.testing.expectEqual(@as(Index, 3), loaded.entries[0].index);
     try std.testing.expectEqualStrings("third", loaded.entries[0].data);
+}
+
+test "WAL 异步写（时间窗）：appendEntriesNoSync 只攒 pending，syncWal 才落文件" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sxengine-wal-async-test";
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    {
+        const fs = try FileStore.open(gpa, io, dir);
+        defer fs.close();
+        const e1 = Entry{ .index = 1, .term = 1, .kind = .command, .data = try gpa.dupe(u8, "async-1") };
+        defer {
+            var t = e1;
+            t.deinit(gpa);
+        }
+        try fs.appendEntriesNoSync(&.{e1});
+        // 还没写进文件：只在 pending 里攒着（调用线程不再等 800KB 的 write）
+        try std.testing.expectEqual(@as(u64, 0), fs.wal_offset);
+        try std.testing.expect(fs.pending.items.len > 0);
+        try std.testing.expect(fs.wal_dirty.load(.acquire));
+        // flushPending 才把 pending 写进文件
+        try fs.flushPending();
+        try std.testing.expectEqual(@as(usize, 0), fs.pending.items.len);
+        try std.testing.expect(fs.wal_offset > 0);
+        // 再攒一条 + syncWal（写 pending + fsync）
+        const e2 = Entry{ .index = 2, .term = 1, .kind = .command, .data = try gpa.dupe(u8, "async-2") };
+        defer {
+            var t = e2;
+            t.deinit(gpa);
+        }
+        try fs.appendEntriesNoSync(&.{e2});
+        try fs.syncWal();
+        try std.testing.expect(!fs.wal_dirty.load(.acquire));
+    }
+
+    // 重开文件：两条都在
+    {
+        const fs2 = try FileStore.open(gpa, io, dir);
+        defer fs2.close();
+        var loaded = try fs2.load(gpa);
+        defer loaded.deinit();
+        try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
+        try std.testing.expectEqualStrings("async-1", loaded.entries[0].data);
+        try std.testing.expectEqualStrings("async-2", loaded.entries[1].data);
+    }
 }
