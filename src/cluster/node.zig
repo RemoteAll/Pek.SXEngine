@@ -46,8 +46,10 @@ pub const Config = struct {
     wal_sync: WalSync = .strict,
     /// 时间窗模式的刷盘间隔（ms）
     wal_window_ms: u64 = 5,
-    /// 数据组快照的最小条数阈值（默认 256；集成测试调小以便触发）
-    compact_min_entries: u32 = 256,
+    /// 数据组快照的最小条数阈值（默认 8192；集成测试调小以便触发）
+    /// ★ 不能小：一条批量写入可以到 810KB，256 条 = 200MB 日志 → 触发一次 200MB 级别的
+    ///   快照序列化（在节点锁内）+ 落盘 fsync（§29 实测：strict 被这个打到 0.6M、tick 锁内 543ms）
+    compact_min_entries: u32 = 8192,
 };
 
 /// WAL 落盘模式。
@@ -173,7 +175,7 @@ pub const Node = struct {
     tick_last_start_ns: u64 = 0,
     wal_sync: WalSync = .strict,
     wal_window_ms: u64 = 5,
-    compact_min_entries: u32 = 256,
+    compact_min_entries: u32 = 8192,
     flush_thread: ?std.Thread = null,
 
     mutex: std.Io.Mutex = .init,
@@ -260,7 +262,7 @@ pub const Node = struct {
             .tick_ms = if (cfg.tick_ms == 0) 20 else cfg.tick_ms,
             .wal_sync = cfg.wal_sync,
             .wal_window_ms = if (cfg.wal_window_ms == 0) 5 else cfg.wal_window_ms,
-            .compact_min_entries = if (cfg.compact_min_entries == 0) 256 else cfg.compact_min_entries,
+            .compact_min_entries = if (cfg.compact_min_entries == 0) 8192 else cfg.compact_min_entries,
             .groups = .empty,
             .listener = listener,
             .bind_addr = listenAddr(&listener, bind_addr),
@@ -467,6 +469,18 @@ pub const Node = struct {
                     g.store_file.prof_append_ns.load(.monotonic) / c / 1000, g.store_file.prof_append_lock_ns.load(.monotonic) / c / 1000, g.store_file.prof_grow_calls.load(.monotonic),
                     g.store_file.prof_cap_now.load(.monotonic) / 1024,       g.store_file.prof_slice_ns.load(.monotonic) / c / 1000,       g.store_file.prof_hash_ns.load(.monotonic) / c / 1000,
                 });
+                const sc = g.store_file.prof_sync_calls.load(.monotonic);
+                if (sc > 0) {
+                    std.debug.print("[prof node{d} g{d}] wal syncWal n={d} 平均={d}µs（append {d} 次 / sync {d} 次 = 每次 fsync 盖 {d} 条）\n", .{
+                        self.id,
+                        g.id,
+                        sc,
+                        g.store_file.prof_sync_ns.load(.monotonic) / sc / 1000,
+                        c,
+                        sc,
+                        c / sc,
+                    });
+                }
             }
         }
 
@@ -919,10 +933,16 @@ pub const Node = struct {
         const g = target orelse return;
 
         // 锁外落盘（这里是大小 18MB 级别的写入 + fsync，不能占着节点锁）
+        const sv0 = nowNs(self.io);
         g.store_file.saveSnapshot(snap_idx, snap_term, snap_buf.items) catch |e| {
-            log.err("节点 {d} 组 {d} 写快照失败：{s}", .{ self.id, g.id, @errorName(e) });
+            log.err("节点 {d} 组 {d} 写快照失败（index={d}，{d} 字节）：{s}", .{
+                self.id, g.id, snap_idx, snap_buf.items.len, @errorName(e),
+            });
             return;
         };
+        log.info("节点 {d} 组 {d} 快照落盘：index={d} 字节={d} 落盘={d}ms（锁外）", .{
+            self.id, g.id, snap_idx, snap_buf.items.len, (nowNs(self.io) - sv0) / 1_000_000,
+        });
 
         // 回锁内截断日志（期间可能又进了新条目，只截断到 snap_idx）
         {

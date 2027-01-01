@@ -177,6 +177,9 @@ pub const FileStore = struct {
     /// 诊断：buildRecord 内部细分（appendSlice 拷贝 / 哈希）
     prof_slice_ns: std.atomic.Value(u64) = .init(0),
     prof_hash_ns: std.atomic.Value(u64) = .init(0),
+    /// 诊断：syncWal 次数与总纳秒（= flushPending + fsync；判断一次 fsync 盖了几批）
+    prof_sync_calls: std.atomic.Value(u64) = .init(0),
+    prof_sync_ns: std.atomic.Value(u64) = .init(0),
     /// 快照文件路径（`<dir>/snapshot`）
     snapshot_path: []const u8,
 
@@ -337,11 +340,14 @@ pub const FileStore = struct {
     pub fn syncWal(self: *FileStore) !void {
         self.smutex.lockUncancelable(self.io);
         defer self.smutex.unlock(self.io);
+        const s0: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
         try self.flushPending();
         self.wal_file.sync(self.io) catch |e| {
             log.err("WAL 落盘失败：{s} offset={d} fsync 出错：{s}", .{ self.wal_path, self.wal_offset, @errorName(e) });
             return e;
         };
+        _ = self.prof_sync_calls.fetchAdd(1, .monotonic);
+        _ = self.prof_sync_ns.fetchAdd(@as(u64, @intCast(std.Io.Clock.real.now(self.io).nanoseconds)) - s0, .monotonic);
         // 只有 pending 真的空才清 dirty：fsync 期间可能又有新记录攒进来（下一轮再刷）
         self.wmutex.lockUncancelable(self.io);
         const empty = self.pending.items.len == 0;
