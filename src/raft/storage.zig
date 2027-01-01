@@ -358,8 +358,17 @@ pub const FileStore = struct {
             log.err("WAL 落盘失败：{s} offset={d} fsync 出错：{s}", .{ self.wal_path, self.wal_offset, @errorName(e) });
             return e;
         };
+        const s1: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
+        const el_ns: u64 = s1 - s0;
         _ = self.prof_sync_calls.fetchAdd(1, .monotonic);
-        _ = self.prof_sync_ns.fetchAdd(@as(u64, @intCast(std.Io.Clock.real.now(self.io).nanoseconds)) - s0, .monotonic);
+        _ = self.prof_sync_ns.fetchAdd(el_ns, .monotonic);
+        // 第38轮：慢 fsync 告警 —— §37 的 strict 塌陷（0.51M）实测就是本机盘 fsync 从 30ms 抖动到 0.7–1.15s，
+        //   当时日志里看不到任何线索（无换主/超时），加这条方便事后一眼确认是盘而不是代码。
+        if (el_ns > 200 * std.time.ns_per_ms) {
+            log.warn("WAL 落盘很慢（疑似本机盘长尾）：{s} offset={d} 本次 fsync={d}ms（单流中位约 3ms）", .{
+                self.wal_path, self.wal_offset, el_ns / std.time.ns_per_ms,
+            });
+        }
         // 只有 pending 真的空才清 dirty：fsync 期间可能又有新记录攒进来（下一轮再刷）
         self.wmutex.lockUncancelable(self.io);
         const empty = self.pc_refs.items.len == 0;
