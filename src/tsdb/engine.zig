@@ -200,8 +200,13 @@ pub const Point = struct {
     value: f64,
 };
 
-const op_insert: u8 = 1;
-const op_insert_batch: u8 = 2;
+pub const op_insert: u8 = 1;
+pub const op_insert_batch: u8 = 2;
+/// 第43轮：等步长时间戳的批量写入（载荷压缩）。
+/// 布局：`[3][u16 nl][name][u32 count][i64 ts0][i64 step][f64 × count]`
+/// 时间戳不存，解码时 `ts = ts0 + i*step` → **16B/点 → 8B/点（减半）**。
+/// 只对「时间戳严格等步长」的批生效（否则回到 op_insert_batch）。
+pub const op_insert_batch_step: u8 = 3;
 
 pub const max_table_name = 256;
 pub const max_batch_rows = 65_536;
@@ -267,6 +272,57 @@ pub fn encodeInsertBatch(
         try appendI64(out, gpa, p.ts);
         try appendF64(out, gpa, p.value);
     }
+}
+
+/// 第43轮 · 载荷压缩：把一条 `op_insert_batch` 命令转成 `op_insert_batch_step`（时间戳等步长时）。
+/// 成功返回 true（`out` 里是新命令）；false = 不等步长 / 格式不符（`out` 不变，调用方用原命令）。
+/// 结果布局见 `op_insert_batch_step`：16B/点 → 8B/点（WAL / Raft 帧 / 内存日志同步减半）。
+pub fn compactBatchCommand(gpa: std.mem.Allocator, out: *std.ArrayList(u8), data: []const u8) !bool {
+    if (data.len < 7 or data[0] != op_insert_batch) return false;
+    const nl = std.mem.readInt(u16, data[1..3], .little);
+    if (nl == 0 or nl > max_table_name) return false;
+    const hdr = 3 + @as(usize, nl) + 4;
+    if (data.len < hdr) return false;
+    const count = std.mem.readInt(u32, data[3 + nl ..][0..4], .little);
+    if (count < 2 or count > max_batch_rows) return false;
+    if (data.len != hdr + @as(usize, count) * 16) return false;
+
+    const pts = data[hdr..];
+    const ts0 = std.mem.readInt(i64, pts[0..8], .little);
+    const ts1 = std.mem.readInt(i64, pts[16..24], .little);
+    const step = std.math.sub(i64, ts1, ts0) catch return false;
+    // 校验等步长（顺带保证加上 step 不溢出）
+    var expect: i64 = ts0;
+    var i: u32 = 1;
+    while (i < count) : (i += 1) {
+        expect = std.math.add(i64, expect, step) catch return false;
+        const t = std.mem.readInt(i64, pts[@as(usize, i) * 16 ..][0..8], .little);
+        if (t != expect) return false;
+    }
+
+    const total = 3 + @as(usize, nl) + 4 + 16 + @as(usize, count) * 8;
+    out.clearRetainingCapacity();
+    try out.resize(gpa, total);
+    var p: usize = 0;
+    out.items[p] = op_insert_batch_step;
+    p += 1;
+    std.mem.writeInt(u16, out.items[p..][0..2], nl, .little);
+    p += 2;
+    @memcpy(out.items[p..][0..nl], data[3 .. 3 + @as(usize, nl)]);
+    p += nl;
+    std.mem.writeInt(u32, out.items[p..][0..4], count, .little);
+    p += 4;
+    std.mem.writeInt(i64, out.items[p..][0..8], ts0, .little);
+    p += 8;
+    std.mem.writeInt(i64, out.items[p..][0..8], step, .little);
+    p += 8;
+    // 值列：从交织布局 (ts,value)×count 里只抄 8B 的 value
+    i = 0;
+    while (i < count) : (i += 1) {
+        @memcpy(out.items[p..][0..8], pts[@as(usize, i) * 16 + 8 ..][0..8]);
+        p += 8;
+    }
+    return true;
 }
 
 // ------------------------- 表与引擎 -------------------------
@@ -749,25 +805,62 @@ pub const Engine = struct {
                     prev = ts;
                     self.scratch.appendAssumeCapacity(.{ .ts = ts, .value = value });
                 }
-                const pts = self.scratch.items;
                 const te1 = nowNsEngine();
-                // 顺序写入主路径（整批接在表尾且本身升序）：块内 memcpy，不逐点二分
-                const at_tail = if (t.maxTs()) |m| pts[0].ts >= m else true;
-                if (ascending) {
-                    // 整批接在表尾：块内直接 memcpy
-                    if (at_tail) try t.appendAscending(self.block_gpa, pts) else try t.insertAscendingMid(self.block_gpa, pts);
-                } else {
-                    for (pts) |p| try t.insertPoint(self.block_gpa, p);
+                try self.applyBatchTail(t, te0, te1, count, ascending);
+            },
+            op_insert_batch_step => {
+                // 第43轮：等步长时间戳批量写入 —— [3][u16 nl][name][u32 count][i64 ts0][i64 step][f64 × count]
+                if (data.len < 7) return error.Truncated;
+                const nl = std.mem.readInt(u16, data[1..3], .little);
+                if (nl == 0 or nl > max_table_name) return error.BadCommand;
+                const hdr = 3 + @as(usize, nl) + 4;
+                if (data.len < hdr + 16) return error.Truncated;
+                const name = data[3 .. 3 + nl];
+                const count = std.mem.readInt(u32, data[3 + nl ..][0..4], .little);
+                if (count == 0 or count > max_batch_rows) return error.BadCommand;
+                if (data.len != hdr + 16 + @as(usize, count) * 8) return error.BadCommand;
+                const ts0 = std.mem.readInt(i64, data[hdr..][0..8], .little);
+                const step = std.mem.readInt(i64, data[hdr + 8 ..][0..8], .little);
+                // 末点不越界（防损坏数据算出回绕的时间戳）
+                const last: i128 = @as(i128, ts0) + @as(i128, step) * @as(i128, count - 1);
+                if (last < std.math.minInt(i64) or last > std.math.maxInt(i64)) return error.BadCommand;
+                const te0 = nowNsEngine();
+                const t = try self.findOrCreateTable(name);
+                try self.scratch.ensureTotalCapacity(self.gpa, count);
+                self.scratch.clearRetainingCapacity();
+                const vals = data[hdr + 16 ..];
+                var ts: i64 = ts0;
+                var i: u32 = 0;
+                while (i < count) : (i += 1) {
+                    const value: f64 = @bitCast(std.mem.readInt(u64, vals[@as(usize, i) * 8 ..][0..8], .little));
+                    if (!std.math.isFinite(value)) return error.BadValue;
+                    self.scratch.appendAssumeCapacity(.{ .ts = ts, .value = value });
+                    if (i + 1 < count) ts += step;
                 }
-                const te2 = nowNsEngine();
-                self.prof_decode_ns += te1 - te0;
-                self.prof_insert_ns += te2 - te1;
-                self.prof_batches += 1;
-                self.prof_rows += count;
-                if (ascending and at_tail) self.prof_tail += 1 else self.prof_mid += 1;
+                const te1 = nowNsEngine();
+                try self.applyBatchTail(t, te0, te1, count, step >= 0);
             },
             else => return error.BadCommand,
         }
+    }
+
+    /// 批写入的公共尾段：顺序/乱序插入 + 统计埋点（op_insert_batch 与 op_insert_batch_step 共用）
+    fn applyBatchTail(self: *Engine, t: *Table, te0: u64, te1: u64, count: u32, ascending: bool) !void {
+        const pts = self.scratch.items;
+        // 顺序写入主路径（整批接在表尾且本身升序）：块内 memcpy，不逐点二分
+        const at_tail = if (t.maxTs()) |m| pts[0].ts >= m else true;
+        if (ascending) {
+            // 整批接在表尾：块内直接 memcpy
+            if (at_tail) try t.appendAscending(self.block_gpa, pts) else try t.insertAscendingMid(self.block_gpa, pts);
+        } else {
+            for (pts) |p| try t.insertPoint(self.block_gpa, p);
+        }
+        const te2 = nowNsEngine();
+        self.prof_decode_ns += te1 - te0;
+        self.prof_insert_ns += te2 - te1;
+        self.prof_batches += 1;
+        self.prof_rows += count;
+        if (ascending and at_tail) self.prof_tail += 1 else self.prof_mid += 1;
     }
 
     /// 时间区间 [since, until] 的聚合；表不存在返回 null
@@ -1128,4 +1221,111 @@ test "引擎：快照序列化与回放（writeSnapshot → applyCommand 重建�
     const agg = eng2.aggregate("t_snap", 1, 3).?;
     try std.testing.expectEqual(@as(usize, 3), agg.count);
     try std.testing.expectEqual(@as(f64, 6.0), agg.sum);
+}
+
+test "载荷压缩：等步长批量写入压成 op_insert_batch_step（长度减半、聚合一致）" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    var eng_raw = Engine.init(gpa);
+    defer eng_raw.deinit();
+
+    // 800 点、步长 10 的等步长批
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..800) |i| {
+        try pts.append(gpa, .{ .ts = 1000 + @as(i64, @intCast(i)) * 10, .value = @floatFromInt(i % 7) });
+    }
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(gpa);
+    try encodeInsertBatch(gpa, &raw, "packed_t", pts.items);
+    var small: std.ArrayList(u8) = .empty;
+    defer small.deinit(gpa);
+    try std.testing.expect(try compactBatchCommand(gpa, &small, raw.items));
+    try std.testing.expectEqual(op_insert_batch_step, small.items[0]);
+    // 头部多 16 字节（ts0+step），值列 8B/点（原为 16B/点）
+    try std.testing.expectEqual(raw.items.len - pts.items.len * 8 + 16, small.items.len);
+
+    try eng.applyCommand(small.items);
+    try eng_raw.applyCommand(raw.items);
+    const a1 = eng.aggregate("packed_t", 0, 1_000_000).?;
+    const a2 = eng_raw.aggregate("packed_t", 0, 1_000_000).?;
+    try std.testing.expectEqual(a2.count, a1.count);
+    try std.testing.expectEqual(a2.sum, a1.sum);
+    try std.testing.expectEqual(a2.first_ts, a1.first_ts);
+    try std.testing.expectEqual(a2.last_ts, a1.last_ts);
+    try std.testing.expectEqual(a2.min, a1.min);
+    try std.testing.expectEqual(a2.max, a1.max);
+}
+
+test "载荷压缩：时间戳不等步长时不压缩（返回 false，out 不变）" {
+    const gpa = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(gpa);
+    const pts = [_]Point{
+        .{ .ts = 1, .value = 1.0 },
+        .{ .ts = 2, .value = 2.0 },
+        .{ .ts = 5, .value = 3.0 }, // 步长变了
+        .{ .ts = 6, .value = 4.0 },
+    };
+    try encodeInsertBatch(gpa, &raw, "t", &pts);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try out.append(gpa, 0xAA);
+    try std.testing.expect(!try compactBatchCommand(gpa, &out, raw.items));
+    try std.testing.expectEqual(@as(usize, 1), out.items.len); // out 没被动过
+}
+
+test "op_insert_batch_step：降序（负步长）写入正确；坏数据被拒" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+
+    // 手工造一条降序等步长命令：ts = 300, 200, 100（step = -100）
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.append(gpa, op_insert_batch_step);
+    try appendU16(&buf, gpa, 1);
+    try buf.append(gpa, 'd');
+    try appendU32(&buf, gpa, 3);
+    try appendI64(&buf, gpa, 300);
+    try appendI64(&buf, gpa, -100);
+    try appendF64(&buf, gpa, 1.0);
+    try appendF64(&buf, gpa, 2.0);
+    try appendF64(&buf, gpa, 3.0);
+    try eng.applyCommand(buf.items);
+    const agg = eng.aggregate("d", 0, 1000).?;
+    try std.testing.expectEqual(@as(usize, 3), agg.count);
+    try std.testing.expectEqual(@as(i64, 100), agg.first_ts);
+    try std.testing.expectEqual(@as(i64, 300), agg.last_ts);
+
+    // 截断（少一个 f64）→ BadCommand
+    try std.testing.expectError(error.BadCommand, eng.applyCommand(buf.items[0 .. buf.items.len - 8]));
+
+    // 时间戳溢出（ts0=maxInt, step=1, count=3）→ BadCommand
+    var over: std.ArrayList(u8) = .empty;
+    defer over.deinit(gpa);
+    try over.append(gpa, op_insert_batch_step);
+    try appendU16(&over, gpa, 1);
+    try over.append(gpa, 'd');
+    try appendU32(&over, gpa, 3);
+    try appendI64(&over, gpa, std.math.maxInt(i64));
+    try appendI64(&over, gpa, 1);
+    try appendF64(&over, gpa, 1.0);
+    try appendF64(&over, gpa, 2.0);
+    try appendF64(&over, gpa, 3.0);
+    try std.testing.expectError(error.BadCommand, eng.applyCommand(over.items));
+
+    // 非有限值 → BadValue
+    var nan_buf: std.ArrayList(u8) = .empty;
+    defer nan_buf.deinit(gpa);
+    try nan_buf.append(gpa, op_insert_batch_step);
+    try appendU16(&nan_buf, gpa, 1);
+    try nan_buf.append(gpa, 'n');
+    try appendU32(&nan_buf, gpa, 2);
+    try appendI64(&nan_buf, gpa, 0);
+    try appendI64(&nan_buf, gpa, 1);
+    try appendF64(&nan_buf, gpa, std.math.nan(f64));
+    try appendF64(&nan_buf, gpa, 1.0);
+    try std.testing.expectError(error.BadValue, eng.applyCommand(nan_buf.items));
 }

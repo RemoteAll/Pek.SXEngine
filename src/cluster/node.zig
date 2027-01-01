@@ -1966,7 +1966,14 @@ pub const Node = struct {
                 engine_mod.encodeInsertBatch(self.gpa, &bytes, table, pts.items) catch |e| {
                     return std.fmt.allocPrint(self.gpa, "ERR 编码批量写入失败：{s}（{d} 行）", .{ @errorName(e), pts.items.len });
                 };
-                return self.proposeAndWait(g, bytes.items, 30000);
+                // 第43轮：时间戳等步长 → op_insert_batch_step（载荷减半）；只在 strict 下做（见 onIngestFrame）
+                var packed_buf: std.ArrayList(u8) = .empty;
+                defer packed_buf.deinit(self.gpa);
+                const is_packed = if (self.wal_sync == .strict)
+                    engine_mod.compactBatchCommand(self.gpa, &packed_buf, bytes.items) catch false
+                else
+                    false;
+                return self.proposeAndWait(g, if (is_packed) packed_buf.items else bytes.items, 30000);
             },
         }
     }
@@ -1978,7 +1985,8 @@ pub const Node = struct {
     fn onIngestFrame(self: *Node, data: []const u8) ![]u8 {
         if (data.len < 3) return self.simpleReply("ERR ingest 帧太短（缺命令头）");
         const op = data[0];
-        if (op != 1 and op != 2) return std.fmt.allocPrint(self.gpa, "ERR ingest 未知命令 op={d}", .{op});
+        if (op != engine_mod.op_insert and op != engine_mod.op_insert_batch and op != engine_mod.op_insert_batch_step)
+            return std.fmt.allocPrint(self.gpa, "ERR ingest 未知命令 op={d}", .{op});
         const nl = std.mem.readInt(u16, data[1..3], .little);
         if (nl == 0 or 3 + @as(usize, nl) > data.len) return self.simpleReply("ERR ingest 表名长度非法");
         const table = data[3 .. 3 + nl];
@@ -1987,7 +1995,20 @@ pub const Node = struct {
             .forward => |node_id| return self.forwardIngest(node_id, data),
             .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}（还没有 vgroup，先 CREATE_VGROUP）", .{table}),
             .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}（vgroup leader 尚未选出，稍后重试）", .{table}),
-            .local => |g| return self.proposeAndWait(g, data, 30000),
+            .local => |g| {
+                // 第43轮：载荷压缩只在 strict 下做（strict 撞盘带宽；window 是 CPU/锁瓶颈，压一遍反而慢）
+                // 等步长的 op_insert_batch → op_insert_batch_step（16B/点 → 8B/点）再进 Raft/WAL
+                if (op == engine_mod.op_insert_batch and self.wal_sync == .strict) {
+                    var compact_buf: std.ArrayList(u8) = .empty;
+                    defer compact_buf.deinit(self.gpa);
+                    const did_pack = engine_mod.compactBatchCommand(self.gpa, &compact_buf, data) catch |e| blk: {
+                        log.warn("节点 {d} 压缩批量命令失败（{d} 字节，按原命令进 Raft）：{s}", .{ self.id, data.len, @errorName(e) });
+                        break :blk false;
+                    };
+                    if (did_pack) return self.proposeAndWait(g, compact_buf.items, 30000);
+                }
+                return self.proposeAndWait(g, data, 30000);
+            },
         }
     }
 
