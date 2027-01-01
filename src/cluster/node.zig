@@ -103,11 +103,34 @@ const Route = union(enum) {
     no_leader,
 };
 
+/// 写入路径分段计时（诊断性能瓶颈用；只累加，在 stop() 打一行）
+/// 每条 proposeAndWait 记：锁内(propose+apply) / flush / durable / 等 apply；
+/// onRaftFrame 记 step 与 processLocked（apply）。
+const Prof = struct {
+    batches: std.atomic.Value(u64) = .init(0),
+    lock_ns: std.atomic.Value(u64) = .init(0),
+    flush_ns: std.atomic.Value(u64) = .init(0),
+    durable_ns: std.atomic.Value(u64) = .init(0),
+    wait_ns: std.atomic.Value(u64) = .init(0),
+    total_ns: std.atomic.Value(u64) = .init(0),
+    raft_msgs: std.atomic.Value(u64) = .init(0),
+    step_ns: std.atomic.Value(u64) = .init(0),
+    apply_ns: std.atomic.Value(u64) = .init(0),
+    send_msgs: std.atomic.Value(u64) = .init(0),
+    send_ns: std.atomic.Value(u64) = .init(0),
+};
+
+fn nowNs(io: std.Io) u64 {
+    return @intCast(std.Io.Clock.real.now(io).nanoseconds);
+}
+
 pub const Node = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     id: NodeId,
     listen: []const u8, // owned
+    /// 写入路径分段计时（诊断用）
+    prof: Prof = .{},
     data_dir: []const u8, // owned
     peers: []PeerAddr, // owned
     tick_ms: u64,
@@ -300,6 +323,37 @@ pub const Node = struct {
         }
         self.gpa.free(self.peer_streams);
         self.send_buf.deinit(self.gpa);
+
+        // 诊断：写入路径分段计时汇总（每节点一行；只在真有写入时打）
+        {
+            const nb = self.prof.batches.load(.monotonic);
+            if (nb > 0 or self.prof.raft_msgs.load(.monotonic) > 0) {
+                const nm = self.prof.raft_msgs.load(.monotonic);
+                const ns = self.prof.send_msgs.load(.monotonic);
+                const D = struct {
+                    fn avg(v: u64, n: u64) u64 {
+                        return v / (if (n == 0) 1 else n) / 1000; // µs
+                    }
+                };
+                std.debug.print(
+                    "[prof node{d}] batches={d} 平均µs: 锁内={d} flush={d} durable={d} 等apply={d} 总={d} | raft帧={d} step={d} apply={d} | send={d} 编码写帧={d}\n",
+                    .{
+                        self.id,
+                        nb,
+                        D.avg(self.prof.lock_ns.load(.monotonic), nb),
+                        D.avg(self.prof.flush_ns.load(.monotonic), nb),
+                        D.avg(self.prof.durable_ns.load(.monotonic), nb),
+                        D.avg(self.prof.wait_ns.load(.monotonic), nb),
+                        D.avg(self.prof.total_ns.load(.monotonic), nb),
+                        nm,
+                        D.avg(self.prof.step_ns.load(.monotonic), nm),
+                        D.avg(self.prof.apply_ns.load(.monotonic), nm),
+                        ns,
+                        D.avg(self.prof.send_ns.load(.monotonic), ns),
+                    },
+                );
+            }
+        }
 
         for (self.groups.items) |g| self.destroyGroup(g);
         self.groups.deinit(self.gpa);
@@ -594,7 +648,6 @@ pub const Node = struct {
         };
     }
 
-
     /// 快照 + 日志/WAL 截断（只数据组；只领导者；阈值 max(256, snapshot_index)）。
     /// 分三段：① 锁内判断 + 把状态机序列化到内存；② **锁外**写快照文件（fsync）；
     /// ③ 回锁内截断内存日志 + 重写 WAL。一轮只做一个组。
@@ -807,6 +860,7 @@ pub const Node = struct {
         std.mem.writeInt(u32, &hdr, o.group_id, .little);
         const buf = &self.send_buf;
         buf.clearRetainingCapacity();
+        const st0 = nowNs(self.io);
         try buf.appendSlice(self.gpa, &hdr);
         try types.encodeMessage(o.msg, buf, self.gpa);
         net.writeFrameOnce(self.io, stream, .raft, buf.items) catch |e| {
@@ -815,6 +869,8 @@ pub const Node = struct {
             self.peer_streams[pi] = null;
             return e;
         };
+        _ = self.prof.send_msgs.fetchAdd(1, .monotonic);
+        _ = self.prof.send_ns.fetchAdd(nowNs(self.io) - st0, .monotonic);
         // 发送成功：清掉退避
         self.peer_down_until[pi].store(0, .release);
     }
@@ -865,8 +921,14 @@ pub const Node = struct {
                 log.warn("节点 {d} 收到未知组 {d} 的 Raft 消息（from={d}），忽略", .{ self.id, group_id, msg.from });
                 return;
             };
+            const ts0 = nowNs(self.io);
             try g.raft.step(msg, nowMs(self.io));
+            const ts1 = nowNs(self.io);
             try self.processLocked(&out.list);
+            const ts2 = nowNs(self.io);
+            _ = self.prof.raft_msgs.fetchAdd(1, .monotonic);
+            _ = self.prof.step_ns.fetchAdd(ts1 - ts0, .monotonic);
+            _ = self.prof.apply_ns.fetchAdd(ts2 - ts1, .monotonic);
         }
         self.flushOutbox(&out);
         self.apply_cond.broadcast(self.io);
@@ -916,6 +978,7 @@ pub const Node = struct {
     fn proposeAndWait(self: *Node, g: *Group, bytes: []const u8, timeout_ms: u64) ![]u8 {
         var out = Outbox{ .gpa = self.gpa };
         defer out.deinit();
+        const t0 = nowNs(self.io);
 
         var idx: Index = 0;
         {
@@ -927,8 +990,10 @@ pub const Node = struct {
             };
             try self.processLocked(&out.list);
         }
+        const t1 = nowNs(self.io);
         self.flushOutbox(&out);
         self.apply_cond.broadcast(self.io);
+        const t2 = nowNs(self.io);
 
         // 组提交：一次 fsync 覆盖所有已写入 WAL 的条目（含同时进行的其他写入）
         if (self.wal_sync == .strict) {
@@ -941,6 +1006,7 @@ pub const Node = struct {
                 return std.fmt.allocPrint(self.gpa, "ERR 标记落盘失败：{s}", .{@errorName(e)});
             };
         }
+        const t3 = nowNs(self.io);
 
         const deadline = nowMs(self.io) + timeout_ms;
         while (true) {
@@ -964,6 +1030,14 @@ pub const Node = struct {
         self.mutex.lockUncancelable(self.io);
         const applied = g.raft.last_applied;
         self.mutex.unlock(self.io);
+        // 分段计时累计（诊断用；原子加，热路径只多 5 次原子操作）
+        const t4 = nowNs(self.io);
+        _ = self.prof.batches.fetchAdd(1, .monotonic);
+        _ = self.prof.lock_ns.fetchAdd(t1 - t0, .monotonic);
+        _ = self.prof.flush_ns.fetchAdd(t2 - t1, .monotonic);
+        _ = self.prof.durable_ns.fetchAdd(t3 - t2, .monotonic);
+        _ = self.prof.wait_ns.fetchAdd(t4 - t3, .monotonic);
+        _ = self.prof.total_ns.fetchAdd(t4 - t0, .monotonic);
         return std.fmt.allocPrint(self.gpa, "OK group={d} index={d} applied={d}", .{ g.id, idx, applied });
     }
 
