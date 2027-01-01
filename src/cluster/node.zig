@@ -524,7 +524,14 @@ pub const Node = struct {
         // 先建状态机；数据组若存在快照，先用快照重建状态（再让 Raft 从快照之后的位置载入 WAL）
         var app: Group.App = switch (kind) {
             .meta => .{ .meta = Meta.init(self.gpa) },
-            .data => .{ .data = Engine.init(self.gpa) },
+            .data => blk: {
+                var eng = Engine.init(self.gpa);
+                // 块（8KB）走预缺页池：后台线程提前触碰页，apply 不再为每批 98 个新块付缺页（§27 实测 ~480µs/批）
+                eng.enablePrefault() catch |e| {
+                    log.warn("节点 {d} 组 {d}：块预缺页池启动失败（回退为普通分配）：{s}", .{ self.id, id, @errorName(e) });
+                };
+                break :blk .{ .data = eng };
+            },
         };
         var app_moved = false;
         errdefer if (!app_moved) switch (app) {

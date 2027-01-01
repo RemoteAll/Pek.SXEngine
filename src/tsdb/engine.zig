@@ -13,6 +13,166 @@
 const std = @import("std");
 const log = @import("../log_tag.zig");
 
+
+/// 8KB 块（`Block`）的分配器 + 后台预缺页线程。
+/// 实测（§27 微基准 `artifacts/mb_apply2.zig`）：同一份 5 万点批次的 apply，
+/// 新页（要缺页）897µs vs 热内存 415µs —— 每批 98 个 8KB 块都在「内核给零页 + 缺页」。
+/// 这里把块从 2MB 的 slab 里切，并由后台线程提前把页触碰好放进 `ready` 环，
+/// 让 apply 线程取到的是已经缺过页的内存。
+pub const BlockArena = struct {
+    /// 每 slab 多少块（256 × 8KB = 2MB）
+    const slab_blocks: usize = 256;
+    /// ready 环容量（块数）与目标水位
+    const ready_cap: usize = 2048;
+    const ready_target: usize = 768;
+
+    parent: std.mem.Allocator,
+    spin: std.atomic.Value(u32) = .init(0),
+    slabs: std.ArrayList([]Block) = .empty,
+    cur: []Block = &.{},
+    cur_next: usize = 0,
+    ready: []*Block = &.{},
+    r_head: usize = 0,
+    r_tail: usize = 0,
+    running: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    pub fn init(parent: std.mem.Allocator) !*BlockArena {
+        const self = try parent.create(BlockArena);
+        errdefer parent.destroy(self);
+        self.* = .{ .parent = parent, .ready = try parent.alloc(*Block, ready_cap) };
+        return self;
+    }
+
+    pub fn deinit(self: *BlockArena) void {
+        self.running.store(false, .release);
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+        for (self.slabs.items) |s| self.parent.free(s);
+        self.slabs.deinit(self.parent);
+        self.parent.free(self.ready);
+        self.parent.destroy(self);
+    }
+
+    pub fn startPrefault(self: *BlockArena) void {
+        if (self.running.swap(true, .acq_rel)) return;
+        self.thread = std.Thread.spawn(.{}, prefaultMain, .{self}) catch |e| {
+            self.running.store(false, .release);
+            log.warn("块预缺页线程启动失败（回退为同步分配）：{s}", .{@errorName(e)});
+            return;
+        };
+    }
+
+    fn lock(self: *BlockArena) void {
+        var spins: usize = 0;
+        while (self.spin.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            spins += 1;
+            if (spins % 128 == 0) std.Thread.yield() catch {};
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *BlockArena) void {
+        self.spin.store(0, .release);
+    }
+
+    /// 取一个 8KB 块：优先取预缺页好的，没有就从当前 slab 切（不够就分配新 slab）
+    fn allocBlock(self: *BlockArena) !*Block {
+        self.lock();
+        defer self.unlock();
+        if (self.r_head != self.r_tail) {
+            const b = self.ready[self.r_head % self.ready.len];
+            self.r_head += 1;
+            return b;
+        }
+        if (self.cur_next >= self.cur.len) {
+            const slab = try self.parent.alloc(Block, slab_blocks);
+            try self.slabs.append(self.parent, slab);
+            self.cur = slab;
+            self.cur_next = 0;
+        }
+        const b = &self.cur[self.cur_next];
+        self.cur_next += 1;
+        b.* = .{};
+        return b;
+    }
+
+    fn prefaultMain(self: *BlockArena) void {
+        while (self.running.load(.acquire)) {
+            self.lock();
+            const have = self.r_tail - self.r_head;
+            self.unlock();
+            if (have >= ready_target) {
+                std.Thread.yield() catch {};
+                continue;
+            }
+            const slab = self.parent.alloc(Block, slab_blocks) catch {
+                std.Thread.yield() catch {};
+                continue;
+            };
+            // 触碰整块：缺页就发生在这里（apply 线程之外）
+            @memset(std.mem.sliceAsBytes(slab), 0);
+            self.lock();
+            self.slabs.append(self.parent, slab) catch {
+                self.unlock();
+                self.parent.free(slab);
+                continue;
+            };
+            for (slab) |*b| {
+                if (self.r_tail - self.r_head >= self.ready.len) break;
+                self.ready[self.r_tail % self.ready.len] = b;
+                self.r_tail += 1;
+            }
+            self.unlock();
+        }
+    }
+
+    pub fn allocator(self: *BlockArena) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = allocImpl,
+                .resize = resizeImpl,
+                .remap = remapImpl,
+                .free = freeImpl,
+            },
+        };
+    }
+
+    fn allocImpl(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *BlockArena = @ptrCast(@alignCast(ctx));
+        if (len == @sizeOf(Block) and alignment.toByteUnits() <= @alignOf(Block)) {
+            const b = self.allocBlock() catch return null;
+            return @ptrCast(b);
+        }
+        return self.parent.rawAlloc(len, alignment, ra);
+    }
+
+    fn freeImpl(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *BlockArena = @ptrCast(@alignCast(ctx));
+        // 8KB 块整 slab 在 deinit 时释放；其它尺寸（BlockChunk 等）透传父分配器
+        if (buf.len == @sizeOf(Block) and alignment.toByteUnits() <= @alignOf(Block)) return;
+        self.parent.rawFree(buf, alignment, ra);
+    }
+
+    fn resizeImpl(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *BlockArena = @ptrCast(@alignCast(ctx));
+        if (buf.len == @sizeOf(Block) and alignment.toByteUnits() <= @alignOf(Block)) return new_len == buf.len;
+        return self.parent.rawResize(buf, alignment, new_len, ra);
+    }
+
+    fn remapImpl(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *BlockArena = @ptrCast(@alignCast(ctx));
+        if (memory.len == @sizeOf(Block) and alignment.toByteUnits() <= @alignOf(Block)) {
+            if (new_len == memory.len) return memory.ptr;
+            return null;
+        }
+        return self.parent.rawRemap(memory, alignment, new_len, ra);
+    }
+};
+
 fn nowNsEngine() u64 {
     var q: i64 = 0;
     _ = std.os.windows.ntdll.RtlQueryPerformanceCounter(&q);
@@ -162,12 +322,15 @@ pub const Table = struct {
     n_blocks: usize = 0,
     row_count: usize = 0,
 
-    fn deinitTable(self: *Table, gpa: std.mem.Allocator) void {
+    fn deinitTable(self: *Table, gpa: std.mem.Allocator, block_gpa: std.mem.Allocator) void {
+        // ★ 块与 BlockChunk 都是 8200 字节、都由 block_gpa 分配（开预缺页池后走 arena，
+        //   两者的 destroy 都是 no-op，整 slab 在 Engine.deinit → BlockArena.deinit 释放）；
+        //   name 是 Engine 用 self.gpa 分配的，仍用 gpa 释放。
         for (self.chunks.items) |c| {
-            for (c.refs[0..c.len]) |r| gpa.destroy(r.b);
-            gpa.destroy(c);
+            for (c.refs[0..c.len]) |r| block_gpa.destroy(r.b);
+            block_gpa.destroy(c);
         }
-        self.chunks.deinit(gpa);
+        self.chunks.deinit(block_gpa);
         gpa.free(self.name);
     }
 
@@ -461,8 +624,23 @@ pub const Engine = struct {
     prof_tail: u64 = 0,
     prof_mid: u64 = 0,
 
+    /// 块（8KB Block）专用分配器：默认 = gpa；`enablePrefault()` 后指向 BlockArena
+    block_gpa: std.mem.Allocator,
+    /// 预缺页 arena（只有 enablePrefault 后才非 null；deinit 时负责释放与停线程）
+    arena: ?*BlockArena = null,
+
     pub fn init(gpa: std.mem.Allocator) Engine {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .block_gpa = gpa };
+    }
+
+    /// 打开「块预缺页池」：后台线程提前触碰 8KB 块的页（实测缺页 ~480µs/批，§27）。
+    /// 失败只 warn（回退为普通分配），不影响写入正确性。
+    pub fn enablePrefault(self: *Engine) !void {
+        if (self.arena != null) return;
+        const ar = try BlockArena.init(self.gpa);
+        ar.startPrefault();
+        self.arena = ar;
+        self.block_gpa = ar.allocator();
     }
 
     pub fn deinit(self: *Engine) void {
@@ -478,12 +656,17 @@ pub const Engine = struct {
             });
         }
         for (self.order.items) |t| {
-            t.deinitTable(self.gpa);
+            t.deinitTable(self.gpa, self.block_gpa);
             self.gpa.destroy(t);
         }
         self.order.deinit(self.gpa);
         self.tables.deinit(self.gpa);
         self.scratch.deinit(self.gpa);
+        if (self.arena) |ar| {
+            ar.deinit();
+            self.arena = null;
+            self.block_gpa = self.gpa;
+        }
     }
 
     pub fn tableCount(self: *const Engine) usize {
@@ -524,7 +707,7 @@ pub const Engine = struct {
                 const value: f64 = @bitCast(std.mem.readInt(u64, data[3 + nl + 8 ..][0..8], .little));
                 if (!std.math.isFinite(value)) return error.BadValue;
                 const t = try self.findOrCreateTable(name);
-                try t.insertPoint(self.gpa, .{ .ts = ts, .value = value });
+                try t.insertPoint(self.block_gpa, .{ .ts = ts, .value = value });
             },
             op_insert_batch => {
                 if (data.len < 7) return error.Truncated;
@@ -559,9 +742,9 @@ pub const Engine = struct {
                 const at_tail = if (t.maxTs()) |m| pts[0].ts >= m else true;
                 if (ascending) {
                     // 整批接在表尾：块内直接 memcpy
-                    if (at_tail) try t.appendAscending(self.gpa, pts) else try t.insertAscendingMid(self.gpa, pts);
+                    if (at_tail) try t.appendAscending(self.block_gpa, pts) else try t.insertAscendingMid(self.block_gpa, pts);
                 } else {
-                    for (pts) |p| try t.insertPoint(self.gpa, p);
+                    for (pts) |p| try t.insertPoint(self.block_gpa, p);
                 }
                 const te2 = nowNsEngine();
                 self.prof_decode_ns += te1 - te0;
@@ -863,6 +1046,41 @@ test "引擎：升序批次落在表中间（多连接写同表）——整块�
     try std.testing.expectEqual(@as(usize, 16_000), got.items.len);
     var i: usize = 0;
     while (i < 16_000) : (i += 1) try std.testing.expectEqual(@as(i64, @intCast(i)), got.items[i].ts);
+}
+
+test "引擎：块预缺页池（BlockArena）写入正确且 deinit 不泄漏" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enablePrefault();
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+
+    // 12 批 × 4000 点，落地顺序打乱 → 中间插入 + 拆块（走 block_gpa → BlockArena）
+    const order = [_]usize{ 6, 2, 9, 0, 8, 4, 11, 1, 10, 5, 3, 7 };
+    for (order) |b| {
+        pts.clearRetainingCapacity();
+        var j: usize = 0;
+        while (j < 4000) : (j += 1) {
+            const ts: i64 = @intCast(b * 4000 + j);
+            try pts.append(gpa, .{ .ts = ts, .value = @floatFromInt(ts) });
+        }
+        buf.clearRetainingCapacity();
+        try encodeInsertBatch(gpa, &buf, "pf", pts.items);
+        try eng.applyCommand(buf.items);
+    }
+    const t = eng.getTable("pf").?;
+    try std.testing.expectEqual(@as(usize, 12 * 4000), t.rowCount());
+
+    var got: std.ArrayList(Point) = .empty;
+    defer got.deinit(gpa);
+    _ = (try eng.appendRange("pf", 0, 48_000 - 1, 50_000, &got)).?;
+    try std.testing.expectEqual(@as(usize, 48_000), got.items.len);
+    var i: usize = 0;
+    while (i < 48_000) : (i += 1) try std.testing.expectEqual(@as(i64, @intCast(i)), got.items[i].ts);
 }
 
 test "引擎：快照序列化与回放（writeSnapshot → applyCommand 重建同一张表）" {
