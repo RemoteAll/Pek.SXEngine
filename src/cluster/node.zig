@@ -2125,9 +2125,10 @@ pub const Node = struct {
     fn handleAgg(self: *Node, line: []const u8) ![]u8 {
         var it = std.mem.tokenizeAny(u8, line, " \t");
         _ = it.next(); // AGG
-        const table = it.next() orelse return self.simpleReply("ERR 用法：AGG <table> <since_ts> <until_ts>");
-        const since_text = it.next() orelse return self.simpleReply("ERR 用法：AGG <table> <since_ts> <until_ts>");
-        const until_text = it.next() orelse return self.simpleReply("ERR 用法：AGG <table> <since_ts> <until_ts>");
+        const table = it.next() orelse return self.simpleReply("ERR 用法：AGG <table> <since_ts> <until_ts> [window_ms]");
+        const since_text = it.next() orelse return self.simpleReply("ERR 用法：AGG <table> <since_ts> <until_ts> [window_ms]");
+        const until_text = it.next() orelse return self.simpleReply("ERR 用法：AGG <table> <since_ts> <until_ts> [window_ms]");
+        const window_text = it.next(); // 第47轮：可选窗口（INTERVAL 聚合）
         const since = std.fmt.parseInt(i64, since_text, 10) catch |e| {
             return std.fmt.allocPrint(self.gpa, "ERR 解析 since_ts 失败：{s}（{s}）", .{ since_text, @errorName(e) });
         };
@@ -2146,6 +2147,30 @@ pub const Node = struct {
                     .data => |*e| e,
                     else => return self.simpleReply("ERR 目标组不是数据组"),
                 };
+                if (window_text) |wt| {
+                    // 第47轮（INTERVAL）：按窗口分桶聚合，逐桶一行输出
+                    const window = std.fmt.parseInt(i64, wt, 10) catch |e| {
+                        return std.fmt.allocPrint(self.gpa, "ERR 解析 window_ms 失败：{s}（{s}）", .{ wt, @errorName(e) });
+                    };
+                    if (window <= 0) return self.simpleReply("ERR window_ms 必须大于 0");
+                    var buckets: std.ArrayList(engine_mod.Bucket) = .empty;
+                    defer buckets.deinit(self.gpa);
+                    const res = eng.aggregateWindowed(table, since, until, window, &buckets) catch |e| {
+                        return std.fmt.allocPrint(self.gpa, "ERR 时间窗聚合失败 table={s} window={d}：{s}", .{ table, window, @errorName(e) });
+                    };
+                    if (res == null) {
+                        return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{table});
+                    }
+                    var aw: std.Io.Writer.Allocating = .init(self.gpa);
+                    errdefer aw.deinit();
+                    try aw.writer.print("OK table={s} window={d} buckets={d}", .{ table, window, buckets.items.len });
+                    for (buckets.items) |bk| {
+                        try aw.writer.print("\nstart={d} count={d} sum={d} avg={d} min={d} max={d} first_ts={d} last_ts={d}", .{
+                            bk.start_ts, bk.agg.count, bk.agg.sum, bk.agg.avg, bk.agg.min, bk.agg.max, bk.agg.first_ts, bk.agg.last_ts,
+                        });
+                    }
+                    return aw.toOwnedSlice();
+                }
                 const agg = eng.aggregate(table, since, until) orelse {
                     return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{table});
                 };

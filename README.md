@@ -45,6 +45,7 @@ powershell -ExecutionPolicy Bypass -File tools\regression.ps1   # 一键回归
 ```powershell
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 INSERT sensor_1 100 1.5
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 AGG sensor_1 0 1000          # count/sum/avg/min/max/first_ts/last_ts
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 AGG sensor_1 0 1000 200      # INTERVAL：按 200ms 窗口分桶聚合（逐桶一行）
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 QUERY sensor_1 0 1000 10      # 区间取点（limit 条）
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 SHOW_TABLES 1
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 DROP_BEFORE sensor_1 250      # TTL / 保留期：删掉 ts < cutoff 的点（经 Raft 复制）

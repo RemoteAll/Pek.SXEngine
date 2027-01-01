@@ -872,6 +872,12 @@ pub const Aggregate = struct {
     last_ts: i64 = 0,
 };
 
+/// 第47轮（时间窗聚合 / INTERVAL）：一个桶（窗口）的聚合结果
+pub const Bucket = struct {
+    start_ts: i64 = 0,
+    agg: Aggregate = .{},
+};
+
 fn lowerBound(rows: []const Point, ts: i64) usize {
     var lo: usize = 0;
     var hi: usize = rows.len;
@@ -1201,6 +1207,58 @@ pub const Engine = struct {
         }
         if (agg.count > 0) agg.avg = agg.sum / @as(f64, @floatFromInt(agg.count));
         return agg;
+    }
+
+    /// 第47轮（时间窗聚合 / INTERVAL）：把 `[since, until]` 按 `window_ms` 分桶，
+    /// 向 `out` 追写每个**非空**桶的聚合（按桶起始时间升序）。
+    /// 返回 null = 表不存在；`window_ms <= 0` 返回 `error.BadWindow`。
+    /// 桶起点 = `since + floor((ts - since) / window_ms) * window_ms`（与 TDengine INTERVAL 对齐）。
+    pub fn aggregateWindowed(
+        self: *const Engine,
+        table: []const u8,
+        since: i64,
+        until: i64,
+        window_ms: i64,
+        out: *std.ArrayList(Bucket),
+    ) !?void {
+        if (window_ms <= 0) return error.BadWindow;
+        const t = self.tables.get(table) orelse return null;
+        if (t.n_blocks == 0) return {};
+        const start_bi = t.firstBlockWithMaxAtLeast(since);
+        var it = t.iterFrom(start_bi);
+        while (it.next()) |b| {
+            if (b.len == 0) continue;
+            if (b.firstTs() > until) break;
+            const rows = b.slice();
+            const s = lowerBound(rows, since);
+            const e = upperBound(rows, until);
+            if (s >= e) continue;
+            for (rows[s..e]) |p| {
+                const rel: i128 = @as(i128, p.ts) - @as(i128, since);
+                const idx = @divFloor(rel, @as(i128, window_ms));
+                const bs128: i128 = @as(i128, since) + idx * @as(i128, window_ms);
+                const bs = std.math.cast(i64, bs128) orelse continue;
+                if (out.items.len == 0 or out.items[out.items.len - 1].start_ts != bs) {
+                    try out.append(self.gpa, .{ .start_ts = bs, .agg = .{
+                        .count = 0,
+                        .min = p.value,
+                        .max = p.value,
+                        .first_ts = p.ts,
+                        .last_ts = p.ts,
+                    } });
+                }
+                const bk = &out.items[out.items.len - 1];
+                if (p.value < bk.agg.min) bk.agg.min = p.value;
+                if (p.value > bk.agg.max) bk.agg.max = p.value;
+                bk.agg.sum += p.value;
+                bk.agg.count += 1;
+                bk.agg.last_ts = p.ts;
+            }
+        }
+        for (out.items) |*bk| {
+            if (bk.agg.count > 0) bk.agg.avg = bk.agg.sum / @as(f64, @floatFromInt(bk.agg.count));
+        }
+        return {};
     }
 
     /// 快照序列化：每块编一条 insert_batch 命令（前面带 u32 长度），恢复时喂回 applyCommand 即可
@@ -1824,4 +1882,93 @@ test "TTL：op_drop_before / op_drop_table 命令可被 apply；坏长度被拒"
     try std.testing.expectError(error.Truncated, eng.applyCommand(drop_all.items[0..2]));
     // 表不存在时删表是空操作（不报错），保证重放幂等
     try eng.applyCommand(drop_all.items);
+}
+
+test "时间窗聚合（INTERVAL）：按 window 分桶，每桶 count/sum/avg/min/max/first_ts/last_ts 正确" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+
+    // 10 个点：ts = 1000,2000,...,10000，value = 1..10
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..10) |i| {
+        try pts.append(gpa, .{ .ts = @intCast((i + 1) * 1000), .value = @floatFromInt(i + 1) });
+    }
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "win_t", pts.items);
+    try eng.applyCommand(cmd.items);
+
+    var out: std.ArrayList(Bucket) = .empty;
+    defer out.deinit(gpa);
+    // window = 2500：桶 [0,2500) [2500,5000) [5000,7500) [7500,10000) [10000,12500)
+    try std.testing.expect((try eng.aggregateWindowed("win_t", 0, 20000, 2500, &out)) != null);
+    try std.testing.expectEqual(@as(usize, 5), out.items.len);
+    try std.testing.expectEqual(@as(i64, 0), out.items[0].start_ts);
+    try std.testing.expectEqual(@as(usize, 2), out.items[0].agg.count);
+    try std.testing.expectEqual(@as(f64, 3.0), out.items[0].agg.sum);
+    try std.testing.expectEqual(@as(f64, 1.5), out.items[0].agg.avg);
+    try std.testing.expectEqual(@as(f64, 1.0), out.items[0].agg.min);
+    try std.testing.expectEqual(@as(f64, 2.0), out.items[0].agg.max);
+    try std.testing.expectEqual(@as(i64, 1000), out.items[0].agg.first_ts);
+    try std.testing.expectEqual(@as(i64, 2000), out.items[0].agg.last_ts);
+    // 第 3 桶 start=5000：ts 5000,6000,7000 → value 5,6,7（7000/2500=2.8 → 仍属桶 5000）
+    try std.testing.expectEqual(@as(i64, 5000), out.items[2].start_ts);
+    try std.testing.expectEqual(@as(usize, 3), out.items[2].agg.count);
+    try std.testing.expectEqual(@as(f64, 18.0), out.items[2].agg.sum);
+    try std.testing.expectEqual(@as(i64, 5000), out.items[2].agg.first_ts);
+    try std.testing.expectEqual(@as(i64, 7000), out.items[2].agg.last_ts);
+    // 第 4 桶 start=7500：ts 8000,9000 → value 8,9
+    try std.testing.expectEqual(@as(i64, 7500), out.items[3].start_ts);
+    try std.testing.expectEqual(@as(usize, 2), out.items[3].agg.count);
+    try std.testing.expectEqual(@as(f64, 17.0), out.items[3].agg.sum);
+    try std.testing.expectEqual(@as(i64, 8000), out.items[3].agg.first_ts);
+    try std.testing.expectEqual(@as(i64, 9000), out.items[3].agg.last_ts);
+    // 最后一桶 start=10000：ts 10000 → value 10
+    try std.testing.expectEqual(@as(i64, 10000), out.items[4].start_ts);
+    try std.testing.expectEqual(@as(usize, 1), out.items[4].agg.count);
+    try std.testing.expectEqual(@as(f64, 10.0), out.items[4].agg.avg);
+
+    // 区间过滤：只看 [2500, 5000] → 桶 2500 装 ts 3000,4000（5000 落在桶 5000）
+    out.clearRetainingCapacity();
+    try std.testing.expect((try eng.aggregateWindowed("win_t", 2500, 5000, 2500, &out)) != null);
+    try std.testing.expectEqual(@as(usize, 2), out.items.len);
+    try std.testing.expectEqual(@as(i64, 2500), out.items[0].start_ts);
+    try std.testing.expectEqual(@as(usize, 2), out.items[0].agg.count); // ts 3000,4000
+    try std.testing.expectEqual(@as(f64, 7.0), out.items[0].agg.sum);
+    try std.testing.expectEqual(@as(i64, 5000), out.items[1].start_ts);
+    try std.testing.expectEqual(@as(f64, 5.0), out.items[1].agg.sum);
+}
+
+test "时间窗聚合：window 覆盖全区间 == 普通聚合；window<=0 报错；表不存在返回 null" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..50) |i| {
+        try pts.append(gpa, .{ .ts = 1000 + @as(i64, @intCast(i)) * 10, .value = @floatFromInt(i % 7) });
+    }
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "win_eq", pts.items);
+    try eng.applyCommand(cmd.items);
+
+    var out: std.ArrayList(Bucket) = .empty;
+    defer out.deinit(gpa);
+    try std.testing.expect((try eng.aggregateWindowed("win_eq", 0, 1_000_000, 1_000_000, &out)) != null);
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    const agg = eng.aggregate("win_eq", 0, 1_000_000).?;
+    try std.testing.expectEqual(agg.count, out.items[0].agg.count);
+    try std.testing.expectEqual(agg.sum, out.items[0].agg.sum);
+    try std.testing.expectEqual(agg.min, out.items[0].agg.min);
+    try std.testing.expectEqual(agg.max, out.items[0].agg.max);
+    try std.testing.expectEqual(agg.first_ts, out.items[0].agg.first_ts);
+    try std.testing.expectEqual(agg.last_ts, out.items[0].agg.last_ts);
+
+    try std.testing.expectError(error.BadWindow, eng.aggregateWindowed("win_eq", 0, 100, 0, &out));
+    try std.testing.expectError(error.BadWindow, eng.aggregateWindowed("win_eq", 0, 100, -5, &out));
+    try std.testing.expect((try eng.aggregateWindowed("no_such_tbl", 0, 100, 10, &out)) == null);
 }

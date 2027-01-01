@@ -71,7 +71,7 @@ fn printUsage() !void {
         \\
         \\ctl 命令（数据，自动路由到 vgroup leader，任意节点都可发）：
         \\  INSERT <table> <ts_ms> <value>
-        \\  AGG <table> <since_ts> <until_ts>
+        \\  AGG <table> <since_ts> <until_ts> [window_ms]   （给 window_ms 就是按窗口分桶的 INTERVAL 聚合）
         \\  QUERY <table> <since_ts> <until_ts> [limit]
         \\  SHOW_TABLES <group_id>
         \\  DROP_BEFORE <table> <cutoff_ts>      （TTL / 保留期：删 ts < cutoff，经 Raft 复制）

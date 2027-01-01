@@ -312,7 +312,15 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
         defer gpa.free(reply);
         try std.testing.expect(std.mem.indexOf(u8, reply, "OK n=3") != null);
     }
-    std.debug.print("集成测试：INSERT ×3（经非 leader 转发）+ AGG/QUERY 3 节点一致\n", .{});
+    // 第47轮（INTERVAL）：窗口聚合 —— window=200 → 桶 0（ts=100）与桶 200（ts=200,300）
+    {
+        const reply = try ctl(io, addrs[0], "AGG sensor_1 0 1000 200");
+        defer gpa.free(reply);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "buckets=2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "start=0 count=1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "start=200 count=2") != null);
+    }
+    std.debug.print("集成测试：INSERT ×3（经非 leader 转发）+ AGG/QUERY/窗口聚合 3 节点一致\n", .{});
 
     // 第45轮（TTL / 保留期）：DROP_BEFORE 删掉 ts < cutoff 的点（经 Raft 复制），随后写回保持后续 rows=4 口径
     {

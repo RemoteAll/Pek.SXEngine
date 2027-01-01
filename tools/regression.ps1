@@ -12,7 +12,7 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 # 测试数量门槛（只能抬高；降门槛必须在 docs\决策记录.md 写明依据）
-$MinUnitTests = 50
+$MinUnitTests = 52
 $MinIntegrationTests = 3
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
