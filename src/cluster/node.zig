@@ -58,6 +58,8 @@ pub const Config = struct {
     ttl_ms: u64 = 0,
     /// 自动 TTL 的巡检间隔（ms，默认 1000）
     ttl_check_ms: u64 = 1000,
+    /// 第48轮：自动 TTL 按分区对齐（> 0 时 cutoff 向下对齐到分区起点，只删整分区；0 = 逐点口径）
+    ttl_partition_ms: u64 = 0,
 };
 
 /// WAL 落盘模式。
@@ -198,6 +200,7 @@ pub const Node = struct {
     /// 第46轮（自动 TTL）：> 0 时 leader 周期对组内表提议 `op_drop_before(now - ttl_ms)`
     ttl_ms: u64 = 0,
     ttl_check_ms: u64 = 1000,
+    ttl_partition_ms: u64 = 0,
     ttl_thread: ?std.Thread = null,
     /// 第39轮 NodeWal：节点级共享 WAL 宿主（`<data_dir>/nodewal/node.wal`）——
     /// 本节点所有组的 WAL 都写进这一个文件（记录里带 gid），**一次 fsync 覆盖所有组**。
@@ -298,6 +301,7 @@ pub const Node = struct {
             .compact_min_entries = if (cfg.compact_min_entries == 0) 8192 else cfg.compact_min_entries,
             .ttl_ms = cfg.ttl_ms,
             .ttl_check_ms = if (cfg.ttl_check_ms == 0) 1000 else cfg.ttl_check_ms,
+            .ttl_partition_ms = cfg.ttl_partition_ms,
             .groups = .empty,
             .listener = listener,
             .bind_addr = listenAddr(&listener, bind_addr),
@@ -1739,7 +1743,11 @@ pub const Node = struct {
     fn autoTtlPass(self: *Node) void {
         if (self.ttl_ms == 0) return;
         const now_ms: i64 = @intCast(nowMs(self.io));
-        const cutoff: i64 = now_ms - @as(i64, @intCast(self.ttl_ms));
+        var cutoff: i64 = now_ms - @as(i64, @intCast(self.ttl_ms));
+        // 第48轮：开了分区对齐就只删整分区（cutoff 向下对齐到分区起点）
+        if (self.ttl_partition_ms > 0) {
+            cutoff = engine_mod.Engine.alignPartitionCutoff(@intCast(self.ttl_partition_ms), cutoff);
+        }
 
         // 锁内只收集候选（表名复制一份），提案在锁外（proposeAndWait 自己加锁）
         var todo: std.ArrayList(TtlJob) = .empty;
@@ -1803,6 +1811,8 @@ pub const Node = struct {
         if (std.ascii.eqlIgnoreCase(cmd, "SHOW_TABLES")) return self.handleShowTables(line);
         if (std.ascii.eqlIgnoreCase(cmd, "DROP_BEFORE")) return self.handleDropBefore(line);
         if (std.ascii.eqlIgnoreCase(cmd, "DROP_TABLE")) return self.handleDropTable(line);
+        if (std.ascii.eqlIgnoreCase(cmd, "SHOW_PARTITIONS")) return self.handleShowPartitions(line);
+        if (std.ascii.eqlIgnoreCase(cmd, "DROP_PART_BEFORE")) return self.handleDropPartBefore(line);
 
         var aw: std.Io.Writer.Allocating = .init(self.gpa);
         errdefer aw.deinit();
@@ -1933,7 +1943,7 @@ pub const Node = struct {
             try self.proposeMetaCommand(&aw, .{ .create_vgroup = .{ .id = id, .replicas = replicas.items } });
         } else {
             try aw.writer.print(
-                "ERR 未知命令 {s}（可用：PING / STATUS / GROUPS / SHOW_NODES / SHOW_VGROUPS / ADD_NODE / SET_NODE_STATUS / CREATE_VGROUP / INSERT / AGG / QUERY / SHOW_TABLES / DROP_BEFORE / DROP_TABLE）",
+                "ERR 未知命令 {s}（可用：PING / STATUS / GROUPS / SHOW_NODES / SHOW_VGROUPS / ADD_NODE / SET_NODE_STATUS / CREATE_VGROUP / INSERT / AGG / QUERY / SHOW_TABLES / DROP_BEFORE / DROP_TABLE / SHOW_PARTITIONS / DROP_PART_BEFORE）",
                 .{cmd},
             );
         }
@@ -2225,6 +2235,79 @@ pub const Node = struct {
                 try aw.writer.print("OK n={d}", .{added});
                 for (got.items) |p| try aw.writer.print("\n{d} {d}", .{ p.ts, p.value });
                 return aw.toOwnedSlice();
+            },
+        }
+    }
+
+    /// 第48轮（时间分区）：`SHOW_PARTITIONS <table> <partition_ms>` —— 逐分区列出点数与时间范围
+    fn handleShowPartitions(self: *Node, line: []const u8) ![]u8 {
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        _ = it.next(); // SHOW_PARTITIONS
+        const table = it.next() orelse return self.simpleReply("ERR 用法：SHOW_PARTITIONS <table> <partition_ms>");
+        const pm_text = it.next() orelse return self.simpleReply("ERR 用法：SHOW_PARTITIONS <table> <partition_ms>");
+        const partition_ms = std.fmt.parseInt(i64, pm_text, 10) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析 partition_ms 失败：{s}（{s}）", .{ pm_text, @errorName(e) });
+        };
+        if (partition_ms <= 0) return self.simpleReply("ERR partition_ms 必须大于 0");
+        switch (self.routeTable(table)) {
+            .forward => |node_id| return self.forwardToNode(node_id, line),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}", .{table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table}),
+            .local => |g| {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                const eng = switch (g.app) {
+                    .data => |*e| e,
+                    else => return self.simpleReply("ERR 目标组不是数据组"),
+                };
+                var parts: std.ArrayList(engine_mod.Partition) = .empty;
+                defer parts.deinit(self.gpa);
+                const res = eng.listPartitions(table, partition_ms, &parts) catch |e| {
+                    return std.fmt.allocPrint(self.gpa, "ERR 列分区失败 table={s} partition_ms={d}：{s}", .{ table, partition_ms, @errorName(e) });
+                };
+                if (res == null) {
+                    return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{table});
+                }
+                var aw: std.Io.Writer.Allocating = .init(self.gpa);
+                errdefer aw.deinit();
+                try aw.writer.print("OK table={s} partition_ms={d} partitions={d}", .{ table, partition_ms, parts.items.len });
+                for (parts.items) |pt| {
+                    try aw.writer.print("\nstart={d} end={d} points={d} min_ts={d} max_ts={d}", .{
+                        pt.start_ts, pt.end_ts, pt.points, pt.min_ts, pt.max_ts,
+                    });
+                }
+                return aw.toOwnedSlice();
+            },
+        }
+    }
+
+    /// 第48轮（分区级 TTL）：`DROP_PART_BEFORE <table> <partition_ms> <cutoff_ts>` ——
+    /// cutoff 先对齐到分区起点，只删整个已过期分区（走 Raft）
+    fn handleDropPartBefore(self: *Node, line: []const u8) ![]u8 {
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        _ = it.next(); // DROP_PART_BEFORE
+        const table = it.next() orelse return self.simpleReply("ERR 用法：DROP_PART_BEFORE <table> <partition_ms> <cutoff_ts>");
+        const pm_text = it.next() orelse return self.simpleReply("ERR 用法：DROP_PART_BEFORE <table> <partition_ms> <cutoff_ts>");
+        const cutoff_text = it.next() orelse return self.simpleReply("ERR 用法：DROP_PART_BEFORE <table> <partition_ms> <cutoff_ts>");
+        const partition_ms = std.fmt.parseInt(i64, pm_text, 10) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析 partition_ms 失败：{s}（{s}）", .{ pm_text, @errorName(e) });
+        };
+        if (partition_ms <= 0) return self.simpleReply("ERR partition_ms 必须大于 0");
+        const cutoff = std.fmt.parseInt(i64, cutoff_text, 10) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析 cutoff_ts 失败：{s}（{s}）", .{ cutoff_text, @errorName(e) });
+        };
+        const aligned = engine_mod.Engine.alignPartitionCutoff(partition_ms, cutoff);
+        switch (self.routeTable(table)) {
+            .forward => |node_id| return self.forwardToNode(node_id, line),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}", .{table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table}),
+            .local => |g| {
+                var buf: std.ArrayList(u8) = .empty;
+                defer buf.deinit(self.gpa);
+                engine_mod.encodeDropBefore(self.gpa, &buf, table, aligned) catch |e| {
+                    return std.fmt.allocPrint(self.gpa, "ERR 编码分区删除命令失败 table={s}：{s}", .{ table, @errorName(e) });
+                };
+                return self.proposeAndWait(g, buf.items, 30000);
             },
         }
     }

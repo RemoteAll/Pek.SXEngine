@@ -50,6 +50,12 @@ powershell -ExecutionPolicy Bypass -File tools\regression.ps1   # 一键回归
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 SHOW_TABLES 1
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 DROP_BEFORE sensor_1 250      # TTL / 保留期：删掉 ts < cutoff 的点（经 Raft 复制）
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 DROP_TABLE sensor_1           # 删表（经 Raft 复制）
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 SHOW_PARTITIONS sensor_1 60000   # 时间分区视图（按 60s 分区统计）
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 DROP_PART_BEFORE sensor_1 60000 250000  # 分区级 TTL：只删整分区
+```
+
+自动 TTL（保留期）：`sxnode start ... --ttl-ms=<n>`（默认 0 = 关），`--ttl-check-ms`（巡检间隔，默认 1000ms），
+`--ttl-partition-ms=<w>`（> 0 时 cutoff 对齐分区起点，只删整分区）。
 ```
 
 写入载荷会自动压缩（`--wal-sync=strict` 档）：时间戳等步长时省掉时间戳，值列再用整数 delta / XOR varint 编码，

@@ -320,6 +320,14 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
         try std.testing.expect(std.mem.indexOf(u8, reply, "start=0 count=1") != null);
         try std.testing.expect(std.mem.indexOf(u8, reply, "start=200 count=2") != null);
     }
+    // 第48轮（时间分区视图）：partition_ms=200 → 分区 [0,200) 1 点、[200,400) 2 点
+    {
+        const reply = try ctl(io, addrs[0], "SHOW_PARTITIONS sensor_1 200");
+        defer gpa.free(reply);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "partitions=2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "points=1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "points=2") != null);
+    }
     std.debug.print("集成测试：INSERT ×3（经非 leader 转发）+ AGG/QUERY/窗口聚合 3 节点一致\n", .{});
 
     // 第45轮（TTL / 保留期）：DROP_BEFORE 删掉 ts < cutoff 的点（经 Raft 复制），随后写回保持后续 rows=4 口径

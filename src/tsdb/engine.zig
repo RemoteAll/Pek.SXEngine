@@ -878,6 +878,15 @@ pub const Bucket = struct {
     agg: Aggregate = .{},
 };
 
+/// 第48轮（时间分区）：一个时间分区的统计（只读视图，由块索引现算，不存额外结构）
+pub const Partition = struct {
+    start_ts: i64 = 0,
+    end_ts: i64 = 0, // 开区间上界 = start_ts + partition_ms
+    points: usize = 0,
+    min_ts: i64 = 0,
+    max_ts: i64 = 0,
+};
+
 fn lowerBound(rows: []const Point, ts: i64) usize {
     var lo: usize = 0;
     var hi: usize = rows.len;
@@ -1259,6 +1268,66 @@ pub const Engine = struct {
             if (bk.agg.count > 0) bk.agg.avg = bk.agg.sum / @as(f64, @floatFromInt(bk.agg.count));
         }
         return {};
+    }
+
+    /// 第48轮（时间分区）：把 cutoff 对齐到**分区起点**（向下取整）。
+    /// 分区 k = `[k*w, (k+1)*w)`；对齐后 `dropBefore` 就只会删整分区（TDengine KEEP 语义）。
+    pub fn alignPartitionCutoff(partition_ms: i64, cutoff: i64) i64 {
+        if (partition_ms <= 0) return cutoff;
+        const k = @divFloor(@as(i128, cutoff), @as(i128, partition_ms));
+        return std.math.cast(i64, k * @as(i128, partition_ms)) orelse cutoff;
+    }
+
+    fn addPartitionStat(out: *std.ArrayList(Partition), gpa: std.mem.Allocator, start: i64, partition_ms: i64, n: usize, mn: i64, mx: i64) !void {
+        if (out.items.len > 0 and out.items[out.items.len - 1].start_ts == start) {
+            const bk = &out.items[out.items.len - 1];
+            bk.points += n;
+            if (mn < bk.min_ts) bk.min_ts = mn;
+            if (mx > bk.max_ts) bk.max_ts = mx;
+            return;
+        }
+        try out.append(gpa, .{
+            .start_ts = start,
+            .end_ts = start + partition_ms,
+            .points = n,
+            .min_ts = mn,
+            .max_ts = mx,
+        });
+    }
+
+    /// 第48轮（时间分区）：列出表内每个分区的统计（按 start_ts 升序）。
+    /// 返回 null = 表不存在；`partition_ms <= 0` → `error.BadPartition`。
+    /// 分区 k = `[k*w, (k+1)*w)`（按 ts 向下取整归桶，支持负 ts）。
+    pub fn listPartitions(self: *const Engine, table: []const u8, partition_ms: i64, out: *std.ArrayList(Partition)) !?void {
+        if (partition_ms <= 0) return error.BadPartition;
+        const t = self.tables.get(table) orelse return null;
+        var it = t.iterFrom(0);
+        while (it.next()) |b| {
+            if (b.len == 0) continue;
+            const rows = b.slice();
+            const p0 = rows[0].ts;
+            const p1 = rows[rows.len - 1].ts;
+            const k0 = @divFloor(@as(i128, p0), @as(i128, partition_ms));
+            const k1 = @divFloor(@as(i128, p1), @as(i128, partition_ms));
+            if (k0 == k1) {
+                const start = std.math.cast(i64, k0 * @as(i128, partition_ms)) orelse continue;
+                try addPartitionStat(out, self.gpa, start, partition_ms, rows.len, p0, p1);
+            } else {
+                // 块跟分区边界相交：逐点归属（点已升序 → 分区单调递增）
+                for (rows) |p| {
+                    const k = @divFloor(@as(i128, p.ts), @as(i128, partition_ms));
+                    const start = std.math.cast(i64, k * @as(i128, partition_ms)) orelse continue;
+                    try addPartitionStat(out, self.gpa, start, partition_ms, 1, p.ts, p.ts);
+                }
+            }
+        }
+        return {};
+    }
+
+    /// 第48轮（分区级 TTL）：只删**整个已过期分区**（cutoff 先对齐到分区起点），
+    /// 返回删掉的点数；表不存在返回 null。
+    pub fn dropPartitionsBefore(self: *Engine, table: []const u8, partition_ms: i64, cutoff: i64) ?usize {
+        return self.dropBefore(table, alignPartitionCutoff(partition_ms, cutoff));
     }
 
     /// 快照序列化：每块编一条 insert_batch 命令（前面带 u32 长度），恢复时喂回 applyCommand 即可
@@ -1971,4 +2040,81 @@ test "时间窗聚合：window 覆盖全区间 == 普通聚合；window<=0 报�
     try std.testing.expectError(error.BadWindow, eng.aggregateWindowed("win_eq", 0, 100, 0, &out));
     try std.testing.expectError(error.BadWindow, eng.aggregateWindowed("win_eq", 0, 100, -5, &out));
     try std.testing.expect((try eng.aggregateWindowed("no_such_tbl", 0, 100, 10, &out)) == null);
+}
+
+test "时间分区视图：listPartitions 按 partition_ms 归桶（含跨分区边界的块）" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+
+    // 900 个点：ts = 0..899（partition_ms=400 → 分区 [0,400) 400 点、[400,800) 400 点、[800,1200) 100 点）
+    // 900 点 > block_cap(512)，必然有块跨分区边界
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..900) |i| {
+        try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i % 13) });
+    }
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "part_t", pts.items);
+    try eng.applyCommand(cmd.items);
+
+    var parts: std.ArrayList(Partition) = .empty;
+    defer parts.deinit(gpa);
+    try std.testing.expect((try eng.listPartitions("part_t", 400, &parts)) != null);
+    try std.testing.expectEqual(@as(usize, 3), parts.items.len);
+    try std.testing.expectEqual(@as(i64, 0), parts.items[0].start_ts);
+    try std.testing.expectEqual(@as(i64, 400), parts.items[0].end_ts);
+    try std.testing.expectEqual(@as(usize, 400), parts.items[0].points);
+    try std.testing.expectEqual(@as(i64, 0), parts.items[0].min_ts);
+    try std.testing.expectEqual(@as(i64, 399), parts.items[0].max_ts);
+    try std.testing.expectEqual(@as(i64, 400), parts.items[1].start_ts);
+    try std.testing.expectEqual(@as(usize, 400), parts.items[1].points);
+    try std.testing.expectEqual(@as(i64, 400), parts.items[1].min_ts);
+    try std.testing.expectEqual(@as(i64, 799), parts.items[1].max_ts);
+    try std.testing.expectEqual(@as(i64, 800), parts.items[2].start_ts);
+    try std.testing.expectEqual(@as(i64, 1200), parts.items[2].end_ts);
+    try std.testing.expectEqual(@as(usize, 100), parts.items[2].points);
+    try std.testing.expectEqual(@as(i64, 800), parts.items[2].min_ts);
+    try std.testing.expectEqual(@as(i64, 899), parts.items[2].max_ts);
+
+    // 表不存在 → null；partition_ms<=0 → BadPartition
+    try std.testing.expect((try eng.listPartitions("no_such_tbl", 400, &parts)) == null);
+    try std.testing.expectError(error.BadPartition, eng.listPartitions("part_t", 0, &parts));
+    try std.testing.expectError(error.BadPartition, eng.listPartitions("part_t", -1, &parts));
+}
+
+test "分区级 TTL：dropPartitionsBefore 只删整分区（cutoff 对齐到分区起点）" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+
+    // 三个分区 [0,1000) [1000,2000) [2000,3000)，各 10 点
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..30) |i| {
+        try pts.append(gpa, .{ .ts = @intCast(i * 100), .value = 1.0 });
+    }
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "pttl_t", pts.items);
+    try eng.applyCommand(cmd.items);
+
+    // cutoff = 2500 → 对齐到 2000 → 删掉 ts < 2000（两个整分区，20 点），剩下 ts 2000..2900
+    try std.testing.expectEqual(@as(usize, 20), eng.dropPartitionsBefore("pttl_t", 1000, 2500).?);
+    try std.testing.expectEqual(@as(usize, 10), eng.getTable("pttl_t").?.rowCount());
+    try std.testing.expectEqual(@as(i64, 2000), eng.getTable("pttl_t").?.minTs().?);
+    // 再删一次（同一 cutoff 已无整分区可删）→ 删 0 点
+    try std.testing.expectEqual(@as(usize, 0), eng.dropPartitionsBefore("pttl_t", 1000, 2500).?);
+    // 表不存在 → null
+    try std.testing.expect(eng.dropPartitionsBefore("no_such_tbl", 1000, 2500) == null);
+}
+
+test "分区对齐：alignPartitionCutoff 向下取整（含负数与非法分区）" {
+    try std.testing.expectEqual(@as(i64, 2000), Engine.alignPartitionCutoff(1000, 2500));
+    try std.testing.expectEqual(@as(i64, 2000), Engine.alignPartitionCutoff(1000, 2000));
+    try std.testing.expectEqual(@as(i64, 0), Engine.alignPartitionCutoff(1000, 999));
+    try std.testing.expectEqual(@as(i64, -2000), Engine.alignPartitionCutoff(1000, -1500));
+    try std.testing.expectEqual(@as(i64, 2500), Engine.alignPartitionCutoff(0, 2500));
+    try std.testing.expectEqual(@as(i64, 2500), Engine.alignPartitionCutoff(-5, 2500));
 }
