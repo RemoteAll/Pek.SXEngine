@@ -1420,6 +1420,13 @@ pub const Node = struct {
                 return std.fmt.allocPrint(self.gpa, "ERR propose 失败：{s}", .{@errorName(e)});
             };
             my_term = g.raft.term;
+            // 第37轮：window 模式原来要在解锁后再 markDurableNow（再抢一次锁 + 再跑一次 processLocked
+            //   + 一次空 flushOutbox）—— 直接在本次锁内把 durable_index 推上去。
+            if (self.wal_sync != .strict) {
+                g.raft.markDurable(g.raft.log.lastIndex()) catch |e| {
+                    return std.fmt.allocPrint(self.gpa, "ERR 标记落盘失败：{s}", .{@errorName(e)});
+                };
+            }
             try self.processLocked(&out.list);
         }
         const t1 = nowNs(self.io);
@@ -1432,12 +1439,8 @@ pub const Node = struct {
             self.ensureDurable(g, idx) catch |e| {
                 return std.fmt.allocPrint(self.gpa, "ERR WAL 落盘失败：{s}", .{@errorName(e)});
             };
-        } else {
-            // 时间窗组提交（数据组）：只写不 fsync，直接把 durable_index 推上去，后台线程按窗口刷盘
-            self.markDurableNow(g) catch |e| {
-                return std.fmt.allocPrint(self.gpa, "ERR 标记落盘失败：{s}", .{@errorName(e)});
-            };
         }
+        // window 模式的 markDurable 已在第一次加锁内做完（第37轮）
         const t3 = nowNs(self.io);
 
         const deadline = nowMs(self.io) + timeout_ms;
