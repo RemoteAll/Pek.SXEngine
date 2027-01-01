@@ -314,6 +314,24 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
     }
     std.debug.print("集成测试：INSERT ×3（经非 leader 转发）+ AGG/QUERY 3 节点一致\n", .{});
 
+    // 第45轮（TTL / 保留期）：DROP_BEFORE 删掉 ts < cutoff 的点（经 Raft 复制），随后写回保持后续 rows=4 口径
+    {
+        const reply = try ctl(io, addrs[0], "DROP_BEFORE sensor_1 250");
+        defer gpa.free(reply);
+        try std.testing.expect(std.mem.startsWith(u8, reply, "OK"));
+        const r2 = try ctl(io, addrs[0], "AGG sensor_1 0 1000");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.indexOf(u8, r2, "count=1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r2, "first_ts=300") != null);
+        const back = [_][]const u8{ "INSERT sensor_1 100 1.5", "INSERT sensor_1 200 2.5" };
+        for (back) |cmd| {
+            const rr = try ctl(io, addrs[0], cmd);
+            defer gpa.free(rr);
+            try std.testing.expect(std.mem.startsWith(u8, rr, "OK"));
+        }
+    }
+    std.debug.print("集成测试：DROP_BEFORE 保留期删除（count 3 → 1 → 写回 3）\n", .{});
+
     // vgroup leader 宕机 → 数据组重选主 → 继续写 → 重启节点追平
     {
         const killed = vg_leader.?;

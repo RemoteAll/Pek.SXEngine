@@ -1714,6 +1714,8 @@ pub const Node = struct {
         if (std.ascii.eqlIgnoreCase(cmd, "AGG")) return self.handleAgg(line);
         if (std.ascii.eqlIgnoreCase(cmd, "QUERY")) return self.handleQuery(line);
         if (std.ascii.eqlIgnoreCase(cmd, "SHOW_TABLES")) return self.handleShowTables(line);
+        if (std.ascii.eqlIgnoreCase(cmd, "DROP_BEFORE")) return self.handleDropBefore(line);
+        if (std.ascii.eqlIgnoreCase(cmd, "DROP_TABLE")) return self.handleDropTable(line);
 
         var aw: std.Io.Writer.Allocating = .init(self.gpa);
         errdefer aw.deinit();
@@ -1844,7 +1846,7 @@ pub const Node = struct {
             try self.proposeMetaCommand(&aw, .{ .create_vgroup = .{ .id = id, .replicas = replicas.items } });
         } else {
             try aw.writer.print(
-                "ERR 未知命令 {s}（可用：PING / STATUS / GROUPS / SHOW_NODES / SHOW_VGROUPS / ADD_NODE / SET_NODE_STATUS / CREATE_VGROUP / INSERT / AGG / QUERY / SHOW_TABLES）",
+                "ERR 未知命令 {s}（可用：PING / STATUS / GROUPS / SHOW_NODES / SHOW_VGROUPS / ADD_NODE / SET_NODE_STATUS / CREATE_VGROUP / INSERT / AGG / QUERY / SHOW_TABLES / DROP_BEFORE / DROP_TABLE）",
                 .{cmd},
             );
         }
@@ -1985,7 +1987,8 @@ pub const Node = struct {
     fn onIngestFrame(self: *Node, data: []const u8) ![]u8 {
         if (data.len < 3) return self.simpleReply("ERR ingest 帧太短（缺命令头）");
         const op = data[0];
-        if (op != engine_mod.op_insert and op != engine_mod.op_insert_batch and op != engine_mod.op_insert_batch_step)
+        if (op != engine_mod.op_insert and op != engine_mod.op_insert_batch and
+            op != engine_mod.op_insert_batch_step and op != engine_mod.op_insert_batch_packed)
             return std.fmt.allocPrint(self.gpa, "ERR ingest 未知命令 op={d}", .{op});
         const nl = std.mem.readInt(u16, data[1..3], .little);
         if (nl == 0 or 3 + @as(usize, nl) > data.len) return self.simpleReply("ERR ingest 表名长度非法");
@@ -2110,6 +2113,50 @@ pub const Node = struct {
                 try aw.writer.print("OK n={d}", .{added});
                 for (got.items) |p| try aw.writer.print("\n{d} {d}", .{ p.ts, p.value });
                 return aw.toOwnedSlice();
+            },
+        }
+    }
+
+    /// 第45轮（TTL / 保留期）：`DROP_BEFORE <table> <cutoff_ts>` —— 删掉 ts < cutoff 的点（经 Raft 复制）
+    fn handleDropBefore(self: *Node, line: []const u8) ![]u8 {
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        _ = it.next(); // DROP_BEFORE
+        const table = it.next() orelse return self.simpleReply("ERR 用法：DROP_BEFORE <table> <cutoff_ts>");
+        const cutoff_text = it.next() orelse return self.simpleReply("ERR 用法：DROP_BEFORE <table> <cutoff_ts>");
+        const cutoff = std.fmt.parseInt(i64, cutoff_text, 10) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析 cutoff_ts 失败：{s}（{s}）", .{ cutoff_text, @errorName(e) });
+        };
+        switch (self.routeTable(table)) {
+            .forward => |node_id| return self.forwardToNode(node_id, line),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}", .{table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table}),
+            .local => |g| {
+                var buf: std.ArrayList(u8) = .empty;
+                defer buf.deinit(self.gpa);
+                engine_mod.encodeDropBefore(self.gpa, &buf, table, cutoff) catch |e| {
+                    return std.fmt.allocPrint(self.gpa, "ERR 编码 TTL 删除命令失败 table={s}：{s}", .{ table, @errorName(e) });
+                };
+                return self.proposeAndWait(g, buf.items, 30000);
+            },
+        }
+    }
+
+    /// 第45轮：`DROP_TABLE <table>` —— 删整张表（经 Raft 复制）
+    fn handleDropTable(self: *Node, line: []const u8) ![]u8 {
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        _ = it.next(); // DROP_TABLE
+        const table = it.next() orelse return self.simpleReply("ERR 用法：DROP_TABLE <table>");
+        switch (self.routeTable(table)) {
+            .forward => |node_id| return self.forwardToNode(node_id, line),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}", .{table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table}),
+            .local => |g| {
+                var buf: std.ArrayList(u8) = .empty;
+                defer buf.deinit(self.gpa);
+                engine_mod.encodeDropTable(self.gpa, &buf, table) catch |e| {
+                    return std.fmt.allocPrint(self.gpa, "ERR 编码删表命令失败 table={s}：{s}", .{ table, @errorName(e) });
+                };
+                return self.proposeAndWait(g, buf.items, 30000);
             },
         }
     }

@@ -2,15 +2,16 @@
 
 Zig 0.17.1 实现的高性能时序数据库（架构对标 TDengine 3.0：内置 Multi-Raft 集群 + 分片多副本）。
 
-## 当前进度（2026-12-31）
+## 当前进度（2027-01-01）
 
 **第一阶段：集群内核已可运行**（真实 TCP 3 节点集群）
 
-- Raft 核心（纯状态机）：选主 / 日志复制 / 提交 / 冲突回退 / 持久化（meta + WAL）
+- Raft 核心（纯状态机）：选主 / 日志复制 / 提交 / 冲突回退 / 深度流水线 / 持久化（meta + WAL）
 - 元数据状态机：节点表、vgroup 分配表（`ADD_NODE` / `SET_NODE_STATUS` / `CREATE_VGROUP`）
-- 分片路由：表名 → vgroup（FNV-1a 32 位，复用 `zzig.hash`）
-- 节点运行时 `sxnode`：单二进制、无外部依赖（不需要 etcd / ZK）
-- 一键回归 `tools/regression.ps1`：构建 + 23 个单元测试 + 3 节点 TCP 集成测试
+- 分片路由：表名 → vgroup（FNV-1a 32 位，复用 `zzig.hash`），每 vgroup 独立 Raft 组
+- 节点运行时 `sxnode`：单二进制、无外部依赖（不需要 etcd / ZK）；节点级共享 WAL（一次 fsync 覆盖所有组）
+- 快照 + WAL 截断、LZ 载荷压缩（等步长时间戳 + 值列 varint）、TTL 保留期删除 / 删表（`DROP_BEFORE` / `DROP_TABLE`）
+- 一键回归 `tools/regression.ps1`：构建 + 49 个单元测试 + 2 个真实 TCP 集成测试
 
 ## 快速开始
 
@@ -38,6 +39,20 @@ powershell -ExecutionPolicy Bypass -File tools\regression.ps1   # 一键回归
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 SHOW_NODES
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 SHOW_VGROUPS
 ```
+
+数据命令（自动按表名路由到所属 vgroup 的 leader）：
+
+```powershell
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 INSERT sensor_1 100 1.5
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 AGG sensor_1 0 1000          # count/sum/avg/min/max/first_ts/last_ts
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 QUERY sensor_1 0 1000 10      # 区间取点（limit 条）
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 SHOW_TABLES 1
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 DROP_BEFORE sensor_1 250      # TTL / 保留期：删掉 ts < cutoff 的点（经 Raft 复制）
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 DROP_TABLE sensor_1           # 删表（经 Raft 复制）
+```
+
+写入载荷会自动压缩（`--wal-sync=strict` 档）：时间戳等步长时省掉时间戳，值列再用整数 delta / XOR varint 编码，
+实测 3 节点 3 副本 3 vgroup 12 连接 **53–60M 点/秒**（16B/点 → 约 1–2B/点）。
 
 ## 目录结构
 

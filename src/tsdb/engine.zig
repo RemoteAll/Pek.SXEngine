@@ -207,6 +207,21 @@ pub const op_insert_batch: u8 = 2;
 /// 时间戳不存，解码时 `ts = ts0 + i*step` → **16B/点 → 8B/点（减半）**。
 /// 只对「时间戳严格等步长」的批生效（否则回到 op_insert_batch）。
 pub const op_insert_batch_step: u8 = 3;
+/// 第44轮：等步长 + **值列压缩**（在 op3 的基础上再压值列）。
+/// 布局：`[4][u16 nl][name][u32 count][i64 ts0][i64 step][u8 venc][payload…]`
+/// venc = `venc_xor`（与前值按位 XOR 后 varint）或 `venc_int_delta`（精确整数 delta varint）。
+pub const op_insert_batch_packed: u8 = 4;
+
+/// op_insert_batch_packed 的值列编码
+pub const venc_raw: u8 = 0; // f64 × count（8B/点，等价 op3）
+pub const venc_xor: u8 = 1; // 与前一个值按位 XOR → varint（平滑浮点：1–3B/点）
+pub const venc_int_delta: u8 = 2; // 精确整数 → zigzag varint 差值（计数器类：≈1B/点）
+
+/// 第45轮：TTL / 保留期 —— 删除表内 `ts < cutoff` 的点。
+/// 布局：`[5][u16 nl][name][i64 cutoff]`（幂等；经 Raft 复制，各副本状态一致）。
+pub const op_drop_before: u8 = 5;
+/// 第45轮：删表。布局：`[6][u16 nl][name]`（表不存在时为空操作）。
+pub const op_drop_table: u8 = 6;
 
 pub const max_table_name = 256;
 pub const max_batch_rows = 65_536;
@@ -274,9 +289,130 @@ pub fn encodeInsertBatch(
     }
 }
 
-/// 第43轮 · 载荷压缩：把一条 `op_insert_batch` 命令转成 `op_insert_batch_step`（时间戳等步长时）。
+// ------------------------- 值列压缩辅助（第44轮） -------------------------
+
+fn varintSize(u: u64) usize {
+    var n: usize = 1;
+    var x: u64 = u >> 7;
+    while (x != 0) : (x >>= 7) n += 1;
+    return n;
+}
+
+fn writeVarint(buf: []u8, pos: *usize, value: u64) void {
+    var x = value;
+    while (true) {
+        const b: u8 = @intCast(x & 0x7f);
+        x >>= 7;
+        if (x == 0) {
+            buf[pos.*] = b;
+            pos.* += 1;
+            return;
+        }
+        buf[pos.*] = b | 0x80;
+        pos.* += 1;
+    }
+}
+
+fn readVarint(data: []const u8, pos: *usize) !u64 {
+    var r: u64 = 0;
+    var shift: u32 = 0;
+    while (true) {
+        if (pos.* >= data.len) return error.BadCommand;
+        const b = data[pos.*];
+        pos.* += 1;
+        if (shift > 63) return error.BadCommand;
+        if (shift == 63 and (b & 0x7e) != 0) return error.BadCommand;
+        r |= @as(u64, b & 0x7f) << @intCast(shift);
+        if (b & 0x80 == 0) return r;
+        shift += 7;
+    }
+}
+
+fn zigzagEncode(v: i64) u64 {
+    const u: u64 = @bitCast(v);
+    return (u << 1) ^ @as(u64, @bitCast(v >> 63));
+}
+
+fn zigzagDecode(u: u64) i64 {
+    const s: u64 = 0 -% (u & 1);
+    return @bitCast((u >> 1) ^ s);
+}
+
+/// 值能无损还原成 i64（整数值且 |v| ≤ 2^53）时返回它，否则 null
+fn f64ExactInt(v: f64) ?i64 {
+    if (!std.math.isFinite(v)) return null;
+    if (@trunc(v) != v) return null;
+    if (!(v >= -9.007199254740992e15 and v <= 9.007199254740992e15)) return null;
+    return @intFromFloat(v);
+}
+
+/// 估算值列用某种编码要多少字节（pts = op_insert_batch 的交织区）；null = 该编码不可用
+fn valueEncSize(pts: []const u8, count: u32, enc: u8) ?usize {
+    var total: usize = 0;
+    var i: u32 = 0;
+    if (enc == venc_int_delta) {
+        var prev: i64 = 0;
+        while (i < count) : (i += 1) {
+            const v: f64 = @bitCast(std.mem.readInt(u64, pts[@as(usize, i) * 16 + 8 ..][0..8], .little));
+            const iv = f64ExactInt(v) orelse return null;
+            const d = std.math.sub(i64, iv, prev) catch return null;
+            total += varintSize(zigzagEncode(d));
+            prev = iv;
+        }
+        return total;
+    }
+    var prev_bits: u64 = 0;
+    while (i < count) : (i += 1) {
+        const bits = std.mem.readInt(u64, pts[@as(usize, i) * 16 + 8 ..][0..8], .little);
+        const v: f64 = @bitCast(bits);
+        if (!std.math.isFinite(v)) return null;
+        total += varintSize(bits ^ prev_bits);
+        prev_bits = bits;
+    }
+    return total;
+}
+
+fn writeValueColumn(out: []u8, pos: *usize, pts: []const u8, count: u32, enc: u8) void {
+    var i: u32 = 0;
+    if (enc == venc_int_delta) {
+        var prev: i64 = 0;
+        while (i < count) : (i += 1) {
+            const v: f64 = @bitCast(std.mem.readInt(u64, pts[@as(usize, i) * 16 + 8 ..][0..8], .little));
+            const iv = f64ExactInt(v).?;
+            writeVarint(out, pos, zigzagEncode(iv - prev));
+            prev = iv;
+        }
+        return;
+    }
+    var prev_bits: u64 = 0;
+    while (i < count) : (i += 1) {
+        const bits = std.mem.readInt(u64, pts[@as(usize, i) * 16 + 8 ..][0..8], .little);
+        writeVarint(out, pos, bits ^ prev_bits);
+        prev_bits = bits;
+    }
+}
+
+/// 第45轮：编码一条 TTL 删除命令（删掉 ts < cutoff 的点）
+pub fn encodeDropBefore(gpa: std.mem.Allocator, out: *std.ArrayList(u8), table: []const u8, cutoff: i64) !void {
+    if (table.len == 0 or table.len > max_table_name) return error.BadTableName;
+    try out.append(gpa, op_drop_before);
+    try appendU16(out, gpa, @intCast(table.len));
+    try out.appendSlice(gpa, table);
+    try appendI64(out, gpa, cutoff);
+}
+
+/// 第45轮：编码一条删表命令
+pub fn encodeDropTable(gpa: std.mem.Allocator, out: *std.ArrayList(u8), table: []const u8) !void {
+    if (table.len == 0 or table.len > max_table_name) return error.BadTableName;
+    try out.append(gpa, op_drop_table);
+    try appendU16(out, gpa, @intCast(table.len));
+    try out.appendSlice(gpa, table);
+}
+
+/// 第43/44轮 · 载荷压缩：把一条 `op_insert_batch` 命令压成紧凑帧。
 /// 成功返回 true（`out` 里是新命令）；false = 不等步长 / 格式不符（`out` 不变，调用方用原命令）。
-/// 结果布局见 `op_insert_batch_step`：16B/点 → 8B/点（WAL / Raft 帧 / 内存日志同步减半）。
+/// 时间戳等步长 → 时间戳不存；值列若可压（整数 delta / XOR varint 更省）→ `op_insert_batch_packed`，
+/// 否则退回 `op_insert_batch_step`（时间戳压缩 + 值列原样 8B/点）。
 pub fn compactBatchCommand(gpa: std.mem.Allocator, out: *std.ArrayList(u8), data: []const u8) !bool {
     if (data.len < 7 or data[0] != op_insert_batch) return false;
     const nl = std.mem.readInt(u16, data[1..3], .little);
@@ -300,11 +436,29 @@ pub fn compactBatchCommand(gpa: std.mem.Allocator, out: *std.ArrayList(u8), data
         if (t != expect) return false;
     }
 
-    const total = 3 + @as(usize, nl) + 4 + 16 + @as(usize, count) * 8;
+    // 选最省的值列编码；都比原样（8B/点）大的话退回 op3（只压时间戳）
+    const raw_size = @as(usize, count) * 8;
+    var enc: u8 = venc_raw;
+    var enc_size: usize = raw_size;
+    if (valueEncSize(pts, count, venc_int_delta)) |n| {
+        if (n < enc_size) {
+            enc = venc_int_delta;
+            enc_size = n;
+        }
+    }
+    if (valueEncSize(pts, count, venc_xor)) |n| {
+        if (n < enc_size) {
+            enc = venc_xor;
+            enc_size = n;
+        }
+    }
+
+    const head = 3 + @as(usize, nl) + 4 + 16;
+    const total = if (enc == venc_raw) head + raw_size else head + 1 + enc_size;
     out.clearRetainingCapacity();
     try out.resize(gpa, total);
     var p: usize = 0;
-    out.items[p] = op_insert_batch_step;
+    out.items[p] = if (enc == venc_raw) op_insert_batch_step else op_insert_batch_packed;
     p += 1;
     std.mem.writeInt(u16, out.items[p..][0..2], nl, .little);
     p += 2;
@@ -316,11 +470,17 @@ pub fn compactBatchCommand(gpa: std.mem.Allocator, out: *std.ArrayList(u8), data
     p += 8;
     std.mem.writeInt(i64, out.items[p..][0..8], step, .little);
     p += 8;
-    // 值列：从交织布局 (ts,value)×count 里只抄 8B 的 value
-    i = 0;
-    while (i < count) : (i += 1) {
-        @memcpy(out.items[p..][0..8], pts[@as(usize, i) * 16 + 8 ..][0..8]);
-        p += 8;
+    if (enc == venc_raw) {
+        // 值列：从交织布局 (ts,value)×count 里只抄 8B 的 value
+        i = 0;
+        while (i < count) : (i += 1) {
+            @memcpy(out.items[p..][0..8], pts[@as(usize, i) * 16 + 8 ..][0..8]);
+            p += 8;
+        }
+    } else {
+        out.items[p] = enc;
+        p += 1;
+        writeValueColumn(out.items, &p, pts, count, enc);
     }
     return true;
 }
@@ -646,6 +806,51 @@ pub const Table = struct {
             return;
         }
     }
+
+    /// 第45轮（TTL / 保留期）：删掉表内 `ts < cutoff` 的点，返回删掉的点数。
+    /// 从块索引头部开始：整块早于 cutoff 的块直接销毁；边界块只剪掉前缀（块内有序，二分定位）。
+    fn dropBeforeInTable(self: *Table, block_gpa: std.mem.Allocator, cutoff: i64) usize {
+        var removed: usize = 0;
+        var done = false;
+        for (self.chunks.items) |c| {
+            if (done) break;
+            var keep_from: usize = 0;
+            while (keep_from < c.len) {
+                const b = c.refs[keep_from].b;
+                if (b.len == 0) {
+                    self.n_blocks -= 1;
+                    block_gpa.destroy(b);
+                    keep_from += 1;
+                    continue;
+                }
+                if (b.lastTs() < cutoff) {
+                    removed += b.len;
+                    self.n_blocks -= 1;
+                    block_gpa.destroy(b);
+                    keep_from += 1;
+                    continue;
+                }
+                if (b.firstTs() < cutoff) {
+                    const s = lowerBound(b.slice(), cutoff);
+                    if (s > 0) {
+                        const rest = b.len - s;
+                        std.mem.copyForwards(Point, b.pts[0..rest], b.pts[s..b.len]);
+                        b.len = rest;
+                        removed += s;
+                    }
+                }
+                done = true;
+                break;
+            }
+            if (keep_from > 0) {
+                const rest = c.len - keep_from;
+                if (rest > 0) std.mem.copyForwards(BlockRef, c.refs[0..rest], c.refs[keep_from..c.len]);
+                c.len = rest;
+            }
+        }
+        self.row_count -= removed;
+        return removed;
+    }
 };
 
 pub const Aggregate = struct {
@@ -761,6 +966,33 @@ pub const Engine = struct {
         return t;
     }
 
+    /// 第45轮（TTL / 保留期）：删掉表内 `ts < cutoff` 的点，返回删掉的点数；表不存在返回 null
+    pub fn dropBefore(self: *Engine, table: []const u8, cutoff: i64) ?usize {
+        const t = self.tables.get(table) orelse return null;
+        const n = t.dropBeforeInTable(self.block_gpa, cutoff);
+        if (n > 0) {
+            log.info("引擎：TTL 删除 {s} ts<{d} 共 {d} 点（余 {d} 点）", .{ table, cutoff, n, t.row_count });
+        }
+        return n;
+    }
+
+    /// 第45轮：删整张表（表不存在返回 false）
+    pub fn dropTable(self: *Engine, name: []const u8) bool {
+        const t = self.tables.get(name) orelse return false;
+        _ = self.tables.remove(t.name);
+        for (self.order.items, 0..) |ot, i| {
+            if (ot == t) {
+                _ = self.order.orderedRemove(i);
+                break;
+            }
+        }
+        const dropped = t.row_count;
+        t.deinitTable(self.gpa, self.block_gpa);
+        self.gpa.destroy(t);
+        log.info("引擎：删表 {s}（释放 {d} 点，当前 {d} 张表）", .{ name, dropped, self.order.items.len });
+        return true;
+    }
+
     /// 应用一条已提交的写入命令（Raft 状态机回调）
     pub fn applyCommand(self: *Engine, data: []const u8) !void {
         if (data.len < 1) return error.BadCommand;
@@ -839,6 +1071,74 @@ pub const Engine = struct {
                 }
                 const te1 = nowNsEngine();
                 try self.applyBatchTail(t, te0, te1, count, step >= 0);
+            },
+            op_insert_batch_packed => {
+                // 第44轮：等步长 + 值列压缩 [4][u16 nl][name][u32 count][i64 ts0][i64 step][u8 venc][payload]
+                if (data.len < 7) return error.Truncated;
+                const nl = std.mem.readInt(u16, data[1..3], .little);
+                if (nl == 0 or nl > max_table_name) return error.BadCommand;
+                const hdr = 3 + @as(usize, nl) + 4;
+                if (data.len < hdr + 17) return error.Truncated;
+                const name = data[3 .. 3 + nl];
+                const count = std.mem.readInt(u32, data[3 + nl ..][0..4], .little);
+                if (count == 0 or count > max_batch_rows) return error.BadCommand;
+                const ts0 = std.mem.readInt(i64, data[hdr..][0..8], .little);
+                const step = std.mem.readInt(i64, data[hdr + 8 ..][0..8], .little);
+                const last: i128 = @as(i128, ts0) + @as(i128, step) * @as(i128, count - 1);
+                if (last < std.math.minInt(i64) or last > std.math.maxInt(i64)) return error.BadCommand;
+                const venc = data[hdr + 16];
+                const payload = data[hdr + 17 ..];
+                const te0 = nowNsEngine();
+                const t = try self.findOrCreateTable(name);
+                try self.scratch.ensureTotalCapacity(self.gpa, count);
+                self.scratch.clearRetainingCapacity();
+                var pos: usize = 0;
+                var ts: i64 = ts0;
+                switch (venc) {
+                    venc_xor => {
+                        var prev: u64 = 0;
+                        var i: u32 = 0;
+                        while (i < count) : (i += 1) {
+                            const bits = prev ^ try readVarint(payload, &pos);
+                            const value: f64 = @bitCast(bits);
+                            if (!std.math.isFinite(value)) return error.BadValue;
+                            prev = bits;
+                            self.scratch.appendAssumeCapacity(.{ .ts = ts, .value = value });
+                            if (i + 1 < count) ts += step;
+                        }
+                    },
+                    venc_int_delta => {
+                        var acc: i64 = 0;
+                        var i: u32 = 0;
+                        while (i < count) : (i += 1) {
+                            const d = zigzagDecode(try readVarint(payload, &pos));
+                            acc = std.math.add(i64, acc, d) catch return error.BadCommand;
+                            self.scratch.appendAssumeCapacity(.{ .ts = ts, .value = @floatFromInt(acc) });
+                            if (i + 1 < count) ts += step;
+                        }
+                    },
+                    else => return error.BadCommand,
+                }
+                if (pos != payload.len) return error.BadCommand;
+                const te1 = nowNsEngine();
+                try self.applyBatchTail(t, te0, te1, count, step >= 0);
+            },
+            op_drop_before => {
+                // 第45轮（TTL）：[5][u16 nl][name][i64 cutoff] —— 删掉 ts < cutoff 的点
+                if (data.len < 3) return error.Truncated;
+                const nl = std.mem.readInt(u16, data[1..3], .little);
+                if (nl == 0 or nl > max_table_name) return error.BadCommand;
+                if (data.len != 3 + @as(usize, nl) + 8) return error.BadCommand;
+                const cutoff = std.mem.readInt(i64, data[3 + nl ..][0..8], .little);
+                _ = self.dropBefore(data[3 .. 3 + nl], cutoff);
+            },
+            op_drop_table => {
+                // 第45轮：删表 [6][u16 nl][name]（表不存在为空操作）
+                if (data.len < 3) return error.Truncated;
+                const nl = std.mem.readInt(u16, data[1..3], .little);
+                if (nl == 0 or nl > max_table_name) return error.BadCommand;
+                if (data.len != 3 + @as(usize, nl)) return error.BadCommand;
+                _ = self.dropTable(data[3 .. 3 + nl]);
             },
             else => return error.BadCommand,
         }
@@ -1230,11 +1530,12 @@ test "载荷压缩：等步长批量写入压成 op_insert_batch_step（长度�
     var eng_raw = Engine.init(gpa);
     defer eng_raw.deinit();
 
-    // 800 点、步长 10 的等步长批
+    // 800 点、步长 10 的等步长批；值在 0.5 / 1e300 间交替（既非整数、XOR 又要 9B）→ 值列只能原样，看 op3
     var pts: std.ArrayList(Point) = .empty;
     defer pts.deinit(gpa);
     for (0..800) |i| {
-        try pts.append(gpa, .{ .ts = 1000 + @as(i64, @intCast(i)) * 10, .value = @floatFromInt(i % 7) });
+        const v: f64 = if (i % 2 == 0) 0.5 else 1e300;
+        try pts.append(gpa, .{ .ts = 1000 + @as(i64, @intCast(i)) * 10, .value = v });
     }
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(gpa);
@@ -1328,4 +1629,187 @@ test "op_insert_batch_step：降序（负步长）写入正确；坏数据被拒
     try appendF64(&nan_buf, gpa, std.math.nan(f64));
     try appendF64(&nan_buf, gpa, 1.0);
     try std.testing.expectError(error.BadValue, eng.applyCommand(nan_buf.items));
+}
+
+test "值列压缩（整数 delta）：计数器序列压成 op_insert_batch_packed（每点 < 2B）" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..1000) |i| {
+        try pts.append(gpa, .{ .ts = 500 + @as(i64, @intCast(i)) * 5, .value = @floatFromInt(i % 100) });
+    }
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(gpa);
+    try encodeInsertBatch(gpa, &raw, "cnt_t", pts.items);
+    var small: std.ArrayList(u8) = .empty;
+    defer small.deinit(gpa);
+    try std.testing.expect(try compactBatchCommand(gpa, &small, raw.items));
+    try std.testing.expectEqual(op_insert_batch_packed, small.items[0]);
+    const head = 1 + 2 + 5 + 4 + 16 + 1; // op + nl + name + count + ts0 + step + venc
+    try std.testing.expectEqual(venc_int_delta, small.items[head - 1]);
+    try std.testing.expect(small.items.len - head < pts.items.len * 2);
+    try std.testing.expect(small.items.len < raw.items.len / 5);
+
+    try eng.applyCommand(small.items);
+    var out: std.ArrayList(Point) = .empty;
+    defer out.deinit(gpa);
+    const n = (try eng.appendRange("cnt_t", 0, std.math.maxInt(i64), 2000, &out)).?;
+    try std.testing.expectEqual(pts.items.len, n);
+    for (pts.items, out.items) |a, b| {
+        try std.testing.expectEqual(a.ts, b.ts);
+        try std.testing.expectEqual(@as(u64, @bitCast(a.value)), @as(u64, @bitCast(b.value)));
+    }
+}
+
+test "值列压缩（XOR varint）：平滑浮点压成 op_insert_batch_packed，位级还原" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    var i: usize = 0;
+    while (i < 600) : (i += 1) {
+        const bits: u64 = if (i % 2 == 0) 0x3FF8000000000000 else 0x3FF80000000001C2; // 1.5 与 1.5+约1e-13
+        try pts.append(gpa, .{ .ts = 1_000_000 + @as(i64, @intCast(i)) * 1000, .value = @bitCast(bits) });
+    }
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(gpa);
+    try encodeInsertBatch(gpa, &raw, "smooth_t", pts.items);
+    var small: std.ArrayList(u8) = .empty;
+    defer small.deinit(gpa);
+    try std.testing.expect(try compactBatchCommand(gpa, &small, raw.items));
+    try std.testing.expectEqual(op_insert_batch_packed, small.items[0]);
+    const head = 1 + 2 + 8 + 4 + 16 + 1; // 表名 "smooth_t" 长 8
+    try std.testing.expectEqual(venc_xor, small.items[head - 1]);
+    try std.testing.expect(small.items.len - head < pts.items.len * 3);
+
+    try eng.applyCommand(small.items);
+    var out: std.ArrayList(Point) = .empty;
+    defer out.deinit(gpa);
+    const n = (try eng.appendRange("smooth_t", 0, std.math.maxInt(i64), 2000, &out)).?;
+    try std.testing.expectEqual(pts.items.len, n);
+    for (pts.items, out.items) |a, b| {
+        try std.testing.expectEqual(a.ts, b.ts);
+        try std.testing.expectEqual(@as(u64, @bitCast(a.value)), @as(u64, @bitCast(b.value)));
+    }
+}
+
+test "op_insert_batch_packed：截断 / 多余字节 / 非法 venc / varint 溢出 都被拒" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.append(gpa, op_insert_batch_packed);
+    try appendU16(&buf, gpa, 1);
+    try buf.append(gpa, 'p');
+    try appendU32(&buf, gpa, 2);
+    try appendI64(&buf, gpa, 10);
+    try appendI64(&buf, gpa, 1);
+    try buf.append(gpa, venc_int_delta);
+    try buf.append(gpa, 2); // zigzag(+1)
+    try buf.append(gpa, 2); // zigzag(+1)
+    try eng.applyCommand(buf.items);
+    const agg = eng.aggregate("p", 0, 100).?;
+    try std.testing.expectEqual(@as(usize, 2), agg.count);
+    try std.testing.expectEqual(@as(f64, 3.0), agg.sum);
+
+    // 截断
+    try std.testing.expectError(error.BadCommand, eng.applyCommand(buf.items[0 .. buf.items.len - 1]));
+    // 末尾多余字节
+    var extra: std.ArrayList(u8) = .empty;
+    defer extra.deinit(gpa);
+    try extra.appendSlice(gpa, buf.items);
+    try extra.append(gpa, 0);
+    try std.testing.expectError(error.BadCommand, eng.applyCommand(extra.items));
+    // 非法 venc
+    var bad: std.ArrayList(u8) = .empty;
+    defer bad.deinit(gpa);
+    try bad.appendSlice(gpa, buf.items);
+    bad.items[bad.items.len - 3] = 9;
+    try std.testing.expectError(error.BadCommand, eng.applyCommand(bad.items));
+    // varint 溢出
+    var oflow: std.ArrayList(u8) = .empty;
+    defer oflow.deinit(gpa);
+    try oflow.append(gpa, op_insert_batch_packed);
+    try appendU16(&oflow, gpa, 1);
+    try oflow.append(gpa, 'p');
+    try appendU32(&oflow, gpa, 1);
+    try appendI64(&oflow, gpa, 0);
+    try appendI64(&oflow, gpa, 1);
+    try oflow.append(gpa, venc_xor);
+    for (0..10) |_| try oflow.append(gpa, 0xff);
+    try oflow.append(gpa, 0x01);
+    try std.testing.expectError(error.BadCommand, eng.applyCommand(oflow.items));
+}
+
+test "TTL：dropBefore 删掉早于 cutoff 的点（跨块 + 边界块剪前缀），删后仍可写入" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..3000) |i| {
+        try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i) });
+    }
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "ttl_t", pts.items);
+    try eng.applyCommand(cmd.items);
+    try std.testing.expectEqual(@as(usize, 3000), eng.getTable("ttl_t").?.rowCount());
+
+    try std.testing.expectEqual(@as(usize, 1500), eng.dropBefore("ttl_t", 1500).?);
+    try std.testing.expectEqual(@as(usize, 1500), eng.getTable("ttl_t").?.rowCount());
+    const agg = eng.aggregate("ttl_t", 0, std.math.maxInt(i64)).?;
+    try std.testing.expectEqual(@as(usize, 1500), agg.count);
+    try std.testing.expectEqual(@as(i64, 1500), agg.first_ts);
+    try std.testing.expectEqual(@as(i64, 2999), agg.last_ts);
+
+    // 删空后继续写（块索引清空后从 0 重建）
+    try std.testing.expectEqual(@as(usize, 1500), eng.dropBefore("ttl_t", 9999).?);
+    try std.testing.expectEqual(@as(usize, 0), eng.getTable("ttl_t").?.rowCount());
+    var one: std.ArrayList(u8) = .empty;
+    defer one.deinit(gpa);
+    try encodeInsert(gpa, &one, "ttl_t", 20000, 7.0);
+    try eng.applyCommand(one.items);
+    const agg2 = eng.aggregate("ttl_t", 0, std.math.maxInt(i64)).?;
+    try std.testing.expectEqual(@as(usize, 1), agg2.count);
+    try std.testing.expectEqual(@as(i64, 20000), agg2.first_ts);
+
+    // 表不存在 → null
+    try std.testing.expect(eng.dropBefore("nope_t", 1) == null);
+}
+
+test "TTL：op_drop_before / op_drop_table 命令可被 apply；坏长度被拒" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "t2", &[_]Point{ .{ .ts = 1, .value = 1 }, .{ .ts = 2, .value = 2 }, .{ .ts = 3, .value = 3 } });
+    try eng.applyCommand(cmd.items);
+
+    var drop: std.ArrayList(u8) = .empty;
+    defer drop.deinit(gpa);
+    try encodeDropBefore(gpa, &drop, "t2", 3);
+    try eng.applyCommand(drop.items);
+    try std.testing.expectEqual(@as(usize, 1), eng.getTable("t2").?.rowCount());
+    try std.testing.expectError(error.BadCommand, eng.applyCommand(drop.items[0 .. drop.items.len - 1]));
+
+    var drop_all: std.ArrayList(u8) = .empty;
+    defer drop_all.deinit(gpa);
+    try encodeDropTable(gpa, &drop_all, "t2");
+    try eng.applyCommand(drop_all.items);
+    try std.testing.expect(eng.getTable("t2") == null);
+    try std.testing.expectEqual(@as(usize, 0), eng.tableCount());
+    try std.testing.expectError(error.Truncated, eng.applyCommand(drop_all.items[0..2]));
+    // 表不存在时删表是空操作（不报错），保证重放幂等
+    try eng.applyCommand(drop_all.items);
 }
