@@ -623,10 +623,14 @@ pub const Raft = struct {
             const src = src_ptr.*;
             if (self.log.termAt(src.index)) |t| {
                 if (t == src.term) continue; // 已有相同条目
-            }
-            if (truncated_to == null) {
-                truncated_to = src.index;
-                self.log.truncateFrom(src.index);
+                // ★ 只有「索引已存在但 term 不同」才是冲突（要截断并写 WAL 的 truncate 记录）。
+                //   以前 termAt 返回 null（正常追加：index 还不存在）时也置了 truncated_to，
+                //   导致 follower 每条 AppendEntries 都往 WAL 写一条 truncate 记录并 fsync
+                //   （实测 follower 的单条数据帧 step 4.7ms，其中 fsync 占大头）。
+                if (truncated_to == null) {
+                    truncated_to = src.index;
+                    self.log.truncateFrom(src.index);
+                }
             }
             if (src.index != self.log.lastIndex() + 1) break; // 空洞（不应出现）
             src_ptr.data = &.{}; // 所有权转给日志

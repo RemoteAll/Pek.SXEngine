@@ -115,6 +115,12 @@ const Prof = struct {
     total_ns: std.atomic.Value(u64) = .init(0),
     raft_msgs: std.atomic.Value(u64) = .init(0),
     step_ns: std.atomic.Value(u64) = .init(0),
+    /// 带数据的 AppendEntries 帧（entries.len > 0）的 step 次数与纳秒
+    step_data_n: std.atomic.Value(u64) = .init(0),
+    step_data_ns: std.atomic.Value(u64) = .init(0),
+    /// 空心跳 AppendEntries（entries.len == 0）
+    step_hb_n: std.atomic.Value(u64) = .init(0),
+    step_hb_ns: std.atomic.Value(u64) = .init(0),
     apply_ns: std.atomic.Value(u64) = .init(0),
     send_msgs: std.atomic.Value(u64) = .init(0),
     send_ns: std.atomic.Value(u64) = .init(0),
@@ -352,6 +358,17 @@ pub const Node = struct {
                         D.avg(self.prof.send_ns.load(.monotonic), ns),
                     },
                 );
+                const dn = self.prof.step_data_n.load(.monotonic);
+                const hn = self.prof.step_hb_n.load(.monotonic);
+                if (dn > 0 or hn > 0) {
+                    std.debug.print("[prof node{d}] step 分类: 数据帧 n={d} 平均={d}µs | 空心跳 n={d} 平均={d}µs\n", .{
+                        self.id,
+                        dn,
+                        D.avg(self.prof.step_data_ns.load(.monotonic), dn),
+                        hn,
+                        D.avg(self.prof.step_hb_ns.load(.monotonic), hn),
+                    });
+                }
             }
             for (self.groups.items) |g| {
                 const c = g.store_file.prof_append_calls.load(.monotonic);
@@ -937,6 +954,19 @@ pub const Node = struct {
             _ = self.prof.raft_msgs.fetchAdd(1, .monotonic);
             _ = self.prof.step_ns.fetchAdd(ts1 - ts0, .monotonic);
             _ = self.prof.apply_ns.fetchAdd(ts2 - ts1, .monotonic);
+            // 按帧类型分开记 step：数据 AppendEntries / 空心跳 / 其它（reply、vote）
+            switch (msg.payload) {
+                .append_entries => |ae| {
+                    if (ae.entries.len > 0) {
+                        _ = self.prof.step_data_n.fetchAdd(1, .monotonic);
+                        _ = self.prof.step_data_ns.fetchAdd(ts1 - ts0, .monotonic);
+                    } else {
+                        _ = self.prof.step_hb_n.fetchAdd(1, .monotonic);
+                        _ = self.prof.step_hb_ns.fetchAdd(ts1 - ts0, .monotonic);
+                    }
+                },
+                else => {},
+            }
         }
         self.flushOutbox(&out);
         self.apply_cond.broadcast(self.io);
