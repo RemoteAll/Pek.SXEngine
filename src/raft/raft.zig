@@ -391,6 +391,11 @@ pub const Raft = struct {
         if (index <= self.log.snapshot_index) return;
         if (index > self.log.lastIndex()) return;
         const term = self.log.termAt(index) orelse return;
+        // 第35轮：WAL pending 免拷贝引用了条目 data → 释放条目前必须先把 pending 写进文件
+        self.store.flushPending() catch |err| {
+            log.warn("压缩日志前刷 WAL pending 失败（本轮不压缩，避免释放仍被引用的条目）：{s}", .{@errorName(err)});
+            return err;
+        };
         self.log.compactTo(index, term);
         try self.store.compactWal(self.log.entries.items);
     }
@@ -455,6 +460,11 @@ pub const Raft = struct {
         //   （实测：单节点快照后重启，count=12 只剩下 count=10）。
         const upto: Index = @min(safe, self.log.snapshot_index);
         if (upto == 0) return;
+        // 第35轮：pending 里的免拷贝引用可能还指着这些条目的 data → 先落成文件再释放
+        self.store.flushPending() catch |err| {
+            log.warn("回收日志载荷前刷 WAL pending 失败（本轮不回收，下次再试）：{s}", .{@errorName(err)});
+            return;
+        };
         _ = self.log.trimDataBelow(upto);
     }
 
@@ -722,6 +732,10 @@ pub const Raft = struct {
                 //   （实测 follower 的单条数据帧 step 4.7ms，其中 fsync 占大头）。
                 if (truncated_to == null) {
                     truncated_to = src.index;
+                    // 第35轮：先刷 WAL pending（它还引用着要被删的条目 data），再删内存日志
+                    self.store.flushPending() catch |err| {
+                        log.warn("冲突截断前刷 WAL pending 失败（index={d}）：{s}", .{ src.index, @errorName(err) });
+                    };
                     self.log.truncateFrom(src.index);
                 }
             }

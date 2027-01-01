@@ -142,6 +142,13 @@ const wal_op_truncate: u8 = 2;
 /// WAL 记录头长度（u32 负载长度 + u32 校验）——头和负载同一次 write 写出
 const rec_hdr_len: usize = 8;
 
+/// 第35轮：免拷贝 WAL 记录的「片」 —— 头字节在 pc_hdr 里，负载直接引用条目 data
+const PcRef = struct {
+    hdr_off: u32 = 0,
+    hdr_len: u32 = 0,
+    data: []const u8 = &.{},
+};
+
 pub const FileStore = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -154,12 +161,13 @@ pub const FileStore = struct {
     rec_buf: std.ArrayList(u8) = .empty,
     /// 是否有已写入但尚未 fsync 的数据（时间窗组提交：后台线程只刷脏的）
     wal_dirty: std.atomic.Value(bool) = .init(false),
-    /// 时间窗模式：待写进 WAL 文件的字节（`appendEntriesNoSync` 只拼进这里，真正写盘交给后台线程）
-    pending: std.ArrayList(u8) = .empty,
-    /// ping-pong 的另一半：flushPending 把 pending 换到这里写出去，写完清空留着下次用。
-    /// （以前是「pending 非空就直接丢掉 local」——结果每次写盘后都要从 0 重新长 800KB 级缓冲，
-    ///  实测 follower step 1226µs、leader 锁内 1216µs 里有 800µs 就是这波重复增长+拷贝）
-    flushing: std.ArrayList(u8) = .empty,
+    /// 第35轮：免拷贝 pending —— 记录的小头存 pc_hdr，条目负载只存切片引用（不 memcpy 810KB）
+    /// §31 实测：buildRecord 里 appendSlice 拷贝占 leader 292µs / follower 228µs，都在关键路径上。
+    pc_hdr: std.ArrayList(u8) = .empty,
+    pc_refs: std.ArrayList(PcRef) = .empty,
+    /// ping-pong 的另一半（flushPending 换手到这里写出，写完清空留容量）
+    pc_flush_hdr: std.ArrayList(u8) = .empty,
+    pc_flush_refs: std.ArrayList(PcRef) = .empty,
     /// 保护 pending / wal_offset / WAL 文件写（后台刷盘线程与调用线程并发）
     wmutex: std.Io.Mutex = .init,
     /// 串行化 flushPending（带上 flushing 缓冲后，不能两个线程同时换出）
@@ -224,8 +232,10 @@ pub const FileStore = struct {
 
     pub fn close(self: *FileStore) void {
         self.rec_buf.deinit(self.gpa);
-        self.pending.deinit(self.gpa);
-        self.flushing.deinit(self.gpa);
+        self.pc_hdr.deinit(self.gpa);
+        self.pc_refs.deinit(self.gpa);
+        self.pc_flush_hdr.deinit(self.gpa);
+        self.pc_flush_refs.deinit(self.gpa);
         self.wal_file.close(self.io);
         self.gpa.free(self.meta_path);
         self.gpa.free(self.wal_path);
@@ -321,8 +331,10 @@ pub const FileStore = struct {
             return e;
         };
         self.wal_offset = self.rec_buf.items.len;
-        self.pending.clearRetainingCapacity(); // pending 里的字节已包含在重写后的 WAL 里
-        self.flushing.clearRetainingCapacity();
+        self.pc_hdr.clearRetainingCapacity();
+        self.pc_refs.clearRetainingCapacity(); // pending 里的字节已包含在重写后的 WAL 里
+        self.pc_flush_hdr.clearRetainingCapacity();
+        self.pc_flush_refs.clearRetainingCapacity();
         self.wal_dirty.store(false, .release);
     }
 
@@ -350,7 +362,7 @@ pub const FileStore = struct {
         _ = self.prof_sync_ns.fetchAdd(@as(u64, @intCast(std.Io.Clock.real.now(self.io).nanoseconds)) - s0, .monotonic);
         // 只有 pending 真的空才清 dirty：fsync 期间可能又有新记录攒进来（下一轮再刷）
         self.wmutex.lockUncancelable(self.io);
-        const empty = self.pending.items.len == 0;
+        const empty = self.pc_refs.items.len == 0;
         self.wmutex.unlock(self.io);
         if (empty) self.wal_dirty.store(false, .release);
     }
@@ -366,37 +378,56 @@ pub const FileStore = struct {
         {
             self.wmutex.lockUncancelable(self.io);
             defer self.wmutex.unlock(self.io);
-            if (self.pending.items.len == 0) return;
-            // ping-pong 换手：pending → flushing（两边容量都留着，不再重新增长）
-            std.mem.swap(std.ArrayList(u8), &self.pending, &self.flushing);
+            if (self.pc_refs.items.len == 0) return;
+            // ping-pong 换手：pc_* → pc_flush_*（两边容量都留着）
+            std.mem.swap(std.ArrayList(u8), &self.pc_hdr, &self.pc_flush_hdr);
+            std.mem.swap(std.ArrayList(PcRef), &self.pc_refs, &self.pc_flush_refs);
             start_off = self.wal_offset;
-            self.wal_offset += self.flushing.items.len;
+            var total: usize = 0;
+            for (self.pc_flush_refs.items) |r| total += @as(usize, r.hdr_len) + r.data.len;
+            self.wal_offset += total;
         }
         defer {
             self.wmutex.lockUncancelable(self.io);
-            self.flushing.clearRetainingCapacity();
+            self.pc_flush_hdr.clearRetainingCapacity();
+            self.pc_flush_refs.clearRetainingCapacity();
             self.wmutex.unlock(self.io);
         }
 
-        self.wal_file.writePositionalAll(self.io, self.flushing.items, start_off) catch |e| {
-            log.err("写 WAL 失败（后台刷 pending）：{s} offset={d} 写 {d} 字节出错：{s}", .{ self.wal_path, start_off, self.flushing.items.len, @errorName(e) });
-            return e;
-        };
+        // 第35轮：分段写出（头一小段 + 负载一大段），不再先把 810KB 拷进一块连续缓冲
+        var off = start_off;
+        for (self.pc_flush_refs.items) |r| {
+            if (r.hdr_len > 0) {
+                const hs = self.pc_flush_hdr.items[r.hdr_off .. r.hdr_off + r.hdr_len];
+                self.wal_file.writePositionalAll(self.io, hs, off) catch |err| {
+                    log.err("写 WAL 失败（后台刷 pending 记录头）：{s} offset={d} 写 {d} 字节出错：{s}", .{ self.wal_path, off, hs.len, @errorName(err) });
+                    return err;
+                };
+                off += hs.len;
+            }
+            if (r.data.len > 0) {
+                self.wal_file.writePositionalAll(self.io, r.data, off) catch |err| {
+                    log.err("写 WAL 失败（后台刷 pending 负载）：{s} offset={d} 写 {d} 字节出错：{s}", .{ self.wal_path, off, r.data.len, @errorName(err) });
+                    return err;
+                };
+                off += r.data.len;
+            }
+        }
     }
 
     fn appendEntriesImpl(self: *FileStore, entries: []const Entry, sync: bool) !void {
         if (entries.len == 0) return;
         if (!sync) {
-            // ★ 时间窗模式：只把记录拼进 pending（内存），write 交给后台刷盘线程——
-            //   follower 的 step / leader 的 proposeNoSync 都在调用线程里，以前被这次 write 卡 2–3ms
+            // ★ 时间窗/strict：只把「小头 + 负载引用」攒进 pending（不拷贝 810KB），
+            //   write 与 fsync 交给后台线程。
             const t0: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
             self.wmutex.lockUncancelable(self.io);
             defer self.wmutex.unlock(self.io);
             const t1: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
-            const cap0 = self.pending.capacity;
-            try self.buildRecord(&self.pending, entries);
-            if (self.pending.capacity != cap0) _ = self.prof_grow_calls.fetchAdd(1, .monotonic);
-            self.prof_cap_now.store(self.pending.capacity, .monotonic);
+            const cap0 = self.pc_hdr.capacity;
+            try self.buildRecordRefs(entries);
+            if (self.pc_hdr.capacity != cap0) _ = self.prof_grow_calls.fetchAdd(1, .monotonic);
+            self.prof_cap_now.store(self.pc_hdr.capacity, .monotonic);
             self.wal_dirty.store(true, .release);
             const t2: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
             _ = self.prof_append_lock_ns.fetchAdd(t1 - t0, .monotonic);
@@ -433,6 +464,52 @@ pub const FileStore = struct {
         const h1: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
         _ = self.prof_hash_ns.fetchAdd(h1 - h0, .monotonic);
         std.mem.writeInt(u32, rec[4..8], hval, .little);
+    }
+
+    /// 第35轮：免拷贝拼 WAL 记录 —— 小头追加进 pc_hdr，条目负载只存切片引用；
+    /// 记录头（payload 长度 + XxHash64）用流式哈希算，不把 810KB 拼成一整块。
+    fn buildRecordRefs(self: *FileStore, entries: []const Entry) !void {
+        const rec_start = self.pc_hdr.items.len;
+        const ref_start = self.pc_refs.items.len;
+        try self.pc_hdr.resize(self.gpa, rec_start + rec_hdr_len);
+        try self.pc_hdr.append(self.gpa, wal_op_append);
+        try appendU32(&self.pc_hdr, self.gpa, @intCast(entries.len));
+        var hdr_start = rec_start;
+        for (entries) |entry| {
+            try appendU64(&self.pc_hdr, self.gpa, entry.index);
+            try appendU64(&self.pc_hdr, self.gpa, entry.term);
+            try self.pc_hdr.append(self.gpa, @backingInt(entry.kind));
+            try appendU32(&self.pc_hdr, self.gpa, @intCast(entry.data.len));
+            try self.pc_refs.append(self.gpa, .{
+                .hdr_off = @intCast(hdr_start),
+                .hdr_len = @intCast(self.pc_hdr.items.len - hdr_start),
+            });
+            try self.pc_refs.append(self.gpa, .{ .data = entry.data });
+            hdr_start = self.pc_hdr.items.len;
+        }
+        var h = std.hash.XxHash64.init(0);
+        var skip: usize = rec_hdr_len; // 记录头 8 字节本身不进哈希
+        var total: usize = 0;
+        for (self.pc_refs.items[ref_start..]) |r| {
+            if (r.hdr_len > 0) {
+                var hs = self.pc_hdr.items[r.hdr_off .. r.hdr_off + r.hdr_len];
+                if (skip > 0) {
+                    const k = @min(skip, hs.len);
+                    hs = hs[k..];
+                    skip -= k;
+                }
+                if (hs.len > 0) {
+                    h.update(hs);
+                    total += hs.len;
+                }
+            }
+            if (r.data.len > 0) {
+                h.update(r.data);
+                total += r.data.len;
+            }
+        }
+        std.mem.writeInt(u32, self.pc_hdr.items[rec_start..][0..4], @intCast(total), .little);
+        std.mem.writeInt(u32, self.pc_hdr.items[rec_start + 4 ..][0..4], @truncate(h.final()), .little);
     }
 
     pub fn truncateFrom(self: *FileStore, from: Index) !void {
@@ -599,6 +676,14 @@ pub const Store = union(enum) {
         switch (self) {
             .memory => |m| try m.appendEntriesNoSync(entries),
             .file => |f| try f.appendEntriesNoSync(entries),
+        }
+    }
+
+    /// 第35轮：把 pending 记录写进文件（不 fsync）—— 释放日志条目前必须先调，否则免拷贝引用会悬空
+    pub fn flushPending(self: Store) !void {
+        switch (self) {
+            .memory => {},
+            .file => |fs| try fs.flushPending(),
         }
     }
 
@@ -781,11 +866,11 @@ test "WAL 异步写（时间窗）：appendEntriesNoSync 只攒 pending，syncWa
         try fs.appendEntriesNoSync(&.{e1});
         // 还没写进文件：只在 pending 里攒着（调用线程不再等 800KB 的 write）
         try std.testing.expectEqual(@as(u64, 0), fs.wal_offset);
-        try std.testing.expect(fs.pending.items.len > 0);
+        try std.testing.expect(fs.pc_refs.items.len > 0);
         try std.testing.expect(fs.wal_dirty.load(.acquire));
         // flushPending 才把 pending 写进文件
         try fs.flushPending();
-        try std.testing.expectEqual(@as(usize, 0), fs.pending.items.len);
+        try std.testing.expectEqual(@as(usize, 0), fs.pc_refs.items.len);
         try std.testing.expect(fs.wal_offset > 0);
         // 再攒一条 + syncWal（写 pending + fsync）
         const e2 = Entry{ .index = 2, .term = 1, .kind = .command, .data = try gpa.dupe(u8, "async-2") };
