@@ -18,6 +18,9 @@ const client_mod = sxengine.net.client;
 
 const gpa = std.heap.smp_allocator;
 
+/// 遇到 `ERR no_leader`（选主抖动的短暂无主）时同一批最多重试多少次（每次隔 10ms）
+const no_leader_retries: usize = 250;
+
 fn sleepMs(io: std.Io, ms: u64) void {
     std.Io.sleep(io, .{ .nanoseconds = ms * std.time.ns_per_ms }, .awake) catch {};
 }
@@ -428,18 +431,31 @@ fn runWorker(w: *Worker) !void {
         }
         const tf1 = std.Io.Clock.real.now(w.io).nanoseconds;
         w.fill_ns_out.* += tf1 - tf0;
-        const reply = cli.callKind(.ingest, cmd.items) catch |e| {
-            const msg = std.fmt.bufPrint(w.err_buf, "批量写入传输失败（已写 {d} 点）：{s}", .{ w.sent_out.*, @errorName(e) }) catch "批量写入传输失败";
-            w.err_len.* = msg.len;
-            return;
+        const reply = blk: {
+            var tries: usize = 0;
+            while (true) {
+                const r = cli.callKind(.ingest, cmd.items) catch |e| {
+                    const msg = std.fmt.bufPrint(w.err_buf, "批量写入传输失败（已写 {d} 点）：{s}", .{ w.sent_out.*, @errorName(e) }) catch "批量写入传输失败";
+                    w.err_len.* = msg.len;
+                    return;
+                };
+                if (std.mem.startsWith(u8, r, "OK")) break :blk r;
+                // 选主抖动期的短暂无主（ERR no_leader … 稍后重试）：等一下重放同一批，
+                // 不要一次抖动就让整个基准失败（真实客户端也该这么做）。
+                if (std.mem.indexOf(u8, r, "no_leader") != null and tries < no_leader_retries) {
+                    w.gpa.free(r);
+                    tries += 1;
+                    std.Io.sleep(w.io, .{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake) catch {};
+                    continue;
+                }
+                const msg = std.fmt.bufPrint(w.err_buf, "批量写入失败（已写 {d} 点）：{s}", .{ w.sent_out.*, r[0..@min(r.len, 200)] }) catch "批量写入失败";
+                w.gpa.free(r);
+                w.err_len.* = msg.len;
+                return;
+            }
         };
         defer w.gpa.free(reply);
         w.call_ns_out.* += std.Io.Clock.real.now(w.io).nanoseconds - tf1;
-        if (!std.mem.startsWith(u8, reply, "OK")) {
-            const msg = std.fmt.bufPrint(w.err_buf, "批量写入失败（已写 {d} 点）：{s}", .{ w.sent_out.*, reply[0..@min(reply.len, 200)] }) catch "批量写入失败";
-            w.err_len.* = msg.len;
-            return;
-        }
         w.sent_out.* += w.batch;
         const done = b + 1;
         if (done == q25_at or done == q75_at) {

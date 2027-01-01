@@ -77,6 +77,8 @@ pub const Raft = struct {
     now_ms: u64 = 0,
     election_deadline_ms: u64 = 0,
     last_heartbeat_ms: u64 = 0,
+    /// 最近一次收到「合法 leader 的 AppendEntries」的时间（诊断选举超时用）
+    last_leader_msg_ms: u64 = 0,
 
     // ---- 候选人状态 ----
     votes_granted: usize = 0,
@@ -239,6 +241,13 @@ pub const Raft = struct {
     }
 
     fn startElection(self: *Raft, now_ms: u64) !void {
+        log.warn("Raft {d} 选举超时发起选举：new_term={d}，距上次 leader 消息 {d}ms（原 leader={d}，原 role={s}）", .{
+            self.id,
+            self.term + 1,
+            if (self.last_leader_msg_ms == 0) @as(u64, 0) else now_ms -| self.last_leader_msg_ms,
+            self.leader_id orelse 0,
+            self.role.name(),
+        });
         self.role = .candidate;
         self.term += 1;
         self.voted_for = self.id;
@@ -267,6 +276,7 @@ pub const Raft = struct {
     }
 
     fn becomeLeader(self: *Raft, now_ms: u64) !void {
+        log.warn("Raft {d} 当选 leader：term={d} last_index={d}", .{ self.id, self.term, self.log.lastIndex() });
         self.role = .leader;
         self.leader_id = self.id;
         self.last_heartbeat_ms = now_ms;
@@ -292,6 +302,7 @@ pub const Raft = struct {
 
     fn becomeFollower(self: *Raft, new_term: Term, leader: ?NodeId, now_ms: u64) !void {
         const term_changed = new_term != self.term;
+        const old_term = self.term;
         self.role = .follower;
         self.term = new_term;
         if (term_changed) self.voted_for = null;
@@ -300,6 +311,9 @@ pub const Raft = struct {
         @memset(self.inflight, 0);
         self.resetElectionDeadline(now_ms);
         if (term_changed) {
+            log.warn("Raft {d} 收到更高 term={d}（原 term={d}）→ 转 follower，指定 leader={d}", .{
+                self.id, new_term, old_term, leader orelse 0,
+            });
             try self.store.saveHardState(.{ .term = self.term, .voted_for = self.voted_for });
         }
     }
@@ -570,6 +584,7 @@ pub const Raft = struct {
         // 合法 leader（term >= self.term，且 step 已处理 > 的情况）
         self.role = .follower;
         self.leader_id = msg.from;
+        self.last_leader_msg_ms = now_ms;
         self.resetElectionDeadline(now_ms);
 
         const prev_index = req.prev_log_index;
