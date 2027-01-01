@@ -171,6 +171,12 @@ pub const FileStore = struct {
     prof_append_calls: std.atomic.Value(u64) = .init(0),
     prof_append_ns: std.atomic.Value(u64) = .init(0),
     prof_append_lock_ns: std.atomic.Value(u64) = .init(0),
+    /// 诊断：pending 缓冲扩容次数与当前容量（判断 buildRecord 慢是不是每次都在重新长缓冲）
+    prof_grow_calls: std.atomic.Value(u64) = .init(0),
+    prof_cap_now: std.atomic.Value(u64) = .init(0),
+    /// 诊断：buildRecord 内部细分（appendSlice 拷贝 / 哈希）
+    prof_slice_ns: std.atomic.Value(u64) = .init(0),
+    prof_hash_ns: std.atomic.Value(u64) = .init(0),
     /// 快照文件路径（`<dir>/snapshot`）
     snapshot_path: []const u8,
 
@@ -381,7 +387,10 @@ pub const FileStore = struct {
             self.wmutex.lockUncancelable(self.io);
             defer self.wmutex.unlock(self.io);
             const t1: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
+            const cap0 = self.pending.capacity;
             try self.buildRecord(&self.pending, entries);
+            if (self.pending.capacity != cap0) _ = self.prof_grow_calls.fetchAdd(1, .monotonic);
+            self.prof_cap_now.store(self.pending.capacity, .monotonic);
             self.wal_dirty.store(true, .release);
             const t2: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
             _ = self.prof_append_lock_ns.fetchAdd(t1 - t0, .monotonic);
@@ -406,11 +415,18 @@ pub const FileStore = struct {
             try appendU64(buf, self.gpa, e.term);
             try buf.append(self.gpa, @backingInt(e.kind));
             try appendU32(buf, self.gpa, @intCast(e.data.len));
+            const s0: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
             try buf.appendSlice(self.gpa, e.data);
+            const s1: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
+            _ = self.prof_slice_ns.fetchAdd(s1 - s0, .monotonic);
         }
         const rec = buf.items[start..];
         std.mem.writeInt(u32, rec[0..4], @intCast(rec.len - rec_hdr_len), .little);
-        std.mem.writeInt(u32, rec[4..8], recordHash(rec[rec_hdr_len..]), .little);
+        const h0: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
+        const hval = recordHash(rec[rec_hdr_len..]);
+        const h1: u64 = @intCast(std.Io.Clock.real.now(self.io).nanoseconds);
+        _ = self.prof_hash_ns.fetchAdd(h1 - h0, .monotonic);
+        std.mem.writeInt(u32, rec[4..8], hval, .little);
     }
 
     pub fn truncateFrom(self: *FileStore, from: Index) !void {
