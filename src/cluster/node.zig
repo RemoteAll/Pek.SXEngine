@@ -73,6 +73,10 @@ const Group = struct {
     /// strict 模式 follower：**等 fsync 完成才发**的回包先攒在这里，由后台线程合并成一次 fsync 再一起回
     /// （以前是每帧各自 fsync：实测平均 101ms/次、心跳最大排队 6.7s、写出最大 1198ms）。
     deferred: std.ArrayList(Outbound) = .empty,
+    /// 第34轮：strict 下本组的 follower 落盘线程（每组一条，避免单线程串行刷所有组）
+    wake_mutex: std.Io.Mutex = .init,
+    wake_cond: std.Io.Condition = .init,
+    sync_thread: ?std.Thread = null,
 
     const App = union(enum) {
         meta: Meta,
@@ -346,6 +350,18 @@ pub const Node = struct {
             t.join();
             self.flush_thread = null;
         }
+        // 第34轮：唤醒并 join 每组的 follower 落盘线程
+        for (self.groups.items) |g| {
+            g.wake_mutex.lockUncancelable(self.io);
+            g.wake_cond.broadcast(self.io);
+            g.wake_mutex.unlock(self.io);
+        }
+        for (self.groups.items) |g| {
+            if (g.sync_thread) |th| {
+                th.join();
+                g.sync_thread = null;
+            }
+        }
         // 时间窗模式：退出前把脏 WAL 刷干净，不留未落盘数据
         if (self.wal_sync == .window) self.flushWalOnce();
         if (self.serve_thread) |t| {
@@ -612,6 +628,13 @@ pub const Node = struct {
         };
         app_moved = true;
         try self.groups.append(self.gpa, g);
+        // 第34轮：strict 下每组一条 follower 落盘线程（原来单线程串行刷所有组，后面的组要白等前面的 fsync）
+        if (self.wal_sync == .strict) {
+            g.sync_thread = std.Thread.spawn(.{}, groupSyncThread, .{ self, g }) catch |e| blk: {
+                log.warn("节点 {d} 组 {d}：创建 follower 落盘线程失败（该组不会自动回包）：{s}", .{ self.id, id, @errorName(e) });
+                break :blk @as(?std.Thread, null);
+            };
+        }
         return g;
     }
 
@@ -676,79 +699,91 @@ pub const Node = struct {
     /// strict 模式做 follower 的组提交（每 ~1ms 把攒下的回包对应字节 fsync 一次再一起回包）。
     fn walWorkerThread(self: *Node) void {
         while (self.running.load(.acquire)) {
-            const ms: u64 = if (self.wal_sync == .window) self.wal_window_ms else 1;
-            std.Io.sleep(self.io, .{ .nanoseconds = ms * std.time.ns_per_ms }, .awake) catch {};
-            if (!self.running.load(.acquire)) break;
             if (self.wal_sync == .window) {
+                std.Io.sleep(self.io, .{ .nanoseconds = self.wal_window_ms * std.time.ns_per_ms }, .awake) catch {};
+                if (!self.running.load(.acquire)) break;
                 self.flushWalOnce();
             } else {
-                self.strictFollowerSyncOnce();
+                // 第34轮：strict 的 follower 落盘已改为每组一条线程（groupSyncThread），本线程只空转
+                std.Io.sleep(self.io, .{ .nanoseconds = 50 * std.time.ns_per_ms }, .awake) catch {};
             }
+        }
+    }
+
+    /// 第34轮：strict 下每组一条 follower 落盘线程：有待回包就立刻醒，只刷本组 WAL
+    fn groupSyncThread(self: *Node, g: *Group) void {
+        while (self.running.load(.acquire)) {
+            g.wake_mutex.lockUncancelable(self.io);
+            g.wake_cond.waitTimeout(self.io, &g.wake_mutex, .{ .duration = .{
+                .raw = .{ .nanoseconds = @as(i96, 5) * std.time.ns_per_ms },
+                .clock = .awake,
+            } }) catch {};
+            g.wake_mutex.unlock(self.io);
+            if (!self.running.load(.acquire)) break;
+            self.strictFollowerSyncGroup(g);
         }
     }
 
     /// strict 模式 follower 组提交：把 `g.deferred` 里等 fsync 的回包攒一批，
     /// 一次 `syncWal` 刷掉全部 pending（可能包含好几帧的数据），再一起把回包发出去。
-    fn strictFollowerSyncOnce(self: *Node) void {
-        for (self.groups.items) |g| {
-            var upto: Index = 0;
-            var n_deferred: usize = 0;
-            {
-                self.mutex.lockUncancelable(self.io);
-                n_deferred = g.deferred.items.len;
-                upto = g.raft.log.lastIndex(); // 本次 fsync 能覆盖到哪（必须在 fsync 之前取）
-                self.mutex.unlock(self.io);
-            }
-            if (n_deferred == 0) continue;
-            if (g.raft.durable_index >= upto) {
-                // 已落盘（别的路径刚 fsync 过）：直接把这批回包放出去
-            } else {
-                const fs0 = nowNs(self.io);
-                g.store_file.syncWal() catch |e| {
-                    log.err("节点 {d} 组 {d} follower WAL 后台落盘失败（{s}）：{s}，本轮不回包等下一轮", .{
-                        self.id, g.id, g.store_file.wal_path, @errorName(e),
-                    });
-                    continue;
-                };
-                _ = self.prof.fsync_n.fetchAdd(1, .monotonic);
-                _ = self.prof.fsync_ns.fetchAdd(nowNs(self.io) - fs0, .monotonic);
-            }
+    fn strictFollowerSyncGroup(self: *Node, g: *Group) void {
+        var upto: Index = 0;
+        var n_deferred: usize = 0;
+        {
+            self.mutex.lockUncancelable(self.io);
+            n_deferred = g.deferred.items.len;
+            upto = g.raft.log.lastIndex(); // 本次 fsync 能覆盖到哪（必须在 fsync 之前取）
+            self.mutex.unlock(self.io);
+        }
+        if (n_deferred == 0) return;
+        if (g.raft.durable_index >= upto) {
+            // 已落盘（别的路径刚 fsync 过）：直接把这批回包放出去
+        } else {
+            const fs0 = nowNs(self.io);
+            g.store_file.syncWal() catch |e| {
+                log.err("节点 {d} 组 {d} follower WAL 后台落盘失败（{s}）：{s}，本轮不回包等下一轮", .{
+                    self.id, g.id, g.store_file.wal_path, @errorName(e),
+                });
+                return;
+            };
+            _ = self.prof.fsync_n.fetchAdd(1, .monotonic);
+            _ = self.prof.fsync_ns.fetchAdd(nowNs(self.io) - fs0, .monotonic);
+        }
 
-            var out = Outbox{ .gpa = self.gpa };
-            defer out.deinit();
-            {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-                g.raft.markDurable(upto) catch |e| {
-                    log.err("节点 {d} 组 {d} follower 标记落盘失败（upto={d}）：{s}", .{ self.id, g.id, upto, @errorName(e) });
-                    continue;
+        var out = Outbox{ .gpa = self.gpa };
+        defer out.deinit();
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            g.raft.markDurable(upto) catch |e| {
+                log.err("节点 {d} 组 {d} follower 标记落盘失败（upto={d}）：{s}", .{ self.id, g.id, upto, @errorName(e) });
+                return;
+            };
+            self.processLocked(&out.list) catch |e| {
+                log.err("节点 {d} 组 {d} follower apply 出错：{s}", .{ self.id, g.id, @errorName(e) });
+            };
+            // 只放「已确认落盘」的回包：回包带的 match_index > upto 的留在队列里等下一轮
+            var i: usize = 0;
+            while (i < g.deferred.items.len) {
+                var o = g.deferred.items[i];
+                const need: Index = switch (o.msg.payload) {
+                    .append_entries_reply => |r| r.match_index,
+                    else => 0,
                 };
-                self.processLocked(&out.list) catch |e| {
-                    log.err("节点 {d} 组 {d} follower apply 出错：{s}", .{ self.id, g.id, @errorName(e) });
-                };
-                // 只放「已确认落盘」的回包：回包带的 match_index > upto 的留在队列里等下一轮
-                var i: usize = 0;
-                while (i < g.deferred.items.len) {
-                    var o = g.deferred.items[i];
-                    const need: Index = switch (o.msg.payload) {
-                        .append_entries_reply => |r| r.match_index,
-                        else => 0,
-                    };
-                    if (need <= upto) {
-                        out.list.append(self.gpa, o) catch {
-                            o.msg.deinit(self.gpa);
-                            _ = g.deferred.orderedRemove(i);
-                            continue;
-                        };
+                if (need <= upto) {
+                    out.list.append(self.gpa, o) catch {
+                        o.msg.deinit(self.gpa);
                         _ = g.deferred.orderedRemove(i);
-                    } else {
-                        i += 1;
-                    }
+                        return;
+                    };
+                    _ = g.deferred.orderedRemove(i);
+                } else {
+                    i += 1;
                 }
             }
-            self.flushOutbox(&out);
-            self.apply_cond.broadcast(self.io);
         }
+        self.flushOutbox(&out);
+        self.apply_cond.broadcast(self.io);
     }
 
     /// 时间窗组提交的刷盘线程（仅 `wal_sync == .window` 时启动）：每 `wal_window_ms` 把脏 WAL fsync 一次
@@ -1319,9 +1354,14 @@ pub const Node = struct {
                 sync_group = g;
             }
         }
-        _ = &sync_group;
         self.flushOutbox(&out);
         self.apply_cond.broadcast(self.io);
+        // 第34轮：本帧有回包被推迟到落盘之后 → 立刻叫醒本组的落盘线程
+        if (sync_group) |g| {
+            g.wake_mutex.lockUncancelable(self.io);
+            g.wake_cond.broadcast(self.io);
+            g.wake_mutex.unlock(self.io);
+        }
     }
 
     // ------------------------- 路由与转发 -------------------------
