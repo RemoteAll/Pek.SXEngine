@@ -79,6 +79,8 @@ const Group = struct {
 const Outbound = struct {
     group_id: u32,
     msg: Message,
+    /// 入发送队列的时刻（ns）：用来量「入队 → 写出」的排队延迟（诊断队头阻塞）
+    enq_ns: u64 = 0,
 };
 
 const Outbox = struct {
@@ -129,6 +131,13 @@ const Prof = struct {
     reconcile_ns: std.atomic.Value(u64) = .init(0),
     send_msgs: std.atomic.Value(u64) = .init(0),
     send_ns: std.atomic.Value(u64) = .init(0),
+    /// 发送队列排队延迟：入队 → 发送线程开始写（累计 / 最大）
+    send_queue_ns: std.atomic.Value(u64) = .init(0),
+    send_queue_max_ns: std.atomic.Value(u64) = .init(0),
+    /// 单条消息「编码 + 写出」的最大耗时（写阻塞的直接证据）
+    send_write_max_ns: std.atomic.Value(u64) = .init(0),
+    /// 空心跳（entries 为空）在队列里等过的最大时长
+    hb_queue_max_ns: std.atomic.Value(u64) = .init(0),
     /// follower 数据帧的 WAL fsync（锁外）次数与纳秒
     fsync_n: std.atomic.Value(u64) = .init(0),
     fsync_ns: std.atomic.Value(u64) = .init(0),
@@ -139,7 +148,6 @@ const Prof = struct {
     tick_send_ns: std.atomic.Value(u64) = .init(0),
     tick_gap_max_ns: std.atomic.Value(u64) = .init(0),
 };
-
 
 fn nowNs(io: std.Io) u64 {
     return @intCast(std.Io.Clock.real.now(io).nanoseconds);
@@ -174,8 +182,8 @@ pub const Node = struct {
     /// 每条 Raft 消息都新建 TCP 连接会导致发送线程吞吐暴跌（实测 4 节点基准从毫秒级退化到秒级），
     /// 并且对端每接受一条连接就 spawn 一个线程。写失败就关掉置 null，下条消息重连。
     peer_streams: []?std.Io.net.Stream = &.{},
-    /// 发送线程专用的帧组装缓冲（复用；仅 sendThread 访问，无锁）
-    send_buf: std.ArrayList(u8) = .empty,
+    /// 发送线程专用的帧组装缓冲（复用；仅该对端的 sendThread 访问，无锁）
+    send_bufs: []std.ArrayList(u8) = &.{},
     /// 活动连接数：stop 时等它归零再释放内存（避免连接线程还在用 self）
     active_conns: std.atomic.Value(u32) = .init(0),
     /// 已接受的连接清单：stop 时主动 close 这些长连接，让连接线程的 readFrame 立刻返回（否则线程不退出）
@@ -185,13 +193,15 @@ pub const Node = struct {
     serve_thread: ?std.Thread = null,
     // 发送线程：tick / 连接线程只入队，真正的 connect + 写帧在这里做
     // （对端宕机时 connect 可能阻塞 1~2 秒，不能让它阻塞选举计时）
-    send_mutex: std.Io.Mutex = .init,
-    send_cond: std.Io.Condition = .init,
+    // ★ 每对端一条发送线程：单线程时一个对端的 810KB 慢写会把发给另一个对端的心跳排在后面
+    //   （实测 vg1_c8：队列最大等待 313ms、心跳最大排队 25ms，单条写出最大 27ms）
+    send_lists: []std.ArrayList(Outbound) = &.{},
+    send_mutexes: []std.Io.Mutex = &.{},
+    send_conds: []std.Io.Condition = &.{},
+    send_threads: []?std.Thread = &.{},
     /// 「有新的 apply 进展」条件变量：proposeAndWait 等提交改成等它，不再 sleep 轮询
     /// （实测 Windows 上 1ms sleep 实际粒度 15.6ms，3 节点 3 副本每批 17ms 里 15ms 就是这一觉）
     apply_cond: std.Io.Condition = .init,
-    send_list: std.ArrayList(Outbound) = .empty,
-    send_thread: ?std.Thread = null,
 
     // ------------------------- 启动 / 停止 -------------------------
 
@@ -258,6 +268,18 @@ pub const Node = struct {
         self.peer_streams = try gpa.alloc(?std.Io.net.Stream, peers.len);
         @memset(self.peer_streams, null);
 
+        // 每对端发送队列 / 锁 / 条件变量 / 帧缓冲
+        self.send_lists = try gpa.alloc(std.ArrayList(Outbound), peers.len);
+        @memset(self.send_lists, .empty);
+        self.send_mutexes = try gpa.alloc(std.Io.Mutex, peers.len);
+        for (self.send_mutexes) |*m| m.* = .init;
+        self.send_conds = try gpa.alloc(std.Io.Condition, peers.len);
+        for (self.send_conds) |*c| c.* = .init;
+        self.send_threads = try gpa.alloc(?std.Thread, peers.len);
+        @memset(self.send_threads, null);
+        self.send_bufs = try gpa.alloc(std.ArrayList(u8), peers.len);
+        @memset(self.send_bufs, .empty);
+
         // 组 0：元数据组（成员 = --peers 的节点 id）
         const ids = try gpa.alloc(NodeId, peers.len);
         defer gpa.free(ids);
@@ -276,11 +298,13 @@ pub const Node = struct {
             self.running.store(false, .release);
             return e;
         };
-        self.send_thread = std.Thread.spawn(.{}, sendThread, .{self}) catch |e| {
-            log.err("启动节点 {d} 失败：创建发送线程出错：{s}", .{ cfg.id, @errorName(e) });
-            self.running.store(false, .release);
-            return e;
-        };
+        for (0..peers.len) |pi| {
+            self.send_threads[pi] = std.Thread.spawn(.{}, sendThread, .{ self, pi }) catch |e| {
+                log.err("启动节点 {d} 失败：创建发往对端 {d} 的发送线程出错：{s}", .{ cfg.id, peers[pi].id, @errorName(e) });
+                self.running.store(false, .release);
+                return e;
+            };
+        }
         if (self.wal_sync == .window) {
             self.flush_thread = std.Thread.spawn(.{}, flushThread, .{self}) catch |e| {
                 log.err("启动节点 {d} 失败：创建 WAL 刷盘线程出错：{s}", .{ cfg.id, @errorName(e) });
@@ -315,14 +339,19 @@ pub const Node = struct {
             t.join();
             self.serve_thread = null;
         }
-        // 唤醒并等发送线程退出（退出前会把队列里剩余消息发完/丢掉）
-        self.send_cond.broadcast(self.io);
-        if (self.send_thread) |t| {
-            t.join();
-            self.send_thread = null;
+        // 唤醒并等每对端的发送线程退出（退出前会把队列里剩余消息发完/丢掉）
+        for (self.send_conds) |*c| c.broadcast(self.io);
+        for (self.send_threads) |maybe_t| {
+            if (maybe_t) |t| t.join();
         }
-        for (self.send_list.items) |*o| o.msg.deinit(self.gpa);
-        self.send_list.deinit(self.gpa);
+        for (self.send_lists) |*l| {
+            for (l.items) |*o| o.msg.deinit(self.gpa);
+            l.deinit(self.gpa);
+        }
+        self.gpa.free(self.send_lists);
+        self.gpa.free(self.send_mutexes);
+        self.gpa.free(self.send_conds);
+        self.gpa.free(self.send_threads);
         // 关掉所有已接受的长连接，让仍在 readFrame 的连接线程立刻返回（否则它们永运不退出）
         {
             self.conn_mutex.lockUncancelable(self.io);
@@ -345,7 +374,8 @@ pub const Node = struct {
             if (maybe_s) |s| s.close(self.io);
         }
         self.gpa.free(self.peer_streams);
-        self.send_buf.deinit(self.gpa);
+        for (self.send_bufs) |*b| b.deinit(self.gpa);
+        self.gpa.free(self.send_bufs);
 
         // 诊断：写入路径分段计时汇总（每节点一行；只在真有写入时打）
         {
@@ -390,6 +420,17 @@ pub const Node = struct {
                 if (fn_n > 0) {
                     std.debug.print("[prof node{d}] follower 锁外 fsync: n={d} 平均={d}µs\n", .{
                         self.id, fn_n, D.avg(self.prof.fsync_ns.load(.monotonic), fn_n),
+                    });
+                }
+                const sn = self.prof.send_msgs.load(.monotonic);
+                if (sn > 0) {
+                    std.debug.print("[prof node{d}] send 队列: 消息={d} 平均等待={d}µs 最大等待={d}ms | 写出最大={d}ms | 心跳最大排队={d}ms\n", .{
+                        self.id,
+                        sn,
+                        D.avg(self.prof.send_queue_ns.load(.monotonic), sn),
+                        self.prof.send_queue_max_ns.load(.monotonic) / 1_000_000,
+                        self.prof.send_write_max_ns.load(.monotonic) / 1_000_000,
+                        self.prof.hb_queue_max_ns.load(.monotonic) / 1_000_000,
                     });
                 }
                 const tn = self.prof.tick_n.load(.monotonic);
@@ -877,52 +918,81 @@ pub const Node = struct {
     /// 把 outbox 交给发送线程（不阻塞当前线程）；所有权转移：消息由发送线程释放
     fn flushOutbox(self: *Node, out: *Outbox) void {
         if (out.list.items.len == 0) return;
-        self.send_mutex.lockUncancelable(self.io);
-        self.send_list.appendSlice(self.gpa, out.list.items) catch |e| {
-            self.send_mutex.unlock(self.io);
-            log.err("节点 {d} 入发送队列失败（内存不足）：{d} 条消息：{s}", .{ self.id, out.list.items.len, @errorName(e) });
-            return;
-        };
-        self.send_mutex.unlock(self.io);
-        // 所有权已搬到队列：只释放容器数组，不释放消息本身
+        {
+            const enq = nowNs(self.io);
+            for (out.list.items) |*o| o.enq_ns = enq;
+        }
+        for (out.list.items) |*o| {
+            const pi = self.peerIndex(o.msg.to) orelse {
+                log.warn("节点 {d} 丢弃发往未知对端 {d} 的消息（payload={s}）：对端不在 peers 里", .{
+                    self.id, o.msg.to, @tagName(o.msg.payload),
+                });
+                o.msg.deinit(self.gpa);
+                continue;
+            };
+            self.send_mutexes[pi].lockUncancelable(self.io);
+            self.send_lists[pi].append(self.gpa, o.*) catch |e| {
+                self.send_mutexes[pi].unlock(self.io);
+                log.err("节点 {d} 入发送队列失败（内存不足）：对端 {d} payload={s}：{s}", .{
+                    self.id, o.msg.to, @tagName(o.msg.payload), @errorName(e),
+                });
+                o.msg.deinit(self.gpa);
+                continue;
+            };
+            self.send_mutexes[pi].unlock(self.io);
+            self.send_conds[pi].signal(self.io);
+        }
+        // 每条消息的所有权已移交给各对端队列（或在上面的失败/未知对端分支释放）：只释放容器数组
         out.list.deinit(self.gpa);
         out.list = .empty;
-        self.send_cond.signal(self.io);
     }
 
-    fn sendThread(self: *Node) void {
+    fn sendThread(self: *Node, pi: usize) void {
         while (true) {
             var local: std.ArrayList(Outbound) = .empty;
             {
-                self.send_mutex.lockUncancelable(self.io);
-                if (self.send_list.items.len == 0) {
+                self.send_mutexes[pi].lockUncancelable(self.io);
+                if (self.send_lists[pi].items.len == 0) {
                     if (!self.running.load(.acquire)) {
-                        self.send_mutex.unlock(self.io);
+                        self.send_mutexes[pi].unlock(self.io);
                         break;
                     }
-                    self.send_cond.wait(self.io, &self.send_mutex) catch {};
-                    if (self.send_list.items.len == 0) {
-                        self.send_mutex.unlock(self.io);
+                    self.send_conds[pi].wait(self.io, &self.send_mutexes[pi]) catch {};
+                    if (self.send_lists[pi].items.len == 0) {
+                        self.send_mutexes[pi].unlock(self.io);
                         continue;
                     }
                 }
-                local = self.send_list;
-                self.send_list = .empty;
-                self.send_mutex.unlock(self.io);
+                local = self.send_lists[pi];
+                self.send_lists[pi] = .empty;
+                self.send_mutexes[pi].unlock(self.io);
             }
             defer local.deinit(self.gpa);
 
             const backoff_until = nowMs(self.io) + peer_down_backoff_ms;
             for (local.items) |*o| {
                 defer o.msg.deinit(self.gpa);
+                {
+                    const w0 = nowNs(self.io);
+                    if (o.enq_ns != 0 and w0 > o.enq_ns) {
+                        const waited = w0 - o.enq_ns;
+                        _ = self.prof.send_queue_ns.fetchAdd(waited, .monotonic);
+                        if (waited > self.prof.send_queue_max_ns.load(.monotonic)) {
+                            _ = self.prof.send_queue_max_ns.swap(waited, .monotonic);
+                        }
+                        if (o.msg.payload == .append_entries and o.msg.payload.append_entries.entries.len == 0) {
+                            if (waited > self.prof.hb_queue_max_ns.load(.monotonic)) {
+                                _ = self.prof.hb_queue_max_ns.swap(waited, .monotonic);
+                            }
+                        }
+                    }
+                }
                 self.sendOutbound(o) catch |e| {
                     // ★ 退避期内被跳过（PeerDown）**不能再延长退避窗口**：否则每个心跳都把它续 1s，
                     //   对端一旦被判宕机就永远不再重试 —— 节点重启后永远追不上（集成测试 rows=4 超时就是这么来的）。
                     //   只有真的发起连接并失败，才刷新退避窗口。
                     if (e == error.PeerDown) continue;
-                    if (self.peerIndex(o.msg.to)) |pi| {
-                        self.peer_down_until[pi].store(backoff_until, .release);
-                    }
+                    self.peer_down_until[pi].store(backoff_until, .release);
                     log.warn("节点 {d} 发送 Raft 消息失败：group={d} to={d} payload={s} 出错：{s}", .{
                         self.id, o.group_id, o.msg.to, @tagName(o.msg.payload), @errorName(e),
                     });
@@ -950,7 +1020,7 @@ pub const Node = struct {
 
         var hdr: [4]u8 = undefined;
         std.mem.writeInt(u32, &hdr, o.group_id, .little);
-        const buf = &self.send_buf;
+        const buf = &self.send_bufs[pi];
         buf.clearRetainingCapacity();
         const st0 = nowNs(self.io);
         try buf.appendSlice(self.gpa, &hdr);
@@ -961,8 +1031,12 @@ pub const Node = struct {
             self.peer_streams[pi] = null;
             return e;
         };
+        const spent = nowNs(self.io) - st0;
         _ = self.prof.send_msgs.fetchAdd(1, .monotonic);
-        _ = self.prof.send_ns.fetchAdd(nowNs(self.io) - st0, .monotonic);
+        _ = self.prof.send_ns.fetchAdd(spent, .monotonic);
+        if (spent > self.prof.send_write_max_ns.load(.monotonic)) {
+            _ = self.prof.send_write_max_ns.swap(spent, .monotonic);
+        }
         // 发送成功：清掉退避
         self.peer_down_until[pi].store(0, .release);
     }
@@ -1119,6 +1193,7 @@ pub const Node = struct {
         const t0 = nowNs(self.io);
 
         var idx: Index = 0;
+        var my_term: types.Term = 0;
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -1126,6 +1201,7 @@ pub const Node = struct {
             idx = g.raft.proposeNoSync(bytes) catch |e| {
                 return std.fmt.allocPrint(self.gpa, "ERR propose 失败：{s}", .{@errorName(e)});
             };
+            my_term = g.raft.term;
             try self.processLocked(&out.list);
         }
         const t1 = nowNs(self.io);
@@ -1156,6 +1232,25 @@ pub const Node = struct {
             // 等「有新进展」（其他线程 apply 后 broadcast），而不是 sleep 轮询
             self.mutex.lockUncancelable(self.io);
             if (g.raft.last_applied < idx) {
+                // ★ 提案已经不可能提交时**立刻返回**，不要干等 30s：
+                //   ① 本节点不再是 leader（选主抖动把任期抬走了）；② 该索引已被新 leader 的条目覆盖。
+                //   实测（§26）：strict 场景偶发 `ERR timeout 等待提交超时：group=3 index=7`，
+                //   sxbench 侧只有 `no_leader` 会重试 → 现在改成快速回 `ERR no_leader …`
+                //   （客户端（sxbench）收到 no_leader 会重放同一批，符合 Raft 客户端的常规做法）。
+                const idx_term: types.Term = g.raft.log.termAt(idx) orelse 0;
+                if (g.raft.role != .leader or idx_term != my_term) {
+                    const role_name = g.raft.role.name();
+                    const cur_term = g.raft.term;
+                    const leader = g.raft.leader_id orelse 0;
+                    const gid = g.id;
+                    self.mutex.unlock(self.io);
+                    log.warn("节点 {d} 组 {d} 提案 {d}（term={d}）在等提交时失去领导权：现 role={s} term={d} leader={d} 该索引当前 term={d} → 立即回 no_leader（不让客户端干等 {d}ms）", .{
+                        self.id, gid, idx, my_term, role_name, cur_term, leader, idx_term, timeout_ms,
+                    });
+                    return std.fmt.allocPrint(self.gpa, "ERR no_leader 等提交时失去领导权：group={d} index={d}（原 term={d}，现 term={d}，leader={d}）", .{
+                        gid, idx, my_term, cur_term, leader,
+                    });
+                }
                 const wait_ms = @min(deadline - now, 200);
                 self.apply_cond.waitTimeout(self.io, &self.mutex, .{ .duration = .{
                     .raw = .{ .nanoseconds = @as(i96, @intCast(wait_ms)) * std.time.ns_per_ms },
