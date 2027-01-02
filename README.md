@@ -13,7 +13,7 @@ Zig 0.17.1 实现的高性能时序数据库（架构对标 TDengine 3.0：内�
 - 快照 + WAL 截断、LZ 载荷压缩（等步长时间戳 + 值列 varint）、TTL 保留期删除 / 删表（`DROP_BEFORE` / `DROP_TABLE`）
 - 时序引擎：分块内存表（512 点/块）、时间窗聚合 INTERVAL、时间分区 + 分区级 TTL、SST 段落盘
   （手工 `FLUSH_SST` 或自动 `--sst-flush-rows`）、删表同步清段文件、段查询流式读
-- 一键回归 `tools/regression.ps1`：构建 + 62 个单元测试 + 4 个真实 TCP 集成测试 + bench 冒烟
+- 一键回归 `tools/regression.ps1`：构建 + 64 个单元测试 + 5 个真实 TCP 集成测试 + bench 冒烟
 
 ## 快速开始
 
@@ -64,6 +64,9 @@ SST 落盘（冷数据出内存）：`FLUSH_SST <table> <cutoff_ts>` 把 `ts < c
 （`<group_dir>/sst/<table>.<min_ts>.sst`，帧与 WAL 同一套压缩编码）并从内存移除；
 聚合 / 区间查询 / 窗口聚合 / 分区视图 / 快照都会自动合并段内数据（**流式读**，不把整段读进内存），
 重启或主从切换不丢；`DROP_TABLE` 会把该表的段文件一并删掉。
+
+段跨重启：快照里**只写段清单**（`op_register_segment`，不拷段内容）→ 重启后段仍留在磁盘、内存不会回涨，
+启动时会删掉段目录里不再被引用的**孤儿段**。
 
 自动 SST 落盘：`--sst-flush-rows=<n>`（表的**内存点数**超过 n 就把最旧整块落成段，默认 0 = 关）、
 `--sst-check-ms=<n>`（巡检间隔，默认 1000）、`--sst-keep-rows=<n>`（内存至少保留的点数，默认 4096 = 8 块，

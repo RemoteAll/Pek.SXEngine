@@ -721,6 +721,8 @@ pub const Node = struct {
                 }
                 log.info("节点 {d} 组 {d} 已按快照恢复：index={d} 命令={d} 字节={d}", .{ self.id, id, snap_index, cmds, p.len });
             }
+            // 第52轮：快照回放完 → 清掉 sst 目录里不再被引用的孤儿段（上次运行残留 / 旧快照的段）
+            _ = app.data.pruneOrphanSegments();
         }
 
         // 每个组用不同的随机种子：否则所有组选主结果一模一样（同一个节点当全部 vgroup 的 leader，
@@ -1889,6 +1891,7 @@ pub const Node = struct {
         defer prep.deinit(self.gpa);
         var dir: ?[]u8 = null;
         defer if (dir) |d| self.gpa.free(d);
+        var seg_seq: u64 = 0;
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -1910,9 +1913,10 @@ pub const Node = struct {
                 log.warn("节点 {d} 自动 SST：表 {s}（组 {d}）复制段目录失败：{s}", .{ self.id, table, gid, @errorName(e) });
                 return;
             };
+            seg_seq = eng.nextSegSeq();
         }
         // 锁外：建目录 + 写段文件 + fsync
-        const path = engine_mod.Engine.writeSegmentFile(self.gpa, self.io, dir.?, table, &prep) catch |e| {
+        const path = engine_mod.Engine.writeSegmentFile(self.gpa, self.io, dir.?, table, seg_seq, &prep) catch |e| {
             log.warn("节点 {d} 自动 SST：表 {s}（组 {d}）段文件写入失败（{d} 块 / {d} 点，内存未动）：{s}", .{
                 self.id, table, gid, prep.blocks, prep.points, @errorName(e),
             });

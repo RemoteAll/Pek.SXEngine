@@ -800,3 +800,167 @@ test "自动 SST 落盘：内存点数超阈值后落段（查询不变），DRO
     try std.testing.expectEqual(@as(usize, 0), left);
     std.debug.print("集成测试：DROP_TABLE 后 sst 目录无残留（{s}）\n", .{sst_dir_path});
 }
+
+test "自动 SST 落盘 + 重启：快照只带段清单，段仍在、内存不回涨、无孤儿段（1 节点）" {
+    _ = @import("test_options").rerun_nonce;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var port: u16 = 0;
+    {
+        const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try any.listen(io, .{ .reuse_address = true });
+        port = srv.socket.address.getPort();
+        srv.deinit(io);
+    }
+    const addr = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{port});
+    defer gpa.free(addr);
+    const dir = "zig-test-tmp/sx-it-sstrestart";
+    const snap_path = dir ++ "/group-1/snapshot";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const peers = [_]node_mod.PeerAddr{.{ .id = 1, .addr = addr }};
+    const cfg = node_mod.Config{
+        .id = 1,
+        .listen = addr,
+        .peers = &peers,
+        .data_dir = dir,
+        .tick_ms = 20,
+        .compact_min_entries = 4,
+        .wal_sync = .strict,
+        .sst_flush_rows = 1500,
+        .sst_check_ms = 100,
+        .sst_keep_rows = 512,
+    };
+    var node: ?*node_mod.Node = try node_mod.Node.start(gpa, io, cfg);
+    defer if (node) |n| n.stop();
+
+    const cc = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addr };
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "STATUS") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "role=leader") != null;
+        }
+    }.p);
+    {
+        const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
+        defer gpa.free(cmd);
+        const r = try ctl(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    {
+        const r = try ctl(io, addr, "CREATE_VGROUP 1 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const gi = groupInfo(x.io, x.addr, 1) catch return false;
+            return gi.role == .leader;
+        }
+    }.p);
+
+    // 写 4 批 × 1000 点（ts 连续，value=1）→ 4000 点
+    var bi: usize = 0;
+    while (bi < 4) : (bi += 1) {
+        var cmd: std.ArrayList(u8) = .empty;
+        defer cmd.deinit(gpa);
+        try cmd.appendSlice(gpa, "BATCH sst_r");
+        for (0..1000) |k| {
+            var buf: [48]u8 = undefined;
+            const part = try std.fmt.bufPrint(&buf, " {d} 1", .{bi * 1000 + k});
+            try cmd.appendSlice(gpa, part);
+        }
+        const r = try ctl(io, addr, cmd.items);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "AGG sst_r 0 1000000") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "count=4000") != null;
+        }
+    }.p);
+
+    // 等自动落盘（SHOW_TABLES 里 segs >= 1）
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "SHOW_TABLES 1") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "segs=") != null and std.mem.indexOf(u8, r, "segs=0") == null;
+        }
+    }.p);
+
+    // 再写 4 批（新 Raft 条目 → 触发下一份快照；此时快照应带段清单）
+    while (bi < 8) : (bi += 1) {
+        var cmd: std.ArrayList(u8) = .empty;
+        defer cmd.deinit(gpa);
+        try cmd.appendSlice(gpa, "BATCH sst_r");
+        for (0..1000) |k| {
+            var buf: [48]u8 = undefined;
+            const part = try std.fmt.bufPrint(&buf, " {d} 1", .{bi * 1000 + k});
+            try cmd.appendSlice(gpa, part);
+        }
+        const r = try ctl(io, addr, cmd.items);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    // 等快照文件里出现段清单（清单带着 ".sst" 文件名）
+    const sc = struct { io: std.Io, path: []const u8 }{ .io = io, .path = snap_path };
+    try waitUntil(io, 300, sc, struct {
+        fn p(x: @TypeOf(sc)) !bool {
+            const data = zzig.fsio.readFileAlloc(x.io, gpa, x.path, 1 << 30) catch return false;
+            defer gpa.free(data);
+            return std.mem.indexOf(u8, data, ".sst") != null;
+        }
+    }.p);
+
+    // 重启（同目录、同配置）
+    node.?.stop();
+    node = null;
+    node = try node_mod.Node.start(gpa, io, cfg);
+
+    // 重启后口径：总数仍是 8000（段 + 内存），且内存没有回涨到全量
+    try waitUntil(io, 400, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "AGG sst_r 0 10000000") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "count=8000") != null;
+        }
+    }.p);
+    {
+        const r = try ctl(io, addr, "SHOW_TABLES 1");
+        defer gpa.free(r);
+        std.debug.print("集成测试：重启后 SHOW_TABLES → {s}\n", .{r});
+        try std.testing.expect(std.mem.indexOf(u8, r, "rows=8000") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "segs=0") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "mem_rows=8000") == null);
+    }
+    // 段目录里的 .sst 文件数 == 表引用的段数（没留下孤儿）
+    const sst_dir_path = dir ++ "/group-1/sst";
+    var sst_files: usize = 0;
+    if (zzig.fsio.openDirIterable(io, sst_dir_path)) |d0| {
+        var d = d0;
+        defer d.close(io);
+        var it = d.iterate();
+        while (it.next(io) catch null) |e| {
+            if (std.mem.endsWith(u8, e.name, ".sst")) sst_files += 1;
+        }
+    } else |_| {}
+    try std.testing.expect(sst_files >= 1);
+    {
+        const r = try ctl(io, addr, "SHOW_TABLES 1");
+        defer gpa.free(r);
+        const at = std.mem.indexOf(u8, r, "segs=") orelse return error.TestUnexpectedResult;
+        var end = at + 5;
+        while (end < r.len and r[end] >= '0' and r[end] <= '9') end += 1;
+        const segs = try std.fmt.parseInt(usize, r[at + 5 .. end], 10);
+        try std.testing.expectEqual(segs, sst_files);
+        std.debug.print("集成测试：重启后段仍在（segs={d}，sst 文件 {d} 个，无孤儿）\n", .{ segs, sst_files });
+    }
+}

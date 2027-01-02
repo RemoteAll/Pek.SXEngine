@@ -223,6 +223,10 @@ pub const venc_int_delta: u8 = 2; // 精确整数 → zigzag varint 差值（计
 pub const op_drop_before: u8 = 5;
 /// 第45轮：删表。布局：`[6][u16 nl][name]`（表不存在时为空操作）。
 pub const op_drop_table: u8 = 6;
+/// 第52轮（快照里的段清单）：快照不再把段内容拷进去，只登记「哪些段文件属于这份快照」。
+/// 布局：`[7][u16 nl][table][u8 fl][file][i64 min_ts][i64 max_ts][u64 points]`。
+/// 只在快照里出现（不进 Raft 日志/WAL）：段只是内存的存放方式，逻辑数据不变。
+pub const op_register_segment: u8 = 7;
 
 pub const max_table_name = 256;
 pub const max_batch_rows = 65_536;
@@ -408,6 +412,32 @@ pub fn encodeDropTable(gpa: std.mem.Allocator, out: *std.ArrayList(u8), table: [
     try out.append(gpa, op_drop_table);
     try appendU16(out, gpa, @intCast(table.len));
     try out.appendSlice(gpa, table);
+}
+
+/// 第52轮：编码一条「登记段」命令（只写进快照，不进 Raft 日志）。
+/// `file_name` 只能是纯文件名（不带路径分隔符）；apply 时会再校验一次。
+pub fn encodeRegisterSegment(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    table: []const u8,
+    file_name: []const u8,
+    min_ts: i64,
+    max_ts: i64,
+    points: usize,
+) !void {
+    if (table.len == 0 or table.len > max_table_name) return error.BadTableName;
+    if (file_name.len == 0 or file_name.len > 255) return error.BadFileName;
+    if (min_ts > max_ts) return error.BadRange;
+    try out.append(gpa, op_register_segment);
+    try appendU16(out, gpa, @intCast(table.len));
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, @intCast(file_name.len));
+    try out.appendSlice(gpa, file_name);
+    try appendI64(out, gpa, min_ts);
+    try appendI64(out, gpa, max_ts);
+    var b8: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b8, @intCast(points), .little);
+    try out.appendSlice(gpa, &b8);
 }
 
 /// 第43/44轮 · 载荷压缩：把一条 `op_insert_batch` 命令压成紧凑帧。
@@ -1082,6 +1112,14 @@ pub const Engine = struct {
     /// 第49轮（SST 落盘）：IO 句柄与段目录（`enableSegments` 后才有值）
     io: ?std.Io = null,
     sst_dir: ?[]u8 = null,
+    /// 第52轮：段文件序号（单调递增，写进文件名）——删表重建后再落盘不会同名覆盖旧段文件
+    seg_seq: u64 = 0,
+
+    /// 第52轮：取下一个段文件序号（必须在持锁/单线程下取）
+    pub fn nextSegSeq(self: *Engine) u64 {
+        self.seg_seq += 1;
+        return self.seg_seq;
+    }
 
     pub fn init(gpa: std.mem.Allocator) Engine {
         return .{ .gpa = gpa, .block_gpa = gpa };
@@ -1172,8 +1210,9 @@ pub const Engine = struct {
                 const sg = t.segments.items[i];
                 if (sg.max_ts < cutoff) {
                     if (self.io) |io| {
-                        zzig.fsio.deleteFile(io, sg.path) catch |e| {
-                            log.warn("TTL：删段文件失败 {s}（{d} 点）：{s}", .{ sg.path, sg.points, @errorName(e) });
+                        zzig.fsio.deleteFile(io, sg.path) catch |e| switch (e) {
+                            error.FileNotFound => {},
+                            else => log.warn("TTL：删段文件失败 {s}（{d} 点）：{s}", .{ sg.path, sg.points, @errorName(e) }),
                         };
                     }
                     removed += sg.points;
@@ -1209,8 +1248,9 @@ pub const Engine = struct {
                         continue;
                     }
                     if (self.io) |io| {
-                        zzig.fsio.deleteFile(io, sg.path) catch |e| {
-                            log.warn("TTL：删段文件失败 {s}（{d} 点）：{s}", .{ sg.path, sg.points, @errorName(e) });
+                        zzig.fsio.deleteFile(io, sg.path) catch |e| switch (e) {
+                            error.FileNotFound => {},
+                            else => log.warn("TTL：删段文件失败 {s}（{d} 点）：{s}", .{ sg.path, sg.points, @errorName(e) }),
                         };
                     }
                     self.gpa.free(sg.path);
@@ -1310,10 +1350,11 @@ pub const Engine = struct {
         return try self.encodeSegmentBlocks(table, t, n);
     }
 
-    /// 第50轮：把准备好的段写到 `<dir>/<table>.<min_ts>.sst`（建目录 + 写入 + fsync）。
+    /// 第50轮：把准备好的段写到 `<dir>/<table>.<min_ts>.<seq>.sst`（建目录 + 写入 + fsync）。
     /// **不要在持节点锁时调用**（fsync 可能几十毫秒）。返回路径（调用方 gpa 分配，交给 commitSegment 接管）。
-    pub fn writeSegmentFile(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, table: []const u8, prep: *const PreparedSegment) ![]u8 {
-        const path = try std.fmt.allocPrint(gpa, "{s}/{s}.{d}.sst", .{ dir, table, prep.min_ts });
+    /// 第52轮：文件名带 `seq`（引擎单调序号）—— 光用 min_ts 的话，删表重建再落盘会撞名覆盖旧文件。
+    pub fn writeSegmentFile(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, table: []const u8, seq: u64, prep: *const PreparedSegment) ![]u8 {
+        const path = try std.fmt.allocPrint(gpa, "{s}/{s}.{d}.{d}.sst", .{ dir, table, prep.min_ts, seq });
         errdefer gpa.free(path);
         zzig.fsio.makePath(io, dir) catch |e| {
             log.warn("SST 落盘：建目录 {s}（表 {s}）失败：{s}", .{ dir, table, @errorName(e) });
@@ -1376,7 +1417,7 @@ pub const Engine = struct {
         var prep = (try self.prepareSegmentBefore(table, cutoff)) orelse return null;
         defer prep.deinit(self.gpa);
         if (prep.blocks == 0) return 0;
-        const path = try writeSegmentFile(self.gpa, io, dir, table, &prep);
+        const path = try writeSegmentFile(self.gpa, io, dir, table, self.nextSegSeq(), &prep);
         if (!self.commitSegment(table, &prep, path)) return error.SegmentCommitFailed;
         return prep.points;
     }
@@ -1422,8 +1463,10 @@ pub const Engine = struct {
         if (t.segments.items.len > 0) {
             if (self.io) |io| {
                 for (t.segments.items) |sg| {
-                    zzig.fsio.deleteFile(io, sg.path) catch |e| {
-                        log.warn("删表 {s}：删段文件 {s}（{d} 点）失败（文件残留需人工清理）：{s}", .{ name, sg.path, sg.points, @errorName(e) });
+                    zzig.fsio.deleteFile(io, sg.path) catch |e| switch (e) {
+                        // 第52轮：文件已不在（快照重放时文件就缺 / 已被清）不算错
+                        error.FileNotFound => {},
+                        else => log.warn("删表 {s}：删段文件 {s}（{d} 点）失败（文件残留需人工清理）：{s}", .{ name, sg.path, sg.points, @errorName(e) }),
                     };
                 }
             } else {
@@ -1593,6 +1636,47 @@ pub const Engine = struct {
                 if (nl == 0 or nl > max_table_name) return error.BadCommand;
                 if (data.len != 3 + @as(usize, nl)) return error.BadCommand;
                 _ = self.dropTable(data[3 .. 3 + nl]);
+            },
+            op_register_segment => {
+                // 第52轮（快照里的段清单）：只登记元数据 + 校验文件在不在，不搬数据
+                if (data.len < 3) return error.Truncated;
+                const nl = std.mem.readInt(u16, data[1..3], .little);
+                if (nl == 0 or nl > max_table_name) return error.BadCommand;
+                var pos: usize = 3 + nl;
+                if (data.len < pos + 1) return error.Truncated;
+                const fl: usize = data[pos];
+                pos += 1;
+                if (fl == 0 or pos + fl + 24 != data.len) return error.BadCommand;
+                const name = data[3 .. 3 + nl];
+                const fname = data[pos .. pos + fl];
+                // 文件名只能是纯文件名：防快照里被注入路径（上跳/子目录）
+                if (std.mem.indexOfAny(u8, fname, "/\\") != null or std.mem.indexOf(u8, fname, "..") != null) {
+                    log.err("引擎：段清单文件名非法（表 {s}，{s}）—— 拒绝", .{ name, fname });
+                    return error.BadCommand;
+                }
+                pos += fl;
+                const min_ts = std.mem.readInt(i64, data[pos..][0..8], .little);
+                const max_ts = std.mem.readInt(i64, data[pos + 8 ..][0..8], .little);
+                const raw_points = std.mem.readInt(u64, data[pos + 16 ..][0..8], .little);
+                if (min_ts > max_ts) return error.BadCommand;
+                const points = std.math.cast(usize, raw_points) orelse return error.BadCommand;
+                const dir = self.sst_dir orelse return error.NoSstDir;
+                const t = try self.findOrCreateTable(name);
+                const path = try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ dir, fname });
+                errdefer self.gpa.free(path);
+                if (self.io) |io| {
+                    if (!zzig.fsio.exists(io, path)) {
+                        log.err("引擎：段清单引用的段文件不存在（表 {s}，{d} 点，{d}..{d}）：{s} —— 该段数据缺失", .{ name, points, min_ts, max_ts, path });
+                    }
+                }
+                try t.segments.append(self.gpa, .{
+                    .path = path,
+                    .min_ts = min_ts,
+                    .max_ts = max_ts,
+                    .points = points,
+                });
+                t.gen += 1;
+                log.info("引擎：段清单登记 {s} ← {s}（{d} 点，{d}..{d}）", .{ name, fname, points, min_ts, max_ts });
             },
             else => return error.BadCommand,
         }
@@ -1862,65 +1946,75 @@ pub const Engine = struct {
         return self.dropBefore(table, alignPartitionCutoff(partition_ms, cutoff));
     }
 
-    /// 第50轮：把段文件里的帧（`[u32 len][frame]`）原样追加到快照缓冲（**流式**，不整段读入内存）。
-    /// 读不完整只 warn（快照会缺这段数据），不中断整份快照。
-    fn appendSegmentFrames(self: *const Engine, io: std.Io, seg: *const Segment, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) void {
-        _ = self;
-        const file = zzig.fsio.cwd().openFile(io, seg.path, .{}) catch |e| {
-            log.warn("快照：读段失败 {s}（{d} 点）—— 快照将缺这段数据：{s}", .{ seg.path, seg.points, @errorName(e) });
-            return;
+    /// 第52轮：删掉 sst 目录里**当前状态没有引用**的段文件（上次运行残留 / 已删表/已过期但没收尾的段）。
+    /// 为什么需要：快照只带段清单（§52 起），不在清单里的文件属于旧状态，重启后无人引用。
+    /// **必须在快照回放完成之后**调用（此时 segments 清单才确定）。返回删掉的文件数。
+    pub fn pruneOrphanSegments(self: *Engine) usize {
+        const io = self.io orelse return 0;
+        const dir = self.sst_dir orelse return 0;
+        var keep = std.StringHashMap(void).init(self.gpa);
+        defer keep.deinit();
+        for (self.order.items) |t| {
+            for (t.segments.items) |sg| {
+                keep.put(std.fs.path.basename(sg.path), {}) catch continue;
+            }
+        }
+        var d = zzig.fsio.openDirIterable(io, dir) catch |e| switch (e) {
+            error.FileNotFound => return 0,
+            else => {
+                log.warn("SST 清理：打开段目录 {s} 失败（跳过清理）：{s}", .{ dir, @errorName(e) });
+                return 0;
+            },
         };
-        defer file.close(io);
-        var hdr: [12]u8 = undefined;
-        if (readFileExact(io, file, &hdr, seg.path, "段头") != hdr.len or !std.mem.eql(u8, hdr[0..8], segment_magic)) {
-            log.warn("快照：段格式非法/截断 {s}（{d} 点）—— 已跳过", .{ seg.path, seg.points });
-            return;
+        defer d.close(io);
+        var removed: usize = 0;
+        var it = d.iterate();
+        while (true) {
+            const maybe_entry = it.next(io) catch |e| {
+                log.warn("SST 清理：遍历段目录 {s} 出错（停止遍历）：{s}", .{ dir, @errorName(e) });
+                break;
+            };
+            const entry = maybe_entry orelse break;
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".sst")) continue;
+            if (keep.contains(entry.name)) continue;
+            const full = std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ dir, entry.name }) catch continue;
+            defer self.gpa.free(full);
+            zzig.fsio.deleteFile(io, full) catch |e| {
+                log.warn("SST 清理：删孤儿段 {s} 失败：{s}", .{ full, @errorName(e) });
+                continue;
+            };
+            removed += 1;
+            log.info("SST 清理：删除孤儿段 {s}", .{full});
         }
-        const n_frames = std.mem.readInt(u32, hdr[8..12], .little);
-        var frame: std.ArrayList(u8) = .empty;
-        defer frame.deinit(gpa);
-        var b4: [4]u8 = undefined;
-        var i: u32 = 0;
-        while (i < n_frames) : (i += 1) {
-            if (readFileExact(io, file, &b4, seg.path, "帧长度") != b4.len) {
-                log.warn("快照：段 {s} 第 {d}/{d} 帧长度头缺失，快照将缺后续数据", .{ seg.path, i + 1, n_frames });
-                return;
-            }
-            const flen = std.mem.readInt(u32, &b4, .little);
-            if (flen == 0 or flen > (1 << 26)) {
-                log.warn("快照：段 {s} 第 {d}/{d} 帧长度非法（{d} 字节），快照将缺后续数据", .{ seg.path, i + 1, n_frames, flen });
-                return;
-            }
-            frame.clearRetainingCapacity();
-            frame.resize(gpa, flen) catch |e| {
-                log.err("快照：段 {s} 第 {d}/{d} 帧分配 {d} 字节出错：{s}", .{ seg.path, i + 1, n_frames, flen, @errorName(e) });
-                return;
-            };
-            if (readFileExact(io, file, frame.items, seg.path, "帧内容") != flen) {
-                log.warn("快照：段 {s} 第 {d}/{d} 帧内容不完整，快照将缺后续数据", .{ seg.path, i + 1, n_frames });
-                return;
-            }
-            out.appendSlice(gpa, &b4) catch |e| {
-                log.err("快照：段 {s} 帧长度追写到快照缓冲失败：{s}", .{ seg.path, @errorName(e) });
-                return;
-            };
-            out.appendSlice(gpa, frame.items) catch |e| {
-                log.err("快照：段 {s} 第 {d}/{d} 帧（{d} 字节）追写到快照缓冲失败：{s}", .{ seg.path, i + 1, n_frames, flen, @errorName(e) });
-                return;
-            };
+        if (removed > 0) {
+            log.info("SST 清理：段目录 {s} 删掉 {d} 个孤儿段文件（保留 {d} 个被引用）", .{ dir, removed, keep.count() });
         }
+        return removed;
     }
 
     /// 快照序列化：每块编一条 insert_batch 命令（前面带 u32 长度），恢复时喂回 applyCommand 即可
-    /// 第49轮：已落盘的段（SST）也算快照内容（帧原样拷入；恢复后全在内存，可再次落盘）
+    /// 第52轮：已落盘的段（SST）**只写清单**（`op_register_segment`）—— 段内容就在磁盘文件里（已 fsync），
+    /// 不再把段内容拷进快照：快照体积 / 锁内序列化时间都小，重启后段留在段文件里、内存不回涨。
     pub fn writeSnapshot(self: *const Engine, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
         for (self.order.items) |t| {
-            if (t.segments.items.len > 0) {
-                if (self.io) |io| {
-                    for (t.segments.items) |*sg| self.appendSegmentFrames(io, sg, gpa, out);
-                } else {
-                    log.warn("快照：引擎 IO 未初始化，表 {s} 的 {d} 个段未写入快照", .{ t.name, t.segments.items.len });
+            // 段清单（先于该表的内存块）：恢复时先登记段，再回放内存块
+            for (t.segments.items) |sg| {
+                if (self.sst_dir == null) {
+                    log.warn("快照：表 {s} 有 {d} 个段但引擎未启用段目录，清单无法写入（重启后这些段会变成孤儿）", .{ t.name, t.segments.items.len });
+                    break;
                 }
+                var cmd: std.ArrayList(u8) = .empty;
+                defer cmd.deinit(gpa);
+                const fname = std.fs.path.basename(sg.path);
+                encodeRegisterSegment(gpa, &cmd, t.name, fname, sg.min_ts, sg.max_ts, sg.points) catch |e| {
+                    log.err("快照：表 {s} 段 {s} 清单编码失败（该段重启后会丢）：{s}", .{ t.name, fname, @errorName(e) });
+                    continue;
+                };
+                var b4: [4]u8 = undefined;
+                std.mem.writeInt(u32, &b4, @intCast(cmd.items.len), .little);
+                try out.appendSlice(gpa, &b4);
+                try out.appendSlice(gpa, cmd.items);
             }
             var it = t.iterFrom(0);
             while (it.next()) |b| {
@@ -2788,20 +2882,29 @@ test "SST：flushToSegment 落盘后内存变少，聚合/取行/窗口/快照�
     try std.testing.expectEqual(@as(usize, 2000), total);
     try std.testing.expectEqual(@as(i64, 0), buckets.items[0].start_ts);
 
-    // 快照必须带上段内容：写快照 → 新引擎回放 → 聚合一致
+    // 第52轮：快照只带段清单（不拷段内容）→ 新引擎开同段目录、回放快照：
+    // 段被登记（数据留在段文件里）、内存只恢复内存部分、聚合仍一致
     var snap: std.ArrayList(u8) = .empty;
     defer snap.deinit(gpa);
     try eng.writeSnapshot(gpa, &snap);
     var eng2 = Engine.init(gpa);
     defer eng2.deinit();
+    try eng2.enableSegments(io, dir);
     var pos: usize = 0;
+    var saw_register = false;
     while (pos + 4 <= snap.items.len) {
         const clen = std.mem.readInt(u32, snap.items[pos..][0..4], .little);
         pos += 4;
         if (pos + clen > snap.items.len) break;
+        if (snap.items[pos] == op_register_segment) saw_register = true;
         try eng2.applyCommand(snap.items[pos .. pos + clen]);
         pos += clen;
     }
+    try std.testing.expect(saw_register);
+    const t2 = eng2.getTable("sst_t").?;
+    try std.testing.expectEqual(@as(usize, 1), t2.segments.items.len);
+    try std.testing.expectEqual(@as(usize, 512), t2.segPoints());
+    try std.testing.expectEqual(@as(usize, 1488), t2.rowCount());
     const agg2 = eng2.aggregate("sst_t", 0, 100_000).?;
     try std.testing.expectEqual(agg_before.count, agg2.count);
     try std.testing.expectEqual(agg_before.sum, agg2.sum);
@@ -2907,7 +3010,7 @@ test "SST：自动落盘（keep-last）—— 尾块留内存、段+内存一致
     try std.testing.expectEqual(@as(usize, 2048), prep.points);
     try std.testing.expectEqual(@as(i64, 0), prep.min_ts);
     try std.testing.expectEqual(@as(i64, 2047), prep.max_ts);
-    const path = try Engine.writeSegmentFile(gpa, io, dir, "auto_sst", &prep);
+    const path = try Engine.writeSegmentFile(gpa, io, dir, "auto_sst", 1, &prep);
     try std.testing.expect(eng.commitSegment("auto_sst", &prep, path));
     const t = eng.getTable("auto_sst").?;
     try std.testing.expectEqual(@as(usize, 952), t.rowCount());
@@ -2934,7 +3037,7 @@ test "SST：自动落盘（keep-last）—— 尾块留内存、段+内存一致
     var prep2 = (try eng.prepareSegmentKeepLast("auto_sst", 1, 1024)).?;
     defer prep2.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 1), prep2.blocks);
-    const path2 = try Engine.writeSegmentFile(gpa, io, dir, "auto_sst", &prep2);
+    const path2 = try Engine.writeSegmentFile(gpa, io, dir, "auto_sst", 2, &prep2);
     try std.testing.expect(zzig.fsio.exists(io, path2));
     try eng.applyCommand(one.items); // 再写一点 → gen+1
     try std.testing.expect(!eng.commitSegment("auto_sst", &prep2, path2));
@@ -3034,4 +3137,115 @@ test "SST：段文件被截断时流式读只 warn 不崩（已读部分仍返�
     defer snap.deinit(gpa);
     try eng.writeSnapshot(gpa, &snap);
     try std.testing.expect(snap.items.len > 0);
+}
+
+test "SST：段清单命令（op_register_segment）登记段；坏数据被拒" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeRegisterSegment(gpa, &cmd, "t", "t.0.1.sst", 0, 511, 512);
+
+    // 未启用段目录 → NoSstDir（不静默忽略）
+    try std.testing.expectError(error.NoSstDir, eng.applyCommand(cmd.items));
+
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = "zig-test-tmp/sx-sst-7";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try eng.enableSegments(io, dir);
+
+    try eng.applyCommand(cmd.items);
+    const t = eng.getTable("t").?;
+    try std.testing.expectEqual(@as(usize, 1), t.segments.items.len);
+    try std.testing.expectEqual(@as(i64, 0), t.segments.items[0].min_ts);
+    try std.testing.expectEqual(@as(i64, 511), t.segments.items[0].max_ts);
+    try std.testing.expectEqual(@as(usize, 512), t.segments.items[0].points);
+    // 路径由 段目录 + 清单里的文件名 拼出
+    try std.testing.expect(std.mem.endsWith(u8, t.segments.items[0].path, "/t.0.1.sst"));
+
+    // 文件名带路径分隔符 / 上跳 → 拒
+    var bad: std.ArrayList(u8) = .empty;
+    defer bad.deinit(gpa);
+    try encodeRegisterSegment(gpa, &bad, "t", "../evil.sst", 0, 1, 1);
+    try std.testing.expectError(error.BadCommand, eng.applyCommand(bad.items));
+    bad.clearRetainingCapacity();
+    try encodeRegisterSegment(gpa, &bad, "t", "sub/x.sst", 0, 1, 1);
+    try std.testing.expectError(error.BadCommand, eng.applyCommand(bad.items));
+    // 截断 / 长度对不上 → 拒
+    try std.testing.expectError(error.Truncated, eng.applyCommand(cmd.items[0..4]));
+    try std.testing.expectError(error.BadCommand, eng.applyCommand(cmd.items[0 .. cmd.items.len - 1]));
+    // 范围倒挂（min > max）→ 编码时就拒
+    bad.clearRetainingCapacity();
+    try std.testing.expectError(error.BadRange, encodeRegisterSegment(gpa, &bad, "t", "a.sst", 10, 5, 1));
+}
+
+test "SST：启动清理孤儿段（pruneOrphanSegments 只删不被引用的、保留快照引用的）" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = "zig-test-tmp/sx-sst-8";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..1500) |i| {
+        try pts.append(gpa, .{ .ts = @intCast(i), .value = 1.0 });
+    }
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "prune_t", pts.items);
+    try eng.applyCommand(cmd.items);
+    try std.testing.expectEqual(@as(usize, 1024), (try eng.flushToSegment("prune_t", 1024)).?);
+    const seg_path = try gpa.dupe(u8, eng.getTable("prune_t").?.segments.items[0].path);
+    defer gpa.free(seg_path);
+
+    // 造两个干扰文件：孤儿 .sst（该删）、非 .sst（不该动）
+    const orphan = try std.fmt.allocPrint(gpa, "{s}/orphan.0.9.sst", .{dir});
+    defer gpa.free(orphan);
+    try zzig.fsio.writeFile(io, orphan, "SXSST001........");
+    const other = try std.fmt.allocPrint(gpa, "{s}/keep.txt", .{dir});
+    defer gpa.free(other);
+    try zzig.fsio.writeFile(io, other, "x");
+
+    // 快照（只带段清单）→ 新引擎（模拟重启）回放 → 只引用 seg_path
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(gpa);
+    try eng.writeSnapshot(gpa, &snap);
+    var eng2 = Engine.init(gpa);
+    defer eng2.deinit();
+    try eng2.enableSegments(io, dir);
+    var pos: usize = 0;
+    while (pos + 4 <= snap.items.len) {
+        const clen = std.mem.readInt(u32, snap.items[pos..][0..4], .little);
+        pos += 4;
+        if (pos + clen > snap.items.len) break;
+        try eng2.applyCommand(snap.items[pos .. pos + clen]);
+        pos += clen;
+    }
+    try std.testing.expectEqual(@as(usize, 1), eng2.getTable("prune_t").?.segments.items.len);
+
+    // 孤儿 .sst 被删、被引用的保留、非 .sst 不动
+    try std.testing.expectEqual(@as(usize, 1), eng2.pruneOrphanSegments());
+    try std.testing.expect(!zzig.fsio.exists(io, orphan));
+    try std.testing.expect(zzig.fsio.exists(io, seg_path));
+    try std.testing.expect(zzig.fsio.exists(io, other));
+    // 数据仍读得出（段 1024 + 内存 476 = 1500）
+    try std.testing.expectEqual(@as(usize, 1500), eng2.aggregate("prune_t", 0, 100_000).?.count);
+    // 再调一次已无孤儿 → 0
+    try std.testing.expectEqual(@as(usize, 0), eng2.pruneOrphanSegments());
+    // 段目录不存在（新组）→ 0，不报错
+    var eng3 = Engine.init(gpa);
+    defer eng3.deinit();
+    try eng3.enableSegments(io, "zig-test-tmp/sx-sst-8-none");
+    try std.testing.expectEqual(@as(usize, 0), eng3.pruneOrphanSegments());
 }
