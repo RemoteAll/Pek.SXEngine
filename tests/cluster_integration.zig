@@ -1145,6 +1145,28 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
         try std.testing.expect(std.mem.indexOf(u8, r, "\n0 2 1\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, r, "\n800 2 17") != null);
     }
+    // 第75轮：FILL（空桶补齐）—— ts BETWEEN 0 AND 200 + INTERVAL(50ms)：
+    // 有数据的桶是 0（ts 0）/ 100（ts 100）/ 200（ts 200），50 与 150 是空桶
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t WHERE ts BETWEEN 0 AND 200 INTERVAL(50ms) FILL(VALUE, -1)");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=start_ts,count rows=5"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n0 1\n50 -1\n100 1\n150 -1\n200 1") != null);
+        const r2 = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t WHERE ts BETWEEN 0 AND 200 INTERVAL(50ms) FILL(NULL)");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.indexOf(u8, r2, "\n50 NULL\n100 1\n150 NULL") != null);
+        const r3 = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t WHERE ts BETWEEN 0 AND 200 INTERVAL(50ms) FILL(PREV)");
+        defer gpa.free(r3);
+        try std.testing.expect(std.mem.indexOf(u8, r3, "\n0 1\n50 1\n100 1\n150 1\n200 1") != null);
+        // LINEAR：sum(v) 在有数据的桶是 0 / 1 / 2 → 中间桶插值 0.5 / 1.5
+        const r4 = try ctlRetry(io, addr, "SELECT sum(v) FROM sql_t WHERE ts BETWEEN 0 AND 200 INTERVAL(50ms) FILL(LINEAR)");
+        defer gpa.free(r4);
+        try std.testing.expect(std.mem.indexOf(u8, r4, "\n0 0\n50 0.5\n100 1\n150 1.5\n200 2") != null);
+        // FILL(NONE) = 老行为（只输出非空桶）
+        const r5 = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t WHERE ts BETWEEN 0 AND 200 INTERVAL(50ms) FILL(NONE)");
+        defer gpa.free(r5);
+        try std.testing.expect(std.mem.startsWith(u8, r5, "OK cols=start_ts,count rows=3"));
+    }
     // 严格不等号：ts > 100 AND ts < 900 → ts 200..800 共 7 点
     {
         const r = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t WHERE ts > 100 AND ts < 900");

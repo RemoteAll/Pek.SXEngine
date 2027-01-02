@@ -20,6 +20,7 @@
 //! - `<cond>`：`ts >= A`、`ts > A`、`ts <= B`、`ts < B`、`ts = X`，可用 `AND` 连接；也支持 `ts BETWEEN A AND B`（闭区间）
 //! - 第74轮：`<数值列> <比较符> <数字>` 值列过滤（`WHERE v > 100 AND v < 200`）——
 //!   同一个数值列最多 4 条 AND；右边是数字才算值列条件（字符串仍是 tag 条件）
+//! - 第75轮：`FILL(NONE|NULL|PREV|LINEAR|VALUE, <数>)` 窗口空桶填充（必须配合 INTERVAL）
 //! - `<dur>`：`1000`（毫秒）、`500ms`、`10s`、`5m`、`1h`、`1d`
 //!
 //! 列名 → 列下标的解析在 `cluster/node.zig`（那里能看到表 schema）；本文件只做词法/语法。
@@ -70,6 +71,20 @@ pub const TagOp = enum {
     in_set,
 };
 
+/// 第75轮（FILL）：窗口聚合的空桶填充策略（`INTERVAL(...) FILL(...)`）
+/// - `none`：不填（默认行为，只输出非空桶）
+/// - `null_`：空桶的输出列写 `NULL`
+/// - `prev`：用前一个非空桶的值
+/// - `linear`：用前后两个非空桶线性插值（缺一端 → `NULL`）
+/// - `value`：所有输出列填同一个常数
+pub const FillMode = union(enum) {
+    none,
+    null_,
+    value: f64,
+    prev,
+    linear,
+};
+
 /// 第74轮（值列过滤）：`WHERE v > 100` / `mem <= 50` —— 数值列的比较条件（同一个列可多条 AND）
 pub const ValCond = struct {
     name: []u8,
@@ -114,6 +129,8 @@ pub const Stmt = struct {
     tag_filters: []TagCond = &.{},
     /// 第74轮（值列过滤）：`WHERE v > 100` 这类数值列条件（同一个数值列、最多 4 条 AND）
     val_filters: []ValCond = &.{},
+    /// 第75轮（FILL）：空桶填充策略（只在带 INTERVAL 时有意义；null = 没写 FILL）
+    fill: ?FillMode = null,
     /// 第59轮（超级表）：`GROUP BY <tag>[, <tag>…]`（最多 max_tags 个）
     group_bys: [][]u8 = &.{},
 
@@ -586,6 +603,47 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
             }
             continue;
         }
+        if (std.ascii.eqlIgnoreCase(t.text, "fill")) {
+            // 第75轮：FILL(NONE|NULL|PREV|LINEAR|VALUE, <数>)
+            const lp = sc.next();
+            if (lp.kind != .lparen)
+                return .{ .fail = try std.fmt.allocPrint(gpa, "FILL 后面需要括号：FILL(NONE) / FILL(NULL) / FILL(PREV) / FILL(LINEAR) / FILL(VALUE, <数>)（实际：{s}）", .{tokText(lp)}) };
+            const kt = sc.next();
+            if (kt.kind != .ident)
+                return .{ .fail = try std.fmt.allocPrint(gpa, "FILL 里需要 NONE / NULL / PREV / LINEAR / VALUE（实际：{s}）", .{tokText(kt)}) };
+            var mode: FillMode = undefined;
+            if (std.ascii.eqlIgnoreCase(kt.text, "none")) {
+                mode = .none;
+            } else if (std.ascii.eqlIgnoreCase(kt.text, "null")) {
+                mode = .null_;
+            } else if (std.ascii.eqlIgnoreCase(kt.text, "prev")) {
+                mode = .prev;
+            } else if (std.ascii.eqlIgnoreCase(kt.text, "linear")) {
+                mode = .linear;
+            } else if (std.ascii.eqlIgnoreCase(kt.text, "value")) {
+                const comma = sc.next();
+                if (comma.kind != .comma)
+                    return .{ .fail = try std.fmt.allocPrint(gpa, "FILL(VALUE, <数>) 里 VALUE 后面需要逗号（实际：{s}）", .{tokText(comma)}) };
+                const num = sc.next();
+                if (num.kind != .number)
+                    return .{ .fail = try std.fmt.allocPrint(gpa, "FILL(VALUE, <数>) 里的数非法（实际：{s}）", .{tokText(num)}) };
+                const x = std.fmt.parseFloat(f64, num.text) catch |e| return .{ .fail = try std.fmt.allocPrint(
+                    gpa,
+                    "FILL(VALUE, <数>) 里的数非法：{s}（{s}）",
+                    .{ num.text, @errorName(e) },
+                ) };
+                if (!std.math.isFinite(x))
+                    return .{ .fail = try std.fmt.allocPrint(gpa, "FILL(VALUE, <数>) 里的数必须是有限数（实际：{s}）", .{num.text}) };
+                mode = .{ .value = x };
+            } else {
+                return .{ .fail = try std.fmt.allocPrint(gpa, "FILL 只支持 NONE / NULL / PREV / LINEAR / VALUE, <数>（实际：{s}）", .{kt.text}) };
+            }
+            const rp = sc.next();
+            if (rp.kind != .rparen)
+                return .{ .fail = try std.fmt.allocPrint(gpa, "FILL(...) 缺少右括号（实际：{s}）", .{tokText(rp)}) };
+            stmt.fill = mode;
+            continue;
+        }
         if (std.ascii.eqlIgnoreCase(t.text, "offset")) {
             // 第65轮：OFFSET <非负整数>
             const n = sc.next();
@@ -614,6 +672,8 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
     }
     if (stmt.interval_ms != null and has_star)
         return .{ .fail = try std.fmt.allocPrint(gpa, "INTERVAL 只能和聚合函数一起用（如 SELECT count(*) FROM t INTERVAL(10s)）", .{}) };
+    if (stmt.fill != null and stmt.interval_ms == null)
+        return .{ .fail = try std.fmt.allocPrint(gpa, "FILL 只能和 INTERVAL 一起用（如 SELECT count(*) FROM t INTERVAL(10s) FILL(PREV)）", .{}) };
 
     stmt.projs = try projs.toOwnedSlice(gpa);
     stmt.tag_filters = try tag_filters.toOwnedSlice(gpa);
@@ -1279,6 +1339,56 @@ test "SQL 解析：SELECT * / 聚合 / WHERE / INTERVAL / LIMIT 正常解析" {
         }
     }
 
+    // 4a5) 第75轮：FILL
+    {
+        var r = try parseSelect(gpa, "SELECT count(*) FROM s7 INTERVAL(10s) FILL(PREV)");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expect(st.fill != null);
+                try std.testing.expect(st.fill.? == .prev);
+            },
+        }
+        var r2 = try parseSelect(gpa, "SELECT count(*) FROM s7 INTERVAL(10s) FILL(VALUE, -1.5) LIMIT 3");
+        switch (r2) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expectEqual(@as(f64, -1.5), st.fill.?.value);
+                try std.testing.expectEqual(@as(?usize, 3), st.limit);
+            },
+        }
+        var r3 = try parseSelect(gpa, "SELECT sum(v) FROM s7 INTERVAL(10s) FILL(LINEAR)");
+        switch (r3) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expect(st.fill.? == .linear);
+            },
+        }
+        var r4 = try parseSelect(gpa, "SELECT sum(v) FROM s7 INTERVAL(10s) FILL(NULL)");
+        switch (r4) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expect(st.fill.? == .null_);
+            },
+        }
+    }
+
     // 4a4) 第74轮：值列过滤 `WHERE v > 2.5 AND v <= 100`
     {
         var r = try parseSelect(gpa, "SELECT count(*) FROM s7 WHERE ts >= 1 AND v > 2.5 AND v <= 100");
@@ -1415,6 +1525,12 @@ test "SQL 解析：错误输入给出明确中文报错" {
     try Bad.expectFail("SELECT count(distinct) FROM t", "需要列名");
     try Bad.expectFail("SELECT DISTINCT * FROM t", "DISTINCT 后面需要列名");
     try Bad.expectFail("SELECT DISTINCT v, w FROM t", "只支持单列");
+    // 第75轮：FILL 相关报错
+    try Bad.expectFail("SELECT count(*) FROM t FILL(PREV)", "只能和 INTERVAL 一起用");
+    try Bad.expectFail("SELECT count(*) FROM t INTERVAL(10s) FILL(BAD)", "FILL 只支持");
+    try Bad.expectFail("SELECT count(*) FROM t INTERVAL(10s) FILL(VALUE)", "需要逗号");
+    try Bad.expectFail("SELECT count(*) FROM t INTERVAL(10s) FILL(VALUE, abc)", "里的数非法");
+    try Bad.expectFail("SELECT count(*) FROM t INTERVAL(10s) FILL(PREV", "缺少右括号");
 }
 
 test "SQL 解析：INSERT INTO ... VALUES (ts, value)" {

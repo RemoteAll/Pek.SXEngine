@@ -2547,6 +2547,10 @@ pub const Node = struct {
         aw: *std.Io.Writer.Allocating,
         mark: []const u8,
     ) ![]u8 {
+        // 第75轮：FILL 暂只做单表
+        if (stmt.fill != null)
+            return std.fmt.allocPrint(self.gpa, "ERR 超级表暂不支持 FILL（请对子表查询）", .{});
+
         // 第74轮：值列过滤暂只做单表（超级表要跨子表展开，留给以后）
         if (stmt.val_filters.len > 0)
             return std.fmt.allocPrint(self.gpa, "ERR 超级表暂不支持值列过滤（WHERE <数值列> ...），请对子表查询（表名 <stable>#<hash>）", .{});
@@ -3024,6 +3028,14 @@ pub const Node = struct {
                         return std.fmt.allocPrint(self.gpa, "ERR SQL 时间窗聚合失败 table={s} window={d}：{s}", .{ stmt.table, w, @errorName(e) });
                     };
                     if (res == null) return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+                    // 第75轮（FILL）：空桶补齐（NONE = 保持老行为「只输出非空桶」）
+                    if (stmt.fill) |fm| {
+                        if (fm != .none) {
+                            if (stmt.order_desc)
+                                return std.fmt.allocPrint(self.gpa, "ERR FILL 暂不支持 ORDER BY ts DESC（请去掉 DESC 或去掉 FILL）", .{});
+                            return self.writeFilledBuckets(&aw, &stmt, buckets.items, w, mark);
+                        }
+                    }
                     if (stmt.order_desc) std.mem.reverse(engine_mod.Bucket, buckets.items); // 第70轮：INTERVAL 桶按时间倒序
                     // 第65轮：OFFSET 跳过前 N 个桶
                     const bskip = @min(stmt.offset, buckets.items.len);
@@ -3580,6 +3592,89 @@ pub const Node = struct {
         for (eng.order.items) |t| {
             if (t.hidden) continue;
             try aw.writer.print("\n{s} rows={d} mem_rows={d} segs={d}", .{ t.name, t.rowCount() + t.segPoints(), t.rowCount(), t.segments.items.len });
+        }
+        return aw.toOwnedSlice();
+    }
+
+    /// 第75轮（FILL）：把窗口桶按「第一个非空桶 → 最后一个非空桶」补齐（步长 = window），
+    /// 空桶按 FILL 策略填；`OFFSET / LIMIT` 作用在**补齐后的桶序列**上。
+    /// 注：起点取第一个非空桶（不是 since/0）—— 否则不加 WHERE 的 1e12 级时间戳会生成十亿个空桶。
+    fn writeFilledBuckets(
+        self: *Node,
+        aw: *std.Io.Writer.Allocating,
+        stmt: *const sql_mod.Stmt,
+        buckets: []const engine_mod.Bucket,
+        w: i64,
+        mark: []const u8,
+    ) ![]u8 {
+        const fm = stmt.fill.?;
+        if (buckets.len == 0) {
+            try aw.writer.print("OK cols=start_ts", .{});
+            for (stmt.projs) |pj| try aw.writer.print(",{s}", .{sqlProjName(pj)});
+            try aw.writer.print(" rows=0{s}", .{mark});
+            return aw.toOwnedSlice();
+        }
+        const first_bs = buckets[0].start_ts;
+        const last_bs = buckets[buckets.len - 1].start_ts;
+        if (last_bs < first_bs or w <= 0) return self.simpleReply("ERR FILL 内部状态异常（桶未按时间升序）");
+        const n_all: usize = @intCast(@divTrunc(last_bs - first_bs, w) + 1);
+        if (n_all > 1_000_000)
+            return std.fmt.allocPrint(self.gpa, "ERR FILL 会生成 {d} 个桶（超过 100 万上限），请加 WHERE 收窄时间范围或换个更大的 INTERVAL", .{n_all});
+        const skip = @min(stmt.offset, n_all);
+        const avail = n_all - skip;
+        const rows = if (stmt.limit) |lim| @min(lim, avail) else avail;
+        try aw.writer.print("OK cols=start_ts", .{});
+        for (stmt.projs) |pj| try aw.writer.print(",{s}", .{sqlProjName(pj)});
+        try aw.writer.print(" rows={d}{s}", .{ rows, mark });
+
+        const m = stmt.projs.len;
+        const prev_vals = try self.gpa.alloc(f64, m);
+        defer self.gpa.free(prev_vals);
+        var prev_bs: i64 = 0;
+        var have_prev = false;
+        var idx: usize = 0;
+        var printed: usize = 0;
+        var k: usize = 0;
+        while (k < n_all) : (k += 1) {
+            const bs = first_bs + @as(i64, @intCast(k)) * w;
+            const hit = idx < buckets.len and buckets[idx].start_ts == bs;
+            if (hit) {
+                for (stmt.projs, 0..) |pj, pi| prev_vals[pi] = sqlAggValue(buckets[idx].agg, pj);
+                prev_bs = bs;
+                have_prev = true;
+                if (k >= skip and printed < rows) {
+                    try aw.writer.print("\n{d}", .{bs});
+                    for (stmt.projs) |pj| try aw.writer.print(" {d}", .{sqlAggValue(buckets[idx].agg, pj)});
+                    printed += 1;
+                }
+                idx += 1;
+                continue;
+            }
+            if (k < skip or printed >= rows) continue;
+            try aw.writer.print("\n{d}", .{bs});
+            switch (fm) {
+                .none => {},
+                .null_ => for (stmt.projs) |_| try aw.writer.print(" NULL", .{}),
+                .value => |x| for (stmt.projs) |_| try aw.writer.print(" {d}", .{x}),
+                .prev => for (stmt.projs, 0..) |_, pi| {
+                    if (have_prev) try aw.writer.print(" {d}", .{prev_vals[pi]}) else try aw.writer.print(" NULL", .{});
+                },
+                .linear => {
+                    const next_ok = idx < buckets.len;
+                    for (stmt.projs, 0..) |pj, pi| {
+                        if (!have_prev or !next_ok) {
+                            try aw.writer.print(" NULL", .{});
+                            continue;
+                        }
+                        const nv = sqlAggValue(buckets[idx].agg, pj);
+                        const nbs = buckets[idx].start_ts;
+                        const span: f64 = @floatFromInt(nbs - prev_bs);
+                        const t: f64 = @as(f64, @floatFromInt(bs - prev_bs)) / span;
+                        try aw.writer.print(" {d}", .{prev_vals[pi] + (nv - prev_vals[pi]) * t});
+                    }
+                },
+            }
+            printed += 1;
         }
         return aw.toOwnedSlice();
     }
