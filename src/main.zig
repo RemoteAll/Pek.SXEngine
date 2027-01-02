@@ -60,7 +60,7 @@ fn printUsage() !void {
         \\  sxnode version
         \\  sxnode start --id=<n> --listen=<host:port> --peers=<id@host:port,...> --data-dir=<dir> [--tick-ms=<n>]
         \\               [--wal-sync=strict|window] [--window-ms=<n>] [--ttl-ms=<n>] [--ttl-check-ms=<n>] [--ttl-partition-ms=<n>]
-        \\               [--sst-flush-rows=<n>] [--sst-check-ms=<n>] [--sst-keep-rows=<n>]
+        \\               [--sst-flush-rows=<n>] [--sst-check-ms=<n>] [--sst-keep-rows=<n>] [--follower-read=off|local|lease]
         \\  sxnode ctl <host:port> <命令> [参数...]
         \\
         \\ctl 命令（元数据）：
@@ -113,6 +113,8 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
     var sst_flush_rows: u64 = 0;
     var sst_check_ms: u64 = 1000;
     var sst_keep_rows: u64 = 4096;
+    // 第54轮（读写分离 / follower read）：默认 off（读也只走 leader）
+    var follower_read: node_mod.FollowerRead = .off;
 
     while (args.next()) |arg| {
         if (zzig.cli_args.flagValue(arg, "id")) |v| {
@@ -175,6 +177,17 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
                 std.debug.print("参数 --sst-keep-rows 不是整数：{s}\n", .{v});
                 return error.BadArgs;
             };
+        } else if (zzig.cli_args.flagValue(arg, "follower-read")) |v| {
+            if (std.mem.eql(u8, v, "off")) {
+                follower_read = .off;
+            } else if (std.mem.eql(u8, v, "local")) {
+                follower_read = .local;
+            } else if (std.mem.eql(u8, v, "lease")) {
+                follower_read = .lease;
+            } else {
+                std.debug.print("参数 --follower-read 只能是 off / local / lease：{s}\n", .{v});
+                return error.BadArgs;
+            }
         } else {
             std.debug.print("未知参数：{s}\n", .{arg});
             return error.BadArgs;
@@ -225,6 +238,7 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
         .sst_flush_rows = sst_flush_rows,
         .sst_check_ms = sst_check_ms,
         .sst_keep_rows = sst_keep_rows,
+        .follower_read = follower_read,
     }) catch |e| {
         std.debug.print("节点启动失败：{s}\n", .{@errorName(e)});
         return e;

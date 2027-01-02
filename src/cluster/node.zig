@@ -67,7 +67,16 @@ pub const Config = struct {
     sst_check_ms: u64 = 1000,
     /// 自动 SST 落盘后表内至少保留的点数（默认 4096 = 8 块；留着尾块让顺序写入仍是尾插）
     sst_keep_rows: u64 = 4096,
+    /// 第54轮（读写分离 / follower read）：读命令路由模式（默认 off = 和写一样只走 leader）
+    follower_read: FollowerRead = .off,
 };
+
+/// 第54轮（读写分离 / follower read）：读命令路由模式（写命令永远只走 leader）。
+/// - off：读也只走 leader（强一致，和以前完全一样）
+/// - local：本节点是该 vgroup 副本时直接本地读（**弱一致**：follower 可能落后几毫秒；无 leader 时也能读旧值）
+/// - lease：本地读前先向 leader 取 read index，等本地 apply 追平再读（强一致读）；
+///   追不上（超时 / 取不到 read index）就回退：把读转发给 leader
+pub const FollowerRead = enum { off, local, lease };
 
 /// WAL 落盘模式。
 /// - strict：回包前必须 fsync（不丢已确认数据），并发写入靠组提交共用一次 fsync
@@ -202,6 +211,8 @@ pub const Node = struct {
     tick_last_start_ns: u64 = 0,
     wal_sync: WalSync = .window,
     wal_window_ms: u64 = 5,
+    /// 第54轮（读写分离）：读命令路由模式（写命令不受影响，永远只走 leader）
+    follower_read: FollowerRead = .off,
     compact_min_entries: u32 = 8192,
     flush_thread: ?std.Thread = null,
     /// 第46轮（自动 TTL）：> 0 时 leader 周期对组内表提议 `op_drop_before(now - ttl_ms)`
@@ -310,6 +321,7 @@ pub const Node = struct {
             .tick_ms = if (cfg.tick_ms == 0) 20 else cfg.tick_ms,
             .wal_sync = cfg.wal_sync,
             .wal_window_ms = if (cfg.wal_window_ms == 0) 5 else cfg.wal_window_ms,
+            .follower_read = cfg.follower_read,
             .compact_min_entries = if (cfg.compact_min_entries == 0) 8192 else cfg.compact_min_entries,
             .ttl_ms = cfg.ttl_ms,
             .ttl_check_ms = if (cfg.ttl_check_ms == 0) 1000 else cfg.ttl_check_ms,
@@ -1544,6 +1556,105 @@ pub const Node = struct {
         return .no_vgroup;
     }
 
+    /// 第54轮（读写分离 / follower read）：**读命令**的路由。
+    /// - `follower_read == .off`：与 routeTable 完全一致（只走 leader）
+    /// - `.local` / `.lease`：本节点是该 vgroup 的副本（leader 或 follower）就返回 `.local` 本地读;
+    ///   不是副本时与 routeTable 一致（转发给第一个副本）
+    fn routeTableRead(self: *Node, table: []const u8) Route {
+        if (self.follower_read == .off) return self.routeTable(table);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const meta_g = self.findGroup(meta_group_id) orelse return .no_vgroup;
+        const meta = switch (meta_g.app) {
+            .meta => |*m| m,
+            else => return .no_vgroup,
+        };
+        const vgs = meta.vgroups.items;
+        if (vgs.len == 0) return .no_vgroup;
+
+        const idx = shard.vgroupForTable(table, @intCast(vgs.len));
+        const vg = vgs[idx];
+
+        // 本节点是本组副本 → 本地读（是 leader 还是 follower 由 responder 自己看）
+        if (self.findGroup(vg.id)) |g| return .{ .local = g };
+        for (vg.replicas) |r| {
+            if (r != self.id) return .{ .forward = r };
+        }
+        return .no_vgroup;
+    }
+
+    /// 第54轮：读在 follower 本地完成时，在回包首行末尾附 ` served=follower`（便于运维/测试验证读写分离生效）
+    fn readServedMark(self: *Node, g: *Group) []const u8 {
+        _ = self;
+        return if (g.raft.role != .leader) " served=follower" else "";
+    }
+
+    /// 第54轮：取某组的 leader id（锁内读）
+    fn groupLeaderId(self: *Node, g: *Group) ?NodeId {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return g.raft.leader_id;
+    }
+
+    /// 第54轮（follower read / lease 模式）：本地读之前先向 leader 取 read index，并等本地 apply 追平。
+    /// 返回 true = 可以本地读（读到的是 leader 已提交的状态）；false = 调用方回退（转发 leader）。
+    /// - 本节点是 leader → 直接 true；模式不是 lease → 直接 true（local/off 不做这一步）
+    /// - 取不到 read index（leader 不可达 / 不是 leader）→ false
+    /// - 本地 apply 追平超时（300ms）→ false
+    fn followerLeaseReady(self: *Node, g: *Group) bool {
+        if (self.follower_read != .lease) return true;
+        var leader_id: NodeId = 0;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (g.raft.role == .leader) return true;
+            leader_id = g.raft.leader_id orelse return false;
+        }
+        const addr = self.peerAddr(leader_id) orelse {
+            log.warn("节点 {d} follower read（lease）：组 {d} 的 leader {d} 不在 --peers 里 → 回退转发", .{ self.id, g.id, leader_id });
+            return false;
+        };
+        const cmd = std.fmt.allocPrint(self.gpa, "READ_INDEX {d}", .{g.id}) catch return false;
+        defer self.gpa.free(cmd);
+        const reply = clientCall(self.gpa, self.io, addr, cmd) catch |e| {
+            log.warn("节点 {d} follower read（lease）：向 leader {d}（{s}）取 read index 失败（组 {d}）→ 回退转发：{s}", .{ self.id, leader_id, addr, g.id, @errorName(e) });
+            return false;
+        };
+        defer self.gpa.free(reply);
+        if (!std.mem.startsWith(u8, reply, "OK ")) {
+            log.warn("节点 {d} follower read（lease）：leader {d} 拒绝 READ_INDEX（组 {d}）：{s} → 回退转发", .{ self.id, leader_id, g.id, reply });
+            return false;
+        }
+        const want: Index = blk: {
+            const t = replyField(reply, "commit=") orelse break :blk 0;
+            break :blk std.fmt.parseInt(Index, t, 10) catch 0;
+        };
+        if (want == 0) return true;
+        // 等本地 apply 追平（最多 300ms；每 20ms 醒一次，apply 完成会 broadcast apply_cond）
+        const deadline = nowNs(self.io) + 300 * std.time.ns_per_ms;
+        while (true) {
+            self.mutex.lockUncancelable(self.io);
+            const applied = g.raft.last_applied;
+            if (applied >= want) {
+                self.mutex.unlock(self.io);
+                return true;
+            }
+            const now = nowNs(self.io);
+            if (now >= deadline) {
+                self.mutex.unlock(self.io);
+                log.warn("节点 {d} follower read（lease）：组 {d} 本地 applied={d} 未追平 leader commit={d}（300ms 超时）→ 回退转发", .{ self.id, g.id, applied, want });
+                return false;
+            }
+            const wait_ms: u64 = @min(@as(u64, 20), (deadline - now) / std.time.ns_per_ms);
+            self.apply_cond.waitTimeout(self.io, &self.mutex, .{ .duration = .{
+                .raw = .{ .nanoseconds = @as(i96, @intCast(@max(@as(u64, 1), wait_ms))) * std.time.ns_per_ms },
+                .clock = .awake,
+            } }) catch {};
+            self.mutex.unlock(self.io);
+        }
+    }
+
     fn forwardToNode(self: *Node, node_id: NodeId, line: []const u8) ![]u8 {
         const addr = self.peerAddr(node_id) orelse {
             log.warn("节点 {d} 转发失败：找不到节点 {d} 的地址（不在 --peers 中）", .{ self.id, node_id });
@@ -1959,6 +2070,7 @@ pub const Node = struct {
         if (std.ascii.eqlIgnoreCase(cmd, "SHOW_PARTITIONS")) return self.handleShowPartitions(line);
         if (std.ascii.eqlIgnoreCase(cmd, "DROP_PART_BEFORE")) return self.handleDropPartBefore(line);
         if (std.ascii.eqlIgnoreCase(cmd, "FLUSH_SST")) return self.handleFlushSst(line);
+        if (std.ascii.eqlIgnoreCase(cmd, "READ_INDEX")) return self.handleReadIndex(line);
 
         var aw: std.Io.Writer.Allocating = .init(self.gpa);
         errdefer aw.deinit();
@@ -2178,13 +2290,18 @@ pub const Node = struct {
         };
         defer stmt.deinit(self.gpa);
 
-        switch (self.routeTable(stmt.table)) {
+        switch (self.routeTableRead(stmt.table)) {
             .forward => |node_id| return self.forwardToNode(node_id, line),
             .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}", .{stmt.table}),
             .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{stmt.table}),
             .local => |g| {
+                if (!self.followerLeaseReady(g)) {
+                    if (self.groupLeaderId(g)) |lid| return self.forwardToNode(lid, line);
+                    return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{stmt.table});
+                }
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
+                const mark = self.readServedMark(g);
                 const eng = switch (g.app) {
                     .data => |*e| e,
                     else => return self.simpleReply("ERR 目标组不是数据组"),
@@ -2204,7 +2321,7 @@ pub const Node = struct {
                     }) orelse {
                         return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
                     };
-                    try aw.writer.print("OK cols=ts,value rows={d}", .{added});
+                    try aw.writer.print("OK cols=ts,value rows={d}{s}", .{ added, mark });
                     for (got.items) |p| try aw.writer.print("\n{d} {d}", .{ p.ts, p.value });
                     return aw.toOwnedSlice();
                 }
@@ -2219,7 +2336,7 @@ pub const Node = struct {
                     const rows = if (stmt.limit) |lim| @min(lim, buckets.items.len) else buckets.items.len;
                     try aw.writer.print("OK cols=start_ts", .{});
                     for (stmt.projs) |pj| try aw.writer.print(",{s}", .{sqlProjName(pj)});
-                    try aw.writer.print(" rows={d}", .{rows});
+                    try aw.writer.print(" rows={d}{s}", .{ rows, mark });
                     for (buckets.items[0..rows]) |bk| {
                         try aw.writer.print("\n{d}", .{bk.start_ts});
                         for (stmt.projs) |pj| try aw.writer.print(" {d}", .{sqlAggValue(bk.agg, pj)});
@@ -2236,7 +2353,7 @@ pub const Node = struct {
                     if (i > 0) try aw.writer.print(",", .{});
                     try aw.writer.print("{s}", .{sqlProjName(pj)});
                 }
-                try aw.writer.print(" rows={d}", .{rows});
+                try aw.writer.print(" rows={d}{s}", .{ rows, mark });
                 if (rows == 1) {
                     try aw.writer.print("\n", .{});
                     for (stmt.projs, 0..) |pj, i| {
@@ -2397,13 +2514,18 @@ pub const Node = struct {
             return std.fmt.allocPrint(self.gpa, "ERR 解析 until_ts 失败：{s}（{s}）", .{ until_text, @errorName(e) });
         };
 
-        switch (self.routeTable(table)) {
+        switch (self.routeTableRead(table)) {
             .forward => |node_id| return self.forwardToNode(node_id, line),
             .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}", .{table}),
             .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table}),
             .local => |g| {
+                if (!self.followerLeaseReady(g)) {
+                    if (self.groupLeaderId(g)) |lid| return self.forwardToNode(lid, line);
+                    return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table});
+                }
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
+                const mark = self.readServedMark(g);
                 const eng = switch (g.app) {
                     .data => |*e| e,
                     else => return self.simpleReply("ERR 目标组不是数据组"),
@@ -2424,7 +2546,7 @@ pub const Node = struct {
                     }
                     var aw: std.Io.Writer.Allocating = .init(self.gpa);
                     errdefer aw.deinit();
-                    try aw.writer.print("OK table={s} window={d} buckets={d}", .{ table, window, buckets.items.len });
+                    try aw.writer.print("OK table={s} window={d} buckets={d}{s}", .{ table, window, buckets.items.len, mark });
                     for (buckets.items) |bk| {
                         try aw.writer.print("\nstart={d} count={d} sum={d} avg={d} min={d} max={d} first_ts={d} last_ts={d}", .{
                             bk.start_ts, bk.agg.count, bk.agg.sum, bk.agg.avg, bk.agg.min, bk.agg.max, bk.agg.first_ts, bk.agg.last_ts,
@@ -2437,8 +2559,8 @@ pub const Node = struct {
                 };
                 return std.fmt.allocPrint(
                     self.gpa,
-                    "OK table={s} count={d} sum={d} avg={d} min={d} max={d} first_ts={d} last_ts={d}",
-                    .{ table, agg.count, agg.sum, agg.avg, agg.min, agg.max, agg.first_ts, agg.last_ts },
+                    "OK table={s} count={d} sum={d} avg={d} min={d} max={d} first_ts={d} last_ts={d}{s}",
+                    .{ table, agg.count, agg.sum, agg.avg, agg.min, agg.max, agg.first_ts, agg.last_ts, mark },
                 );
             },
         }
@@ -2463,13 +2585,18 @@ pub const Node = struct {
             break :blk 100;
         };
 
-        switch (self.routeTable(table)) {
+        switch (self.routeTableRead(table)) {
             .forward => |node_id| return self.forwardToNode(node_id, line),
             .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}", .{table}),
             .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table}),
             .local => |g| {
+                if (!self.followerLeaseReady(g)) {
+                    if (self.groupLeaderId(g)) |lid| return self.forwardToNode(lid, line);
+                    return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table});
+                }
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
+                const mark = self.readServedMark(g);
                 const eng = switch (g.app) {
                     .data => |*e| e,
                     else => return self.simpleReply("ERR 目标组不是数据组"),
@@ -2483,7 +2610,7 @@ pub const Node = struct {
                 };
                 var aw: std.Io.Writer.Allocating = .init(self.gpa);
                 errdefer aw.deinit();
-                try aw.writer.print("OK n={d}", .{added});
+                try aw.writer.print("OK n={d}{s}", .{ added, mark });
                 for (got.items) |p| try aw.writer.print("\n{d} {d}", .{ p.ts, p.value });
                 return aw.toOwnedSlice();
             },
@@ -2526,6 +2653,25 @@ pub const Node = struct {
         }
     }
 
+    /// 第54轮（follower read / lease）：`READ_INDEX <group_id>` —— 本节点是该组 leader 时回自己的提交下标，
+    /// 供 follower 等本地 apply 追平后做本地读（ReadIndex 语义的最小版）。
+    fn handleReadIndex(self: *Node, line: []const u8) ![]u8 {
+        var it = std.mem.tokenizeAny(u8, line, " \t");
+        _ = it.next(); // READ_INDEX
+        const gid_text = it.next() orelse return self.simpleReply("ERR 用法：READ_INDEX <group_id>");
+        const gid = std.fmt.parseInt(u32, gid_text, 10) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR 解析 group_id 失败：{s}（{s}）", .{ gid_text, @errorName(e) });
+        };
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const g = self.findGroup(gid) orelse return std.fmt.allocPrint(self.gpa, "ERR group_not_found group={d}", .{gid});
+        if (g.app != .data) return std.fmt.allocPrint(self.gpa, "ERR group {d} 不是数据组", .{gid});
+        if (g.raft.role != .leader) {
+            return std.fmt.allocPrint(self.gpa, "ERR not_leader group={d} role={s} leader={d}", .{ gid, g.raft.role.name(), g.raft.leader_id orelse 0 });
+        }
+        return std.fmt.allocPrint(self.gpa, "OK group={d} commit={d} applied={d}", .{ gid, g.raft.commit_index, g.raft.last_applied });
+    }
+
     /// 第48轮（时间分区）：`SHOW_PARTITIONS <table> <partition_ms>` —— 逐分区列出点数与时间范围
     fn handleShowPartitions(self: *Node, line: []const u8) ![]u8 {
         var it = std.mem.tokenizeAny(u8, line, " \t");
@@ -2536,13 +2682,18 @@ pub const Node = struct {
             return std.fmt.allocPrint(self.gpa, "ERR 解析 partition_ms 失败：{s}（{s}）", .{ pm_text, @errorName(e) });
         };
         if (partition_ms <= 0) return self.simpleReply("ERR partition_ms 必须大于 0");
-        switch (self.routeTable(table)) {
+        switch (self.routeTableRead(table)) {
             .forward => |node_id| return self.forwardToNode(node_id, line),
             .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}", .{table}),
             .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table}),
             .local => |g| {
+                if (!self.followerLeaseReady(g)) {
+                    if (self.groupLeaderId(g)) |lid| return self.forwardToNode(lid, line);
+                    return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{table});
+                }
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
+                const mark = self.readServedMark(g);
                 const eng = switch (g.app) {
                     .data => |*e| e,
                     else => return self.simpleReply("ERR 目标组不是数据组"),
@@ -2557,7 +2708,7 @@ pub const Node = struct {
                 }
                 var aw: std.Io.Writer.Allocating = .init(self.gpa);
                 errdefer aw.deinit();
-                try aw.writer.print("OK table={s} partition_ms={d} partitions={d}", .{ table, partition_ms, parts.items.len });
+                try aw.writer.print("OK table={s} partition_ms={d} partitions={d}{s}", .{ table, partition_ms, parts.items.len, mark });
                 for (parts.items) |pt| {
                     try aw.writer.print("\nstart={d} end={d} points={d} min_ts={d} max_ts={d}", .{
                         pt.start_ts, pt.end_ts, pt.points, pt.min_ts, pt.max_ts,
@@ -2676,6 +2827,16 @@ pub const Node = struct {
 
 // ------------------------- 工具函数 -------------------------
 
+/// 从文本回包里抠 `key=value` 的 value（到空格/换行止）
+fn replyField(reply: []const u8, comptime key: []const u8) ?[]const u8 {
+    const idx = std.mem.indexOf(u8, reply, key) orelse return null;
+    const start = idx + key.len;
+    var end = start;
+    while (end < reply.len and reply[end] != ' ' and reply[end] != '\n' and reply[end] != '\r') end += 1;
+    return reply[start..end];
+}
+
+
 /// 第53轮（SQL 子集）：投影项的输出列名（聚合函数名；`*` 不会走到这里，但给出合理值）
 fn sqlProjName(pj: sql_mod.Proj) []const u8 {
     return switch (pj) {
@@ -2764,4 +2925,9 @@ test "自动 SST 落盘默认关闭（§50：不传 --sst-flush-rows 就不会�
     try std.testing.expectEqual(@as(u64, 0), cfg.sst_flush_rows);
     try std.testing.expectEqual(@as(u64, 1000), cfg.sst_check_ms);
     try std.testing.expectEqual(@as(u64, 4096), cfg.sst_keep_rows);
+}
+
+test "follower read 默认关闭（§54：不传 --follower-read 时读也只走 leader）" {
+    const cfg: Config = .{ .id = 1, .listen = "127.0.0.1:7301", .peers = &.{}, .data_dir = "tmp" };
+    try std.testing.expectEqual(FollowerRead.off, cfg.follower_read);
 }

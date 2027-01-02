@@ -1080,3 +1080,268 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
     }
     std.debug.print("集成测试：SQL 子集（INSERT INTO / SELECT / WHERE / INTERVAL / 报错）全部符合预期\n", .{});
 }
+
+/// 带重试的 ctl（Windows 回环偶发 CONNECTION_ABORTED，测试里容几次重试）
+fn ctlRetry(io: std.Io, addr: []const u8, cmd: []const u8) ![]u8 {
+    var last_err: anyerror = error.ConnectionClosed;
+    var k: usize = 0;
+    while (k < 5) : (k += 1) {
+        return node_mod.clientCall(gpa, io, addr, cmd) catch |e| {
+            last_err = e;
+            sleepMs(io, 50);
+            continue;
+        };
+    }
+    return last_err;
+}
+
+/// 第54轮：搭一个 3 节点 3 副本集群（指定 follower_read 模式），返回节点/地址/目录
+const FrCluster = struct {
+    addrs: [3][]const u8 = .{ "", "", "" },
+    dirs: [3][]const u8 = .{ "", "", "" },
+    nodes: [3]?*node_mod.Node = .{ null, null, null },
+    io: std.Io,
+    g1_leader: usize = 0,
+
+    fn up(self: *FrCluster, tag: []const u8, fr: node_mod.FollowerRead) !void {
+        const io = self.io;
+        var ports: [3]u16 = undefined;
+        {
+            var servers: [3]std.Io.net.Server = undefined;
+            var opened: usize = 0;
+            defer for (servers[0..opened]) |*s| s.deinit(io);
+            for (0..3) |i| {
+                const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+                servers[i] = try any.listen(io, .{ .reuse_address = true });
+                opened = i + 1;
+                ports[i] = servers[i].socket.address.getPort();
+            }
+        }
+        for (0..3) |i| {
+            self.addrs[i] = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{ports[i]});
+            const dir = try std.fmt.allocPrint(gpa, "zig-test-tmp/sx-it-fr-{s}-{d}", .{ tag, i + 1 });
+            std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+            self.dirs[i] = dir;
+        }
+        var peers: [3]node_mod.PeerAddr = undefined;
+        for (0..3) |i| peers[i] = .{ .id = @intCast(i + 1), .addr = self.addrs[i] };
+        for (0..3) |i| {
+            self.nodes[i] = try node_mod.Node.start(gpa, io, .{
+                .id = @intCast(i + 1),
+                .listen = self.addrs[i],
+                .peers = &peers,
+                .data_dir = self.dirs[i],
+                .tick_ms = 20,
+                .wal_sync = .strict,
+                .follower_read = fr,
+            });
+        }
+        const addr_slice: []const []const u8 = self.addrs[0..3];
+        const meta_leader = try waitLeader(io, addr_slice, null, 200);
+        for (0..3) |i| {
+            var buf: [128]u8 = undefined;
+            const cmd = try std.fmt.bufPrint(&buf, "ADD_NODE {d} {s}", .{ i + 1, self.addrs[i] });
+            const r = try ctlRetry(io, self.addrs[meta_leader], cmd);
+            defer gpa.free(r);
+            try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+        }
+        {
+            const r = try ctlRetry(io, self.addrs[meta_leader], "CREATE_VGROUP 1 1,2,3");
+            defer gpa.free(r);
+            try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+        }
+        // 等数据组 1 选出 leader
+        var k: usize = 0;
+        while (k < 300) : (k += 1) {
+            if (try findGroupLeaderIdx(io, addr_slice, 1)) |l| {
+                self.g1_leader = l;
+                break;
+            }
+            sleepMs(io, 50);
+        } else return error.TimeoutWaitingLeader;
+    }
+
+    fn down(self: *FrCluster) void {
+        for (&self.nodes) |*mn| {
+            if (mn.*) |n| n.stop();
+            mn.* = null;
+        }
+        for (0..3) |i| {
+            if (self.addrs[i].len > 0) {
+                gpa.free(self.addrs[i]);
+                self.addrs[i] = "";
+            }
+            if (self.dirs[i].len > 0) {
+                std.Io.Dir.cwd().deleteTree(self.io, self.dirs[i]) catch {};
+                gpa.free(self.dirs[i]);
+                self.dirs[i] = "";
+            }
+        }
+    }
+
+    /// 找组 1 的一个 follower 下标（排除 except）
+    fn pickFollower(self: *FrCluster, except: usize) ?usize {
+        for (0..3) |i| {
+            if (i == except or self.nodes[i] == null) continue;
+            const gi = groupInfo(self.io, self.addrs[i], 1) catch continue;
+            if (gi.role == .follower) return i;
+        }
+        return null;
+    }
+
+    fn writeN(self: *FrCluster, table: []const u8, from: usize, n: usize) !void {
+        for (from..from + n) |k| {
+            var buf: [128]u8 = undefined;
+            const cmd = try std.fmt.bufPrint(&buf, "INSERT {s} {d} {d}", .{ table, k * 10, k });
+            const r = try ctlRetry(self.io, self.addrs[self.g1_leader], cmd);
+            defer gpa.free(r);
+            try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+        }
+    }
+
+    /// 在指定节点上轮询读取，直到回包同时包含 want（如 "count=8"）与 served=follower（最多 6s）
+    fn readFollower(self: *FrCluster, idx: usize, cmd: []const u8, want: []const u8) !void {
+        var ok = false;
+        var k: usize = 0;
+        while (k < 120) : (k += 1) {
+            const r = ctlRetry(self.io, self.addrs[idx], cmd) catch {
+                sleepMs(self.io, 50);
+                continue;
+            };
+            defer gpa.free(r);
+            if (std.mem.indexOf(u8, r, want) != null and std.mem.indexOf(u8, r, "served=follower") != null) {
+                ok = true;
+                break;
+            }
+            sleepMs(self.io, 50);
+        }
+        if (!ok) {
+            std.debug.print("follower read 未如期在节点{d} 本地读到 [{s}]（cmd={s}）\n", .{ idx + 1, want, cmd });
+            return error.TestUnexpectedResult;
+        }
+    }
+};
+
+test "follower read（local）：follower 本地读（served=follower），无 leader 仍可读旧值" {
+    _ = @import("test_options").rerun_nonce;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var c = FrCluster{ .io = io };
+    defer c.down();
+    try c.up("local", .local);
+
+    try c.writeN("frl_t", 0, 8);
+    const cc = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = c.addrs[c.g1_leader] };
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "AGG frl_t 0 1000") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "count=8") != null;
+        }
+    }.p);
+
+    // 1) follower 本地读（弱一致：写入刚完成时 follower 可能还没 apply 完 → 轮询到追平）：有 served=follower 标记
+    const fi = c.pickFollower(c.g1_leader) orelse return error.NoFollowerFound;
+    try c.readFollower(fi, "AGG frl_t 0 1000", "count=8");
+    {
+        const r = try ctlRetry(io, c.addrs[fi], "AGG frl_t 0 1000");
+        defer gpa.free(r);
+        std.debug.print("集成测试：follower(节点{d}) 本地读 → {s}\n", .{ fi + 1, r });
+    }
+
+    // 2) 停掉组 1 的 leader → 剩下的两个重选出一个 leader，另一个 follower 仍可本地读
+    const old_leader = c.g1_leader;
+    c.nodes[old_leader].?.stop();
+    c.nodes[old_leader] = null;
+    var new_leader: ?usize = null;
+    var tries: usize = 0;
+    while (tries < 300) : (tries += 1) {
+        if (try findGroupLeaderIdx(io, c.addrs[0..3], 1)) |l| {
+            if (l != old_leader and c.nodes[l] != null) {
+                new_leader = l;
+                break;
+            }
+        }
+        sleepMs(io, 50);
+    }
+    try std.testing.expect(new_leader != null);
+    const other: usize = blk: {
+        for (0..3) |i| {
+            if (i != old_leader and i != new_leader.?) break :blk i;
+        }
+        unreachable;
+    };
+    {
+        try c.readFollower(other, "AGG frl_t 0 1000", "count=8");
+    }
+
+    // 3) 再停掉新 leader → 只剩 1 个节点（无 quorum、无 leader），local 档仍能读本地旧值
+    c.nodes[new_leader.?].?.stop();
+    c.nodes[new_leader.?] = null;
+    try c.readFollower(other, "AGG frl_t 0 1000", "count=8");
+    std.debug.print("集成测试：follower read（local）—— 本节点、换主后、无 leader 三种情况都能本地读\n", .{});
+}
+
+test "follower read（lease）：follower 等本地追平再本地读（读到最新已提交数据）" {
+    _ = @import("test_options").rerun_nonce;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var c = FrCluster{ .io = io };
+    defer c.down();
+    try c.up("lease", .lease);
+
+    try c.writeN("frl_t", 0, 8);
+    const cc = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = c.addrs[c.g1_leader] };
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "AGG frl_t 0 1000") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "count=8") != null;
+        }
+    }.p);
+
+    // 写第 9 个点，紧接着在 follower 上读：lease 模式必须等本地 apply 追平后本地读，且看到 count=9
+    const fi = c.pickFollower(c.g1_leader) orelse return error.NoFollowerFound;
+    try c.writeN("frl_t", 8, 1);
+    {
+        var ok = false;
+        var k: usize = 0;
+        while (k < 200) : (k += 1) {
+            const r = ctl(io, c.addrs[fi], "AGG frl_t 0 1000") catch {
+                sleepMs(io, 50);
+                continue;
+            };
+            defer gpa.free(r);
+            if (std.mem.indexOf(u8, r, "served=follower") != null and std.mem.indexOf(u8, r, "count=9") != null) {
+                ok = true;
+                std.debug.print("集成测试：follower(节点{d}) lease 本地读 → {s}\n", .{ fi + 1, r });
+                break;
+            }
+            sleepMs(io, 50);
+        }
+        try std.testing.expect(ok);
+    }
+    // SELECT 也走 follower read（同一条路由）
+    {
+        var ok = false;
+        var k: usize = 0;
+        while (k < 200) : (k += 1) {
+            const r = ctl(io, c.addrs[fi], "SELECT count(*) FROM frl_t") catch {
+                sleepMs(io, 50);
+                continue;
+            };
+            defer gpa.free(r);
+            if (std.mem.indexOf(u8, r, "served=follower") != null and std.mem.indexOf(u8, r, "\n9") != null) {
+                ok = true;
+                break;
+            }
+            sleepMs(io, 50);
+        }
+        try std.testing.expect(ok);
+    }
+    std.debug.print("集成测试：follower read（lease）—— 等本地追平后本地读（含 SELECT）\n", .{});
+}
