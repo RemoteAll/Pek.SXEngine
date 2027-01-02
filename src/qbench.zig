@@ -258,6 +258,7 @@ pub fn main(init: std.process.Init) !void {
     for (scenarios, 0..) |sc, si| {
         // warmup 1 次 + reps 次计时
         var times: []f64 = try a.alloc(f64, reps);
+        var warm_ms: f64 = 0; // 第 0 次 = 冷启动首查（SST 段摘要落盘时这里不解码整段）
         var k: usize = 0;
         while (k <= reps) : (k += 1) {
             const t0 = std.Io.Clock.real.now(io).nanoseconds;
@@ -268,15 +269,18 @@ pub fn main(init: std.process.Init) !void {
             const head = reply[0..@min(reply.len, 160)];
             gpa.free(reply);
             if (!ok) return fail("场景 {s} 返回失败：{s}", .{ sc.name, head });
-            if (k == 0) continue; // warmup
+            if (k == 0) { // warmup（含冷启动首查：段摘要/块摘要首次构建）
+                warm_ms = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
+                continue;
+            }
             times[k - 1] = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
         }
         std.mem.sort(f64, times, {}, std.sort.asc(f64));
         const med = times[reps / 2];
         medians[si] = med;
         const mps = @as(f64, @floatFromInt(sc.points)) / (med / 1e3) / 1e6;
-        std.debug.print("Q {s:<10} median_ms={d:>9.3} min_ms={d:>9.3} max_ms={d:>9.3} points={d} Mp/s={d:>8.2}\n", .{
-            sc.name, med, times[0], times[reps - 1], sc.points, mps,
+        std.debug.print("Q {s:<10} median_ms={d:>9.3} min_ms={d:>9.3} max_ms={d:>9.3} cold_ms={d:>9.3} points={d} Mp/s={d:>8.2}\n", .{
+            sc.name, med, times[0], times[reps - 1], warm_ms, sc.points, mps,
         });
     }
     std.debug.print("sxq 结果：rows={d} sst_pct={d} reps={d} win_ms={d} | agg_full={d:.3}ms agg_1pct={d:.3}ms agg_win={d:.3}ms query_100={d:.3}ms sql_cnt={d:.3}ms sql_sum={d:.3}ms\n", .{

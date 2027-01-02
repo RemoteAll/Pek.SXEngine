@@ -1343,6 +1343,17 @@ pub const segment_magic = "SXSST001";
 ///       目录（每帧 固定 `12 + (1+ncols)*12` 字节：`i64 min_ts`、`u32 count`、(u64 off, u32 len) × (ts + 各列)）
 ///       + 数据（每个 blob = `[u8 codec][payload]`）。
 pub const segment_magic_v2 = "SXSST002";
+/// 第63轮（段摘要落盘）：v3 = v2 的列式布局 **+ 列级预聚合摘要**（写在段头之后）。
+/// 布局：`[8B "SXSST003"][u8 ncols][u8 rsv][u16 rsv][u32 nframes][u32 rsv]`
+///       + 摘要区 `[u64 file_len]` + `ncols × (u64 count, f64 sum, f64 min, f64 max)`（32 字节/列）
+///       + 帧目录（同 v2）+ 数据 blob（同 v2，偏移是绝对文件偏移）。
+/// `file_len` 是写段时的整文件长度 —— 读摘要前先比对实际文件大小，截断/改坏的文件不信摘要（回退逐帧解码）。
+/// 好处：重启/冷启动后第一次聚合直接读这几十字节，**不用先把整段解码一遍**（§62 的段摘要缓存在内存里，重启就没了）。
+pub const segment_magic_v3 = "SXSST003";
+/// v3 摘要区里每列占多少字节：count u64 + sum f64 + min f64 + max f64
+pub const seg_stat_bytes: usize = 32;
+/// v3 摘要区开头的文件长度字段（u64）
+pub const seg_stat_hdr: usize = 8;
 /// 列式 blob 编码（时间列与值列各用前 3 个档位）
 pub const cenc_raw: u8 = 0; // ts: i64×n；值列: f64 位串×n
 pub const cenc_ts_delta: u8 = 1; // ts: 首值 i64 + 一阶差 zigzag varint
@@ -2389,10 +2400,12 @@ pub const Engine = struct {
         const slots: usize = 1 + ncols;
         const entry_size: usize = 12 + slots * 12;
         const hdr_size: usize = 20;
-        const data_start: usize = hdr_size + nframes * entry_size;
+        const stats_size: usize = seg_stat_hdr + ncols * seg_stat_bytes;
+        const dir_off: usize = hdr_size + stats_size;
+        const data_start: usize = dir_off + nframes * entry_size;
         try prep.buf.resize(self.gpa, data_start);
         @memset(prep.buf.items, 0);
-        @memcpy(prep.buf.items[0..8], segment_magic_v2);
+        @memcpy(prep.buf.items[0..8], segment_magic_v3);
         prep.buf.items[8] = @intCast(ncols);
         std.mem.writeInt(u32, prep.buf.items[12..16], @intCast(nframes), .little);
 
@@ -2400,6 +2413,8 @@ pub const Engine = struct {
         var max_ts: i64 = std.math.minInt(i64);
         var points: usize = 0;
         var frame_i: usize = 0;
+        // 第63轮：编码时顺带累加每列的整段摘要（写进段头后的摘要区）
+        var seg_stat: [max_cols]BlockStat = @splat(.{});
         var ts_buf: std.ArrayList(i64) = .empty;
         defer ts_buf.deinit(self.gpa);
         var col_buf: std.ArrayList(f64) = .empty;
@@ -2414,7 +2429,7 @@ pub const Engine = struct {
             ts_buf.clearRetainingCapacity();
             try ts_buf.ensureTotalCapacity(self.gpa, b.len);
             for (b.pts[0..b.len]) |p| ts_buf.appendAssumeCapacity(p.ts);
-            const eoff = hdr_size + frame_i * entry_size;
+            const eoff = dir_off + frame_i * entry_size;
             std.mem.writeInt(i64, prep.buf.items[eoff..][0..8], b.firstTs(), .little);
             std.mem.writeInt(u32, prep.buf.items[eoff + 8 ..][0..4], @intCast(b.len), .little);
             var slot: usize = 0;
@@ -2428,6 +2443,26 @@ pub const Engine = struct {
                     try col_buf.ensureTotalCapacity(self.gpa, b.len);
                     var k: usize = 0;
                     while (k < b.len) : (k += 1) col_buf.appendAssumeCapacity(b.valAt(@intCast(c), k));
+                    // 第63轮：顺手累加该列的全段摘要（sum/min/max/count）
+                    if (col_buf.items.len > 0) {
+                        var mn = col_buf.items[0];
+                        var mx = mn;
+                        var sm: f64 = 0;
+                        for (col_buf.items) |v| {
+                            sm += v;
+                            if (v < mn) mn = v;
+                            if (v > mx) mx = v;
+                        }
+                        if (seg_stat[c].count == 0) {
+                            seg_stat[c].min = mn;
+                            seg_stat[c].max = mx;
+                        } else {
+                            if (mn < seg_stat[c].min) seg_stat[c].min = mn;
+                            if (mx > seg_stat[c].max) seg_stat[c].max = mx;
+                        }
+                        seg_stat[c].sum += sm;
+                        seg_stat[c].count += col_buf.items.len;
+                    }
                     try encodeValBlob(self.gpa, &blob, col_buf.items);
                 }
                 const off: u64 = prep.buf.items.len;
@@ -2444,6 +2479,19 @@ pub const Engine = struct {
         if (frame_i == 0) {
             prep.buf.clearRetainingCapacity();
             return prep;
+        }
+        // 第63轮：把列级摘要写进头后面的摘要区（每列 32 字节：count u64 / sum f64 / min f64 / max f64）
+        {
+            // 第63轮：摘要区第 0 个字段是整文件长度（读摘要前用来校验文件是否完整）
+            std.mem.writeInt(u64, prep.buf.items[hdr_size..][0..8], @intCast(prep.buf.items.len), .little);
+            var ci: usize = 0;
+            while (ci < ncols) : (ci += 1) {
+                const so = hdr_size + seg_stat_hdr + ci * seg_stat_bytes;
+                std.mem.writeInt(u64, prep.buf.items[so..][0..8], @intCast(seg_stat[ci].count), .little);
+                std.mem.writeInt(u64, prep.buf.items[so + 8 ..][0..8], @bitCast(seg_stat[ci].sum), .little);
+                std.mem.writeInt(u64, prep.buf.items[so + 16 ..][0..8], @bitCast(seg_stat[ci].min), .little);
+                std.mem.writeInt(u64, prep.buf.items[so + 24 ..][0..8], @bitCast(seg_stat[ci].max), .little);
+            }
         }
         prep.min_ts = min_ts;
         prep.max_ts = max_ts;
@@ -2564,15 +2612,27 @@ pub const Engine = struct {
             file.close(io);
             return null;
         }
-        if (std.mem.eql(u8, hdr[0..8], segment_magic_v2)) {
-            // 第58轮（列式 SST）：按列区域 + 逐列编码
+        const is_v2 = std.mem.eql(u8, hdr[0..8], segment_magic_v2);
+        const is_v3 = std.mem.eql(u8, hdr[0..8], segment_magic_v3);
+        if (is_v2 or is_v3) {
+            // 第58轮（列式 SST）：按列区域 + 逐列编码（第63轮：v3 头后多一段列级摘要）
             const ncols = hdr[8];
             if (ncols == 0 or ncols > max_cols) {
-                log.warn("SST v2 段格式非法：{s}（ncols={d}，{d} 点）", .{ seg.path, ncols, seg.points });
+                log.warn("SST 列式段格式非法：{s}（ncols={d}，{d} 点）", .{ seg.path, ncols, seg.points });
                 file.close(io);
                 return null;
             }
             const nframes = std.mem.readInt(u32, hdr[12..16], .little);
+            if (is_v3) {
+                // 跳过摘要区（8 字节 file_len + ncols × 32 字节）；读目录是顺序读，必须先吃掉这段
+                var skip: [seg_stat_hdr + max_cols * seg_stat_bytes]u8 = undefined;
+                const slen: usize = seg_stat_hdr + @as(usize, ncols) * seg_stat_bytes;
+                if (readFileExact(io, file, skip[0..slen], seg.path, "段摘要") != slen) {
+                    log.warn("SST v3 段截断：{s}（摘要 {d} 字节没读满，{d} 点）", .{ seg.path, slen, seg.points });
+                    file.close(io);
+                    return null;
+                }
+            }
             var rd = ColumnSegmentReader{
                 .eng = self,
                 .io = io,
@@ -3160,11 +3220,67 @@ pub const Engine = struct {
         return self.aggregateCol(table, 0, since, until);
     }
 
+    /// 第63轮：从 v3 段文件头读列级摘要填进 `sg` 的缓存（只读 20 + ncols×32 字节，不解码数据）。
+    /// 返回 true = 读到了（v3 且 count 与段点数对得上）；false = 老格式 / 读失败 / 校验不过（调用方回退解码）。
+    fn loadSegmentStatsFromDisk(self: *const Engine, sg: *Segment) bool {
+        const io = self.io orelse return false;
+        const file = zzig.fsio.cwd().openFile(io, sg.path, .{}) catch |e| {
+            log.warn("SST 段摘要读取：打开段 {s} 失败（{d} 点）：{s}", .{ sg.path, sg.points, @errorName(e) });
+            return false;
+        };
+        defer file.close(io);
+        var hdr: [20]u8 = undefined;
+        if (readFileExact(io, file, &hdr, sg.path, "段头") != hdr.len) return false;
+        if (!std.mem.eql(u8, hdr[0..8], segment_magic_v3)) return false; // v1/v2：没有摘要区
+        const ncols = hdr[8];
+        if (ncols == 0 or ncols > max_cols) return false;
+        var sbuf: [seg_stat_hdr + max_cols * seg_stat_bytes]u8 = undefined;
+        const slen: usize = seg_stat_hdr + @as(usize, ncols) * seg_stat_bytes;
+        if (readFileExact(io, file, sbuf[0..slen], sg.path, "段摘要") != slen) {
+            log.warn("SST v3 摘要区截断：{s}（{d} 字节没读满，{d} 点）", .{ sg.path, slen, sg.points });
+            return false;
+        }
+        // 校验 1：文件长度必须与写段时记录的一致（截断/被改的文件不信摘要，回退逐帧解码）
+        const want_len = std.mem.readInt(u64, sbuf[0..8], .little);
+        const fst = zzig.fsio.statFile(io, sg.path) catch return false;
+        if (fst.size != want_len) {
+            log.warn("SST v3 文件长度与摘要不符：{s}（实际 {d} vs 摘要 {d}）→ 忽略摘要，回退解码", .{ sg.path, fst.size, want_len });
+            return false;
+        }
+        var tmp: [max_cols]BlockStat = @splat(.{});
+        var ci: usize = 0;
+        while (ci < ncols) : (ci += 1) {
+            const so = seg_stat_hdr + ci * seg_stat_bytes;
+            tmp[ci] = .{
+                .count = @intCast(std.mem.readInt(u64, sbuf[so..][0..8], .little)),
+                .sum = @bitCast(std.mem.readInt(u64, sbuf[so + 8 ..][0..8], .little)),
+                .min = @bitCast(std.mem.readInt(u64, sbuf[so + 16 ..][0..8], .little)),
+                .max = @bitCast(std.mem.readInt(u64, sbuf[so + 24 ..][0..8], .little)),
+            };
+        }
+        // 校验：摘要里的点数必须等于段元数据里的点数（对不上说明文件被改/写坏了 → 不缓存，回退解码）
+        if (tmp[0].count != sg.points) {
+            log.warn("SST v3 摘要点数不符：{s}（摘要 {d} vs 段元数据 {d}）→ 忽略摘要，回退解码", .{ sg.path, tmp[0].count, sg.points });
+            return false;
+        }
+        ci = 0;
+        while (ci < ncols) : (ci += 1) {
+            sg.stat[ci] = tmp[ci];
+            sg.stat_mask |= @as(u8, 1) << @intCast(ci);
+        }
+        return true;
+    }
+
     /// 第62轮（查询性能）：段级摘要（整段一遍聚合）—— 有缓存直接给，没有就解一遍算好存进 `sg`。
     /// 返回 null = 段打不开或读不完整（调用方回退到逐帧读）。
     fn segmentStat(self: *const Engine, sg: *Segment, col: u8) ?BlockStat {
         const bit: u8 = @as(u8, 1) << @intCast(col);
         if (sg.stat_mask & bit != 0) return sg.stat[col];
+        // 第63轮：v3 段文件头里就带列级摘要 → 读几十字节即可（重启/冷启动也不用解码整段）
+        if (self.loadSegmentStatsFromDisk(sg)) {
+            if (sg.stat_mask & bit != 0) return sg.stat[col];
+            return null;
+        }
         var rd = self.segmentReader(sg, @as(u16, 1) | (@as(u16, 1) << @intCast(col + 1))) orelse return null;
         defer rd.deinit();
         var mn: f64 = 0;
@@ -5518,6 +5634,71 @@ test "第62轮 块/段级预聚合摘要：跨块聚合正确 + 块被改后摘�
     try std.testing.expectEqual(@as(f64, 0.0), a6.min);
 }
 
+test "第63轮 v3 段：段头带列级摘要（重启后首查直接读摘要）+ 摘要与数据一致" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sx-sst63";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+
+    // 1000 点（ts 0..999，value = i%13）
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    var want_sum: f64 = 0;
+    for (0..1000) |i| {
+        const v: f64 = @floatFromInt(i % 13);
+        want_sum += v;
+        try pts.append(gpa, .{ .ts = @intCast(i), .value = v });
+    }
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "t63", pts.items);
+    try eng.applyCommand(cmd.items);
+    try std.testing.expectEqual(@as(usize, 1000), (try eng.flushToSegment("t63", 1_000_000)).?);
+
+    const t = eng.getTable("t63").?;
+    const sg = &t.segments.items[0];
+    const data = try zzig.fsio.readFileAlloc(io, gpa, sg.path, 1 << 24);
+    defer gpa.free(data);
+
+    // 布局：magic v3 + ncols + 摘要区 [u64 file_len][count/sum/min/max]
+    try std.testing.expectEqualStrings(segment_magic_v3, data[0..8]);
+    try std.testing.expectEqual(@as(u8, 1), data[8]); // ncols
+    try std.testing.expectEqual(@as(u64, data.len), std.mem.readInt(u64, data[20..][0..8], .little));
+    const st_cnt = std.mem.readInt(u64, data[20 + seg_stat_hdr ..][0..8], .little);
+    const st_sum: f64 = @bitCast(std.mem.readInt(u64, data[28 + seg_stat_hdr ..][0..8], .little));
+    const st_min: f64 = @bitCast(std.mem.readInt(u64, data[36 + seg_stat_hdr ..][0..8], .little));
+    const st_max: f64 = @bitCast(std.mem.readInt(u64, data[44 + seg_stat_hdr ..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 1000), st_cnt);
+    try std.testing.expectEqual(@as(f64, 0.0), st_min);
+    try std.testing.expectEqual(@as(f64, 12.0), st_max);
+    try std.testing.expectEqual(want_sum, st_sum); // 全为整数 → 求和精确
+
+    // 清掉内存缓存（模拟进程重启）→ 再聚合应从段文件头读回摘要（不解码数据），结果不变
+    sg.stat_mask = 0;
+    const a1 = eng.aggregate("t63", 0, 100_000).?;
+    try std.testing.expectEqual(@as(usize, 1000), a1.count);
+    try std.testing.expectEqual(@as(f64, 0.0), a1.min);
+    try std.testing.expectEqual(@as(f64, 12.0), a1.max);
+    try std.testing.expectEqual(want_sum, a1.sum);
+    try std.testing.expectEqual(@as(i64, 0), a1.first_ts);
+    try std.testing.expectEqual(@as(i64, 999), a1.last_ts);
+    try std.testing.expect((sg.stat_mask & 1) != 0); // 摘要已从文件头读回并缓存
+
+    // 区间聚合（部分段）仍逐帧解码 —— 与整段摘要无关也正确
+    const a2 = eng.aggregate("t63", 100, 200).?;
+    try std.testing.expectEqual(@as(usize, 101), a2.count);
+    try std.testing.expectEqual(@as(i64, 100), a2.first_ts);
+    try std.testing.expectEqual(@as(i64, 200), a2.last_ts);
+}
+
 test "第58轮 列式 SST：段文件按列存 + 逐列压缩 + 只读所需列 + 与内存对拍" {
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
@@ -5578,13 +5759,13 @@ test "第58轮 列式 SST：段文件按列存 + 逐列压缩 + 只读所需列 
     // 段文件是 v2（列式）且比原始行式小
     const data = try zzig.fsio.readFileAlloc(io, gpa, sg.path, 1 << 30);
     defer gpa.free(data);
-    try std.testing.expectEqualStrings(segment_magic_v2, data[0..8]);
+    try std.testing.expectEqualStrings(segment_magic_v3, data[0..8]); // 第63轮：v3（带列级摘要）
     try std.testing.expectEqual(@as(u8, 3), data[8]); // ncols
     const raw_bytes: usize = n * (8 + 3 * 8);
     try std.testing.expect(data.len < raw_bytes * 3 / 4); // 逐列压缩生效（整体明显小于行式）
     {
-        // 目录第一帧（头 20 字节 + 12 字节体）：看每列的 blob 长度 → ts / 整数列必须压到 ~1B/点
-        const eoff: usize = 20;
+        // 目录第一帧（v3：头 20 字节 + 摘要区 3×32 字节 + 12 字节体）：看每列的 blob 长度 → ts / 整数列压到 ~1B/点
+        const eoff: usize = 20 + seg_stat_hdr + 3 * seg_stat_bytes;
         const count0 = std.mem.readInt(u32, data[eoff + 8 ..][0..4], .little);
         try std.testing.expectEqual(@as(u32, 512), count0);
         const len_ts = std.mem.readInt(u32, data[eoff + 12 + 8 ..][0..4], .little);
