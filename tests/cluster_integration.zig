@@ -1081,6 +1081,134 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
     std.debug.print("集成测试：SQL 子集（INSERT INTO / SELECT / WHERE / INTERVAL / 报错）全部符合预期\n", .{});
 }
 
+test "第56轮 多列 schema：CREATE TABLE / 多值 INSERT / SELECT 按列 / SELECT * 在真实集群可用（1 节点）" {
+    _ = @import("test_options").rerun_nonce;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var port: u16 = 0;
+    {
+        const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try any.listen(io, .{ .reuse_address = true });
+        port = srv.socket.address.getPort();
+        srv.deinit(io);
+    }
+    const addr = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{port});
+    defer gpa.free(addr);
+    const dir = "zig-test-tmp/sx-it-multicol";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const peers = [_]node_mod.PeerAddr{.{ .id = 1, .addr = addr }};
+    const node: ?*node_mod.Node = try node_mod.Node.start(gpa, io, .{
+        .id = 1,
+        .listen = addr,
+        .peers = &peers,
+        .data_dir = dir,
+        .tick_ms = 20,
+        .wal_sync = .strict,
+    });
+    defer if (node) |n| n.stop();
+
+    const cc = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addr };
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "STATUS") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "role=leader") != null;
+        }
+    }.p);
+    {
+        const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
+        defer gpa.free(cmd);
+        const r = try ctlRetry(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    {
+        const r = try ctlRetry(io, addr, "CREATE_VGROUP 1 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const gi = groupInfo(x.io, x.addr, 1) catch return false;
+            return gi.role == .leader;
+        }
+    }.p);
+
+    // 建表（3 列）+ 重复建表幂等
+    {
+        const r = try ctlRetry(io, addr, "CREATE TABLE mc (cpu, mem, disk)");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    {
+        const r = try ctlRetry(io, addr, "CREATE TABLE mc (cpu, mem, disk)");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+
+    // 20 行：ts=k*100，cpu=k，mem=k*10，disk=100+k（k=0..19）
+    for (0..20) |k| {
+        var buf: [160]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "INSERT INTO mc VALUES ({d}, {d}, {d}, {d})", .{ k * 100, k, k * 10, 100 + k });
+        const r = try ctlRetry(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "SELECT count(*) FROM mc") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "rows=1") != null and std.mem.indexOf(u8, r, "\n20") != null;
+        }
+    }.p);
+
+    // 按列聚合：cpu 的 sum = 0+..+19 = 190
+    {
+        const r = try ctlRetry(io, addr, "SELECT sum(cpu), max(cpu) FROM mc WHERE ts >= 0 AND ts <= 1900");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=sum,max rows=1\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n190 19") != null);
+    }
+    // 第 3 列：disk 在 ts<=900 内的 max = 109（k=0..9）
+    {
+        const r = try ctlRetry(io, addr, "SELECT max(disk) FROM mc WHERE ts >= 0 AND ts <= 900");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n109") != null);
+    }
+    // SELECT *：列名取 schema，行里带全部列值
+    {
+        const r = try ctlRetry(io, addr, "SELECT * FROM mc WHERE ts = 300");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=ts,cpu,mem,disk rows=1\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n300 3 30 103") != null);
+    }
+    // 窗口聚合按列（mem 每 500ms 一桶）：0..1900 → 4 桶
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*), sum(mem) FROM mc WHERE ts >= 0 AND ts <= 1900 INTERVAL(500)");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=start_ts,count,sum rows=4"));
+        // 第 1 桶 = k 0..4 → mem = 0+10+20+30+40 = 100
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n0 5 100") != null);
+    }
+    // 未知列 → 明确报错
+    {
+        const r = try ctlRetry(io, addr, "SELECT avg(foo) FROM mc");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "ERR unknown_column"));
+    }
+    // 同一查询里混两列 → 明确报错
+    {
+        const r = try ctlRetry(io, addr, "SELECT avg(cpu), max(disk) FROM mc");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "ERR 一次查询里的聚合只能针对同一列"));
+    }
+    std.debug.print("集成测试：多列 schema（CREATE TABLE / 多值 INSERT / 按列聚合 / SELECT * / 报错）全部符合预期\n", .{});
+}
+
 /// 带重试的 ctl（Windows 回环偶发 CONNECTION_ABORTED，测试里容几次重试）
 fn ctlRetry(io: std.Io, addr: []const u8, cmd: []const u8) ![]u8 {
     var last_err: anyerror = error.ConnectionClosed;

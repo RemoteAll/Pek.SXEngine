@@ -1,19 +1,27 @@
 //! 第53轮：SQL 子集解析（只读查询 + SQL 风格单行写入）。
+//! 第56轮（多列 schema）：新增 `CREATE TABLE`、多值 `INSERT`、按列聚合与 `SELECT *` 多列输出。
 //!
-//! 不追求完整 SQL —— 只覆盖本引擎已有的能力（区间聚合 / 时间窗聚合 / 区间取行 / 单点写入），
+//! 不追求完整 SQL —— 只覆盖本引擎已有的能力（区间聚合 / 时间窗聚合 / 区间取行 / 写入 / 建表），
 //! 让用户能用熟悉的写法查数据。支持的语法（关键字大小写不敏感）：
 //!
-//!   SELECT * FROM <table> [WHERE <cond>] [LIMIT <n>]
+//!   CREATE TABLE <table> (<col>, <col>, ...)              -- 最多 4 个数值列
+//!   INSERT INTO <table> VALUES (<ts>, <v1> [, <v2> ...])   -- 列值个数须与表 schema 一致
+//!   SELECT * FROM <table> [WHERE <cond>] [LIMIT <n>]       -- 输出全部列（列名取 schema）
 //!   SELECT <agg>(<col>), ... FROM <table> [WHERE <cond>] [INTERVAL(<dur>)] [LIMIT <n>]
-//!   INSERT INTO <table> VALUES (<ts>, <value>)
 //!
-//! - `<agg>`：COUNT / SUM / AVG / MIN / MAX；`<col>` 接受 `*`（COUNT(*)）或 `v` / `value` / `val`
+//! - `<agg>`：COUNT / SUM / AVG / MIN / MAX；`<col>` 是列名（`*` 或省略 → 第 0 列；`v`/`value`/`val` 也指第 0 列）
+//! - 一个查询里的聚合只能针对同一列（多列请分开查）
 //! - `<cond>`：`ts >= A`、`ts > A`、`ts <= B`、`ts < B`、`ts = X`，可用 `AND` 连接；也支持 `ts BETWEEN A AND B`（闭区间）
 //! - `<dur>`：`1000`（毫秒）、`500ms`、`10s`、`5m`、`1h`、`1d`
 //!
+//! 列名 → 列下标的解析在 `cluster/node.zig`（那里能看到表 schema）；本文件只做词法/语法。
 //! 解析结果交给 `cluster/node.zig` 执行（路由 → 调引擎 → 拼文本回包）；本文件不碰 I/O。
 
 const std = @import("std");
+const engine_mod = @import("engine.zig");
+
+/// 第56轮（多列 schema）：一张表最多的数值列数（跟引擎保持一致，不另写一份常量）
+pub const max_cols: usize = engine_mod.max_cols;
 
 /// 支持的聚合函数（对应 `Engine.Aggregate` 已有的字段）
 pub const Agg = enum { count, sum, avg, min, max };
@@ -32,8 +40,14 @@ pub fn aggName(a: Agg) []const u8 {
 pub const Proj = union(enum) {
     /// `SELECT *`（取原始点）
     star,
-    /// 聚合函数
-    agg: Agg,
+    /// 聚合函数（第56轮：带列名，node 按表 schema 解成列下标）
+    agg: AggProj,
+};
+
+/// 第56轮（多列 schema）：一个聚合投影 —— 函数 + 列名（`col = null` = `*`/未指定）
+pub const AggProj = struct {
+    fn_: Agg,
+    col: ?[]u8 = null,
 };
 
 /// 解析好的 SELECT 语句（内存归调用方，用 `deinit` 释放）
@@ -52,18 +66,36 @@ pub const Stmt = struct {
 
     pub fn deinit(self: *Stmt, gpa: std.mem.Allocator) void {
         gpa.free(self.table);
+        for (self.projs) |pj| switch (pj) {
+            .agg => |ap| if (ap.col) |c| gpa.free(c),
+            .star => {},
+        };
         gpa.free(self.projs);
         self.* = undefined;
     }
 };
 
-/// 解析好的 INSERT INTO ... VALUES ... 语句
+/// 解析好的 INSERT INTO ... VALUES ... 语句（第56轮：可带多个列值）
 pub const InsertStmt = struct {
     table: []u8,
     ts: i64,
-    value: f64,
+    values: []f64,
 
     pub fn deinit(self: *InsertStmt, gpa: std.mem.Allocator) void {
+        gpa.free(self.table);
+        gpa.free(self.values);
+        self.* = undefined;
+    }
+};
+
+/// 解析好的 CREATE TABLE ... 语句（第56轮：多列 schema）
+pub const CreateStmt = struct {
+    table: []u8,
+    cols: [][]u8,
+
+    pub fn deinit(self: *CreateStmt, gpa: std.mem.Allocator) void {
+        for (self.cols) |c| gpa.free(c);
+        gpa.free(self.cols);
         gpa.free(self.table);
         self.* = undefined;
     }
@@ -72,6 +104,7 @@ pub const InsertStmt = struct {
 /// 解析结果：`fail` 里是 gpa 分配的中文错误信息（调用方负责 free）
 pub const Result = union(enum) { ok: Stmt, fail: []u8 };
 pub const InsertResult = union(enum) { ok: InsertStmt, fail: []u8 };
+pub const CreateResult = union(enum) { ok: CreateStmt, fail: []u8 };
 
 // ------------------------- 词法 -------------------------
 
@@ -261,28 +294,26 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
                 .{ t.text, t.text, t.text, tokText(lp) },
             ) };
             const arg = sc.next();
+            var col_name: ?[]u8 = null;
             switch (arg.kind) {
                 .star => {},
-                .ident => {
-                    if (!isValueCol(arg.text)) return .{ .fail = try std.fmt.allocPrint(
-                        gpa,
-                        "未知列 {s}（当前每表只有 ts 与 v/value 两列）",
-                        .{arg.text},
-                    ) };
-                },
+                .ident => col_name = try gpa.dupe(u8, arg.text),
                 else => return .{ .fail = try std.fmt.allocPrint(
                     gpa,
-                    "聚合函数 {s} 的参数只能是 * 或 v/value（实际：{s}）",
+                    "聚合函数 {s} 的参数只能是 * 或列名（实际：{s}）",
                     .{ t.text, tokText(arg) },
                 ) },
             }
             const rp = sc.next();
-            if (rp.kind != .rparen) return .{ .fail = try std.fmt.allocPrint(
-                gpa,
-                "聚合函数 {s} 缺少右括号（实际：{s}）",
-                .{ t.text, tokText(rp) },
-            ) };
-            try projs.append(gpa, .{ .agg = a });
+            if (rp.kind != .rparen) {
+                if (col_name) |c| gpa.free(c);
+                return .{ .fail = try std.fmt.allocPrint(
+                    gpa,
+                    "聚合函数 {s} 缺少右括号（实际：{s}）",
+                    .{ t.text, tokText(rp) },
+                ) };
+            }
+            try projs.append(gpa, .{ .agg = .{ .fn_ = a, .col = col_name } });
         } else {
             return .{ .fail = try std.fmt.allocPrint(
                 gpa,
@@ -423,9 +454,13 @@ fn parseInterval(gpa: std.mem.Allocator, sc: *Scanner, stmt: *Stmt) error{OutOfM
 
 // ------------------------- INSERT -------------------------
 
-/// 解析 `INSERT INTO <table> VALUES (<ts>, <value>)`（一次一行）
+/// 解析 `INSERT INTO <table> VALUES (<ts>, <v1> [, <v2> ...])`（一次一行，最多 max_cols 个列值）
 pub fn parseInsert(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!InsertResult {
     var sc = Scanner{ .line = line };
+    var vals: std.ArrayList(f64) = .empty;
+    var committed = false;
+    defer if (!committed) vals.deinit(gpa);
+
     const kw = sc.next();
     if (kw.kind != .ident or !std.ascii.eqlIgnoreCase(kw.text, "insert"))
         return .{ .fail = try std.fmt.allocPrint(gpa, "需要以 INSERT 开头（实际：{s}）", .{tokText(kw)}) };
@@ -434,27 +469,103 @@ pub fn parseInsert(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
         return .{ .fail = try std.fmt.allocPrint(gpa, "INSERT 后面需要 INTO（实际：{s}）", .{tokText(into)}) };
     const tbl = sc.next();
     if (tbl.kind != .ident) return .{ .fail = try std.fmt.allocPrint(gpa, "INSERT INTO 后面需要表名（实际：{s}）", .{tokText(tbl)}) };
-    const vals = sc.next();
-    if (vals.kind != .ident or !std.ascii.eqlIgnoreCase(vals.text, "values"))
-        return .{ .fail = try std.fmt.allocPrint(gpa, "表名 {s} 后面需要 VALUES (...)（实际：{s}）", .{ tbl.text, tokText(vals) }) };
+    const vals_kw = sc.next();
+    if (vals_kw.kind != .ident or !std.ascii.eqlIgnoreCase(vals_kw.text, "values"))
+        return .{ .fail = try std.fmt.allocPrint(gpa, "表名 {s} 后面需要 VALUES (...)（实际：{s}）", .{ tbl.text, tokText(vals_kw) }) };
     const lp = sc.next();
     if (lp.kind != .lparen) return .{ .fail = try std.fmt.allocPrint(gpa, "VALUES 后面需要左括号（实际：{s}）", .{tokText(lp)}) };
     const ts_tok = sc.next();
-    const comma = sc.next();
-    const val_tok = sc.next();
-    const rp = sc.next();
-    if (ts_tok.kind != .number or comma.kind != .comma or val_tok.kind != .number or rp.kind != .rparen)
-        return .{ .fail = try std.fmt.allocPrint(gpa, "VALUES 需要 (ts, value) 两个数值，如 VALUES (1700000000000, 1.5)", .{}) };
+    if (ts_tok.kind != .number)
+        return .{ .fail = try std.fmt.allocPrint(gpa, "VALUES 需要 (ts, 值, ...) 形式，第一个是时间戳整数（实际：{s}）", .{tokText(ts_tok)}) };
     const ts = std.fmt.parseInt(i64, ts_tok.text, 10) catch |e|
         return .{ .fail = try std.fmt.allocPrint(gpa, "时间戳不是整数：{s}（{s}）", .{ ts_tok.text, @errorName(e) }) };
-    const value = std.fmt.parseFloat(f64, val_tok.text) catch |e|
-        return .{ .fail = try std.fmt.allocPrint(gpa, "数值解析失败：{s}（{s}）", .{ val_tok.text, @errorName(e) }) };
-    if (!std.math.isFinite(value))
-        return .{ .fail = try std.fmt.allocPrint(gpa, "数值必须是有限数（收到 {s}）", .{val_tok.text}) };
+
+    while (true) {
+        const sep = sc.next();
+        if (sep.kind == .rparen) break;
+        if (sep.kind != .comma)
+            return .{ .fail = try std.fmt.allocPrint(gpa, "VALUES 需要 (ts, 值, ...)，列值之间/末尾应是逗号或右括号（实际：{s}）", .{tokText(sep)}) };
+        const vt = sc.next();
+        if (vt.kind != .number)
+            return .{ .fail = try std.fmt.allocPrint(gpa, "VALUES 需要数值（第 {d} 个列值实际是：{s}）", .{ vals.items.len + 1, tokText(vt) }) };
+        const v = std.fmt.parseFloat(f64, vt.text) catch |e|
+            return .{ .fail = try std.fmt.allocPrint(gpa, "数值解析失败：{s}（{s}）", .{ vt.text, @errorName(e) }) };
+        if (!std.math.isFinite(v))
+            return .{ .fail = try std.fmt.allocPrint(gpa, "数值必须是有限数（收到 {s}）", .{vt.text}) };
+        if (vals.items.len + 1 > max_cols)
+            return .{ .fail = try std.fmt.allocPrint(gpa, "一行最多 {d} 个列值（多了不支持）", .{max_cols}) };
+        try vals.append(gpa, v);
+    }
+    if (vals.items.len == 0)
+        return .{ .fail = try std.fmt.allocPrint(gpa, "VALUES 需要至少一个列值，如 VALUES (1700000000000, 1.5)", .{}) };
     const nx = sc.next();
     if (nx.kind != .end)
-        return .{ .fail = try std.fmt.allocPrint(gpa, "VALUES 之后有多余内容：{s}（当前一次只支持一行）", .{tokText(nx)}) };
-    return .{ .ok = .{ .table = try gpa.dupe(u8, tbl.text), .ts = ts, .value = value } };
+        return .{ .fail = try std.fmt.allocPrint(gpa, "VALUES 之后有多余内容：{s}（一次只支持一行）", .{tokText(nx)}) };
+    const table = try gpa.dupe(u8, tbl.text);
+    const values = try vals.toOwnedSlice(gpa);
+    committed = true;
+    return .{ .ok = .{ .table = table, .ts = ts, .values = values } };
+}
+
+// ------------------------- CREATE TABLE -------------------------
+
+/// 第56轮（多列 schema）：解析 `CREATE TABLE <name> (<col>, <col>, ...)`（1..max_cols 个数值列）
+pub fn parseCreateTable(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!CreateResult {
+    var sc = Scanner{ .line = line };
+    var cols: std.ArrayList([]u8) = .empty;
+    var committed = false;
+    defer if (!committed) {
+        for (cols.items) |c| gpa.free(c);
+        cols.deinit(gpa);
+    };
+
+    const kw = sc.next();
+    if (kw.kind != .ident or !std.ascii.eqlIgnoreCase(kw.text, "create"))
+        return .{ .fail = try std.fmt.allocPrint(gpa, "需要以 CREATE 开头（实际：{s}）", .{tokText(kw)}) };
+    const tbl_kw = sc.next();
+    if (tbl_kw.kind != .ident or !std.ascii.eqlIgnoreCase(tbl_kw.text, "table"))
+        return .{ .fail = try std.fmt.allocPrint(gpa, "CREATE 后面需要 TABLE（实际：{s}）", .{tokText(tbl_kw)}) };
+    const name_tok = sc.next();
+    if (name_tok.kind != .ident)
+        return .{ .fail = try std.fmt.allocPrint(gpa, "CREATE TABLE 后面需要表名（实际：{s}）", .{tokText(name_tok)}) };
+    if (name_tok.text.len > engine_mod.max_table_name)
+        return .{ .fail = try std.fmt.allocPrint(gpa, "表名太长：{d} 字节（上限 {d}）", .{ name_tok.text.len, engine_mod.max_table_name }) };
+    const lp = sc.next();
+    if (lp.kind != .lparen)
+        return .{ .fail = try std.fmt.allocPrint(gpa, "表名 {s} 后面需要 (列名, ...)（实际：{s}）", .{ name_tok.text, tokText(lp) }) };
+
+    const first = sc.next();
+    if (first.kind == .rparen)
+        return .{ .fail = try std.fmt.allocPrint(gpa, "至少需要一个列名，如 CREATE TABLE t (v)", .{}) };
+    var tok = first;
+    while (true) {
+        if (tok.kind != .ident)
+            return .{ .fail = try std.fmt.allocPrint(gpa, "列名需要是标识符（实际：{s}）", .{tokText(tok)}) };
+        if (tok.text.len > engine_mod.max_col_name)
+            return .{ .fail = try std.fmt.allocPrint(gpa, "列名 {s} 太长（{d} > {d} 字节）", .{ tok.text, tok.text.len, engine_mod.max_col_name }) };
+        for (cols.items) |c| {
+            if (std.ascii.eqlIgnoreCase(c, tok.text))
+                return .{ .fail = try std.fmt.allocPrint(gpa, "列名重复：{s}", .{tok.text}) };
+        }
+        if (cols.items.len + 1 > max_cols)
+            return .{ .fail = try std.fmt.allocPrint(gpa, "一张表最多 {d} 个列（当前已 {d} 个）", .{ max_cols, cols.items.len }) };
+        try cols.append(gpa, try gpa.dupe(u8, tok.text));
+        const sep = sc.next();
+        if (sep.kind == .comma) {
+            tok = sc.next();
+            continue;
+        }
+        if (sep.kind == .rparen) break;
+        return .{ .fail = try std.fmt.allocPrint(gpa, "列名之间需要逗号或右括号（实际：{s}）", .{tokText(sep)}) };
+    }
+    const nx = sc.next();
+    if (nx.kind != .end)
+        return .{ .fail = try std.fmt.allocPrint(gpa, "建表语句后面有多余内容：{s}", .{tokText(nx)}) };
+
+    const table = try gpa.dupe(u8, name_tok.text);
+    const slice = try cols.toOwnedSlice(gpa);
+    committed = true;
+    return .{ .ok = .{ .table = table, .cols = slice } };
 }
 
 // ------------------------- 测试 -------------------------
@@ -496,9 +607,13 @@ test "SQL 解析：SELECT * / 聚合 / WHERE / INTERVAL / LIMIT 正常解析" {
                 defer s.deinit(gpa);
                 try std.testing.expectEqualStrings("s2", s.table);
                 try std.testing.expectEqual(@as(usize, 3), s.projs.len);
-                try std.testing.expectEqual(Agg.count, s.projs[0].agg);
-                try std.testing.expectEqual(Agg.sum, s.projs[1].agg);
-                try std.testing.expectEqual(Agg.avg, s.projs[2].agg);
+                try std.testing.expectEqual(Agg.count, s.projs[0].agg.fn_);
+                try std.testing.expectEqual(Agg.sum, s.projs[1].agg.fn_);
+                try std.testing.expectEqual(Agg.avg, s.projs[2].agg.fn_);
+                // 第56轮（多列）：聚合带列名（value → 列名保留原大小写）
+                try std.testing.expect(s.projs[0].agg.col == null); // count(*)
+                try std.testing.expectEqualStrings("v", s.projs[1].agg.col.?);
+                try std.testing.expectEqualStrings("value", s.projs[2].agg.col.?);
                 try std.testing.expect(!s.has_star);
                 try std.testing.expectEqual(@as(?i64, 10), s.since);
                 try std.testing.expectEqual(@as(?i64, 20), s.until);
@@ -519,8 +634,8 @@ test "SQL 解析：SELECT * / 聚合 / WHERE / INTERVAL / LIMIT 正常解析" {
                 defer s.deinit(gpa);
                 try std.testing.expectEqual(@as(?i64, 101), s.since);
                 try std.testing.expectEqual(@as(?i64, 199), s.until);
-                try std.testing.expectEqual(Agg.min, s.projs[0].agg);
-                try std.testing.expectEqual(Agg.max, s.projs[1].agg);
+                try std.testing.expectEqual(Agg.min, s.projs[0].agg.fn_);
+                try std.testing.expectEqual(Agg.max, s.projs[1].agg.fn_);
             },
         }
     }
@@ -578,7 +693,6 @@ test "SQL 解析：错误输入给出明确中文报错" {
     try Bad.expectFail("DELETE FROM t", "需要以 SELECT 开头");
     try Bad.expectFail("SELECT count(*) t", "FROM");
     try Bad.expectFail("SELECT median(v) FROM t", "不认识");
-    try Bad.expectFail("SELECT sum(v2) FROM t", "未知列 v2");
     try Bad.expectFail("SELECT count(*) FROM", "表名");
     try Bad.expectFail("SELECT * FROM t INTERVAL(10s)", "只能和聚合函数");
     try Bad.expectFail("SELECT count(*), * FROM t", "不能与其它列");
@@ -603,7 +717,8 @@ test "SQL 解析：INSERT INTO ... VALUES (ts, value)" {
                 defer ins.deinit(gpa);
                 try std.testing.expectEqualStrings("s1", ins.table);
                 try std.testing.expectEqual(@as(i64, 1700000000000), ins.ts);
-                try std.testing.expectEqual(@as(f64, 1.5), ins.value);
+                try std.testing.expectEqual(@as(usize, 1), ins.values.len);
+                try std.testing.expectEqual(@as(f64, 1.5), ins.values[0]);
             },
         }
     }
@@ -617,7 +732,8 @@ test "SQL 解析：INSERT INTO ... VALUES (ts, value)" {
             .ok => |*ins| {
                 defer ins.deinit(gpa);
                 try std.testing.expectEqual(@as(i64, -5), ins.ts);
-                try std.testing.expectEqual(@as(f64, -2.5), ins.value);
+                try std.testing.expectEqual(@as(usize, 1), ins.values.len);
+                try std.testing.expectEqual(@as(f64, -2.5), ins.values[0]);
             },
         }
     }
@@ -626,8 +742,121 @@ test "SQL 解析：INSERT INTO ... VALUES (ts, value)" {
         .{ .line = "INSERT s1 1 2", .needle = "INTO" },
         .{ .line = "INSERT INTO s1 VALUE (1, 2)", .needle = "VALUES" },
         .{ .line = "INSERT INTO s1 VALUES (1 2)", .needle = "VALUES 需要" },
-        .{ .line = "INSERT INTO s1 VALUES (1, 2), (3, 4)", .needle = "只支持一行" },
+        .{ .line = "INSERT INTO s1 VALUES (1, 2), (3, 4)", .needle = "多余内容" },
         .{ .line = "INSERT INTO s1 VALUES (1, 2.5", .needle = "VALUES 需要" },
+    };
+    for (cases) |c| {
+        var r = try parseInsert(gpa, c.line);
+        switch (r) {
+            .ok => |*ins| {
+                ins.deinit(gpa);
+                return error.TestUnexpectedResult;
+            },
+            .fail => |msg| {
+                defer gpa.free(msg);
+                if (std.mem.indexOf(u8, msg, c.needle) == null) {
+                    std.debug.print("报错里没有期望的 [{s}]：{s}\n", .{ c.needle, msg });
+                    return error.TestUnexpectedResult;
+                }
+            },
+        }
+    }
+}
+
+test "第56轮 SQL 解析：CREATE TABLE / 多值 INSERT / 带列名的聚合" {
+    const gpa = std.testing.allocator;
+
+    // CREATE TABLE：3 列
+    {
+        var r = try parseCreateTable(gpa, "create table m1 (cpu, Mem, disk_io)");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*c| {
+                defer c.deinit(gpa);
+                try std.testing.expectEqualStrings("m1", c.table);
+                try std.testing.expectEqual(@as(usize, 3), c.cols.len);
+                try std.testing.expectEqualStrings("cpu", c.cols[0]);
+                try std.testing.expectEqualStrings("Mem", c.cols[1]);
+                try std.testing.expectEqualStrings("disk_io", c.cols[2]);
+            },
+        }
+    }
+
+    // 多值 INSERT
+    {
+        var r = try parseInsert(gpa, "INSERT INTO m1 VALUES (1000, 1.5, -2, 3)");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*ins| {
+                defer ins.deinit(gpa);
+                try std.testing.expectEqualStrings("m1", ins.table);
+                try std.testing.expectEqual(@as(i64, 1000), ins.ts);
+                try std.testing.expectEqual(@as(usize, 3), ins.values.len);
+                try std.testing.expectEqual(@as(f64, 1.5), ins.values[0]);
+                try std.testing.expectEqual(@as(f64, -2.0), ins.values[1]);
+                try std.testing.expectEqual(@as(f64, 3.0), ins.values[2]);
+            },
+        }
+    }
+
+    // 带列名的聚合
+    {
+        var r = try parseSelect(gpa, "SELECT avg(cpu), max(cpu) FROM m1 WHERE ts >= 0");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*s| {
+                defer s.deinit(gpa);
+                try std.testing.expectEqual(@as(usize, 2), s.projs.len);
+                try std.testing.expectEqual(Agg.avg, s.projs[0].agg.fn_);
+                try std.testing.expectEqualStrings("cpu", s.projs[0].agg.col.?);
+                try std.testing.expectEqual(Agg.max, s.projs[1].agg.fn_);
+                try std.testing.expectEqualStrings("cpu", s.projs[1].agg.col.?);
+            },
+        }
+    }
+
+    // 错误输入
+    const BadC = struct {
+        fn expectFail(line: []const u8, needle: []const u8) !void {
+            var res = try parseCreateTable(gpa, line);
+            switch (res) {
+                .ok => |*c| {
+                    c.deinit(gpa);
+                    return error.TestUnexpectedResult;
+                },
+                .fail => |msg| {
+                    defer gpa.free(msg);
+                    if (std.mem.indexOf(u8, msg, needle) == null) {
+                        std.debug.print("报错里没有期望的 [{s}]：{s}\n", .{ needle, msg });
+                        return error.TestUnexpectedResult;
+                    }
+                },
+            }
+        }
+    };
+    try BadC.expectFail("DROP TABLE t", "需要以 CREATE 开头");
+    try BadC.expectFail("CREATE INDEX t", "CREATE 后面需要 TABLE");
+    try BadC.expectFail("CREATE TABLE t", "需要 (列名");
+    try BadC.expectFail("CREATE TABLE t ()", "至少需要一个列名");
+    try BadC.expectFail("CREATE TABLE t (a, A)", "列名重复");
+    try BadC.expectFail("CREATE TABLE t (a, b, c, d, e)", "最多");
+    try BadC.expectFail("CREATE TABLE t (a b)", "逗号或右括号");
+    try BadC.expectFail("CREATE TABLE t (a) extra", "多余内容");
+
+    // 多值 INSERT 的错误输入
+    const cases = [_]struct { line: []const u8, needle: []const u8 }{
+        .{ .line = "INSERT INTO t VALUES (1)", .needle = "至少一个列值" },
+        .{ .line = "INSERT INTO t VALUES (1, 2, 3, 4, 5, 6)", .needle = "最多" },
+        .{ .line = "INSERT INTO t VALUES (1, x)", .needle = "VALUES 需要数值" },
     };
     for (cases) |c| {
         var r = try parseInsert(gpa, c.line);

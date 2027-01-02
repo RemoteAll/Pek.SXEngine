@@ -2060,6 +2060,7 @@ pub const Node = struct {
 
         // 数据命令（路由 + 转发）
         if (std.ascii.eqlIgnoreCase(cmd, "INSERT")) return self.handleInsert(line);
+        if (std.ascii.eqlIgnoreCase(cmd, "CREATE")) return self.handleSqlCreateTable(line);
         if (std.ascii.eqlIgnoreCase(cmd, "BATCH")) return self.handleBatch(line);
         if (std.ascii.eqlIgnoreCase(cmd, "SELECT")) return self.handleSqlSelect(line);
         if (std.ascii.eqlIgnoreCase(cmd, "AGG")) return self.handleAgg(line);
@@ -2201,7 +2202,7 @@ pub const Node = struct {
             try self.proposeMetaCommand(&aw, .{ .create_vgroup = .{ .id = id, .replicas = replicas.items } });
         } else {
             try aw.writer.print(
-                "ERR 未知命令 {s}（可用：PING / STATUS / GROUPS / SHOW_NODES / SHOW_VGROUPS / ADD_NODE / SET_NODE_STATUS / CREATE_VGROUP / INSERT / AGG / QUERY / SHOW_TABLES / DROP_BEFORE / DROP_TABLE / SHOW_PARTITIONS / DROP_PART_BEFORE / FLUSH_SST）",
+                "ERR 未知命令 {s}（可用：PING / STATUS / GROUPS / SHOW_NODES / SHOW_VGROUPS / ADD_NODE / SET_NODE_STATUS / CREATE_VGROUP / INSERT / AGG / QUERY / SHOW_TABLES / DROP_BEFORE / DROP_TABLE / SHOW_PARTITIONS / DROP_PART_BEFORE / FLUSH_SST / SELECT / CREATE TABLE t (c1, c2, ...) ）",
                 .{cmd},
             );
         }
@@ -2260,6 +2261,7 @@ pub const Node = struct {
     // ------------------------- 数据命令实现 -------------------------
 
     /// 第53轮（SQL 子集）：`INSERT INTO <table> VALUES (<ts>, <value>)` —— 解析后复用 INSERT 的编码/路由
+    /// 第56轮（多列）：多值时编成列主序宽帧（`op_insert_wide`）
     fn handleSqlInsert(self: *Node, line: []const u8) anyerror![]u8 {
         var stmt = switch (sql_mod.parseInsert(self.gpa, line) catch |e| {
             return std.fmt.allocPrint(self.gpa, "ERR SQL 解析失败（内存不足）：{s}", .{@errorName(e)});
@@ -2271,9 +2273,61 @@ pub const Node = struct {
             },
         };
         defer stmt.deinit(self.gpa);
-        const norm = try std.fmt.allocPrint(self.gpa, "INSERT {s} {d} {d}", .{ stmt.table, stmt.ts, stmt.value });
-        defer self.gpa.free(norm);
-        return self.handleInsert(norm);
+        if (stmt.values.len == 1) {
+            const norm = try std.fmt.allocPrint(self.gpa, "INSERT {s} {d} {d}", .{ stmt.table, stmt.ts, stmt.values[0] });
+            defer self.gpa.free(norm);
+            return self.handleInsert(norm);
+        }
+        const table = stmt.table;
+        switch (self.routeTable(table)) {
+            .forward => |node_id| return self.forwardToNode(node_id, line),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}（还没有 vgroup，先 CREATE_VGROUP）", .{table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}（vgroup leader 尚未选出，稍后重试）", .{table}),
+            .local => |g| {
+                var bytes: std.ArrayList(u8) = .empty;
+                defer bytes.deinit(self.gpa);
+                const pts = [_]engine_mod.Point{.{ .ts = stmt.ts, .value = stmt.values[0] }};
+                var ex: [engine_mod.max_cols - 1][]const f64 = .{ &.{}, &.{}, &.{} };
+                var ci: usize = 1;
+                while (ci < stmt.values.len and ci - 1 < ex.len) : (ci += 1) ex[ci - 1] = stmt.values[ci .. ci + 1];
+                const ex_slice: []const []const f64 = ex[0 .. stmt.values.len - 1];
+                engine_mod.encodeInsertWide(self.gpa, &bytes, table, &pts, ex_slice) catch |e| {
+                    return std.fmt.allocPrint(self.gpa, "ERR 编码宽写入失败：{s}", .{@errorName(e)});
+                };
+                return self.proposeAndWait(g, bytes.items, 3000);
+            },
+        }
+    }
+
+    /// 第56轮（多列 schema）：`CREATE TABLE <name> (<col>, <col>, ...)`（声明列名；幂等）
+    fn handleSqlCreateTable(self: *Node, line: []const u8) anyerror![]u8 {
+        var stmt = switch (sql_mod.parseCreateTable(self.gpa, line) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR SQL 解析失败（内存不足）：{s}", .{@errorName(e)});
+        }) {
+            .ok => |s| s,
+            .fail => |msg| {
+                defer self.gpa.free(msg);
+                return std.fmt.allocPrint(self.gpa, "ERR SQL 解析失败：{s}", .{msg});
+            },
+        };
+        defer stmt.deinit(self.gpa);
+        const table = stmt.table;
+        switch (self.routeTable(table)) {
+            .forward => |node_id| return self.forwardToNode(node_id, line),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}（还没有 vgroup，先 CREATE_VGROUP）", .{table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}（vgroup leader 尚未选出，稍后重试）", .{table}),
+            .local => |g| {
+                var bytes: std.ArrayList(u8) = .empty;
+                defer bytes.deinit(self.gpa);
+                var names: [engine_mod.max_cols][]const u8 = .{ "", "", "", "" };
+                var i: usize = 0;
+                while (i < stmt.cols.len and i < engine_mod.max_cols) : (i += 1) names[i] = stmt.cols[i];
+                engine_mod.encodeCreateTable(self.gpa, &bytes, table, names[0..stmt.cols.len]) catch |e| {
+                    return std.fmt.allocPrint(self.gpa, "ERR 编码建表失败：{s}", .{@errorName(e)});
+                };
+                return self.proposeAndWait(g, bytes.items, 3000);
+            },
+        }
     }
 
     /// 第53轮（SQL 子集）：`SELECT * | <agg>(v), ... FROM <table> [WHERE ...] [INTERVAL(...)] [LIMIT n]`
@@ -2313,23 +2367,70 @@ pub const Node = struct {
                 errdefer aw.deinit();
 
                 if (stmt.has_star) {
-                    var got: std.ArrayList(engine_mod.Point) = .empty;
+                    // 第56轮（多列 schema）：SELECT * 输出全部列（列名取表 schema）
+                    const tv = eng.getTable(stmt.table) orelse
+                        return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+                    var got: std.ArrayList(engine_mod.WideRow) = .empty;
                     defer got.deinit(self.gpa);
                     const limit = stmt.limit orelse 100;
-                    const added = (eng.appendRange(stmt.table, since, until, limit, &got) catch |e| {
+                    const added = (eng.appendRangeWide(stmt.table, since, until, limit, &got) catch |e| {
                         return std.fmt.allocPrint(self.gpa, "ERR SQL 查询失败 table={s}：{s}", .{ stmt.table, @errorName(e) });
                     }) orelse {
                         return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
                     };
-                    try aw.writer.print("OK cols=ts,value rows={d}{s}", .{ added, mark });
-                    for (got.items) |p| try aw.writer.print("\n{d} {d}", .{ p.ts, p.value });
+                    try aw.writer.print("OK cols=ts", .{});
+                    var c: usize = 0;
+                    while (c < tv.ncols) : (c += 1) try aw.writer.print(",{s}", .{tv.colName(c)});
+                    try aw.writer.print(" rows={d}{s}", .{ added, mark });
+                    for (got.items) |r| {
+                        try aw.writer.print("\n{d}", .{r.ts});
+                        var k: usize = 0;
+                        while (k < tv.ncols) : (k += 1) try aw.writer.print(" {d}", .{r.vals[k]});
+                    }
                     return aw.toOwnedSlice();
                 }
+
+                // 第56轮（多列 schema）：把聚合投影的列名解成列下标（不写 / 写 * → 第 0 列；旧别名 v/val 也算第 0 列）
+                const pcol: u8 = blk: {
+                    const tv = eng.getTable(stmt.table) orelse
+                        return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+                    var resolved: u8 = 0;
+                    var have_col = false;
+                    for (stmt.projs, 0..) |pj, i| {
+                        const nm: ?[]const u8 = switch (pj) {
+                            .agg => |ap| ap.col,
+                            .star => null,
+                        };
+                        // `count(*)` / 不写列名：不限定列（不参与「同一列」判断）
+                        const cname = nm orelse continue;
+                        var col: u8 = 0;
+                        if (std.ascii.eqlIgnoreCase(cname, "v") or std.ascii.eqlIgnoreCase(cname, "val")) {
+                            col = 0;
+                        } else {
+                            col = tv.colIndex(cname) orelse return std.fmt.allocPrint(
+                                self.gpa,
+                                "ERR unknown_column table={s} col={s}（表共有 {d} 列，第 1 列是 {s}）",
+                                .{ stmt.table, cname, tv.ncols, tv.colName(0) },
+                            );
+                        }
+                        if (!have_col) {
+                            resolved = col;
+                            have_col = true;
+                        } else if (col != resolved) {
+                            return std.fmt.allocPrint(
+                                self.gpa,
+                                "ERR 一次查询里的聚合只能针对同一列（第 {d} 个投影列是第 {d} 列，与前面的第 {d} 列不同；请分开查）",
+                                .{ i + 1, col, resolved },
+                            );
+                        }
+                    }
+                    break :blk resolved;
+                };
 
                 if (stmt.interval_ms) |w| {
                     var buckets: std.ArrayList(engine_mod.Bucket) = .empty;
                     defer buckets.deinit(self.gpa);
-                    const res = eng.aggregateWindowed(stmt.table, since, until, w, &buckets) catch |e| {
+                    const res = eng.aggregateWindowedCol(stmt.table, pcol, since, until, w, &buckets) catch |e| {
                         return std.fmt.allocPrint(self.gpa, "ERR SQL 时间窗聚合失败 table={s} window={d}：{s}", .{ stmt.table, w, @errorName(e) });
                     };
                     if (res == null) return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
@@ -2344,7 +2445,7 @@ pub const Node = struct {
                     return aw.toOwnedSlice();
                 }
 
-                const agg = eng.aggregate(stmt.table, since, until) orelse {
+                const agg = eng.aggregateCol(stmt.table, pcol, since, until) orelse {
                     return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
                 };
                 const rows: usize = if (stmt.limit) |lim| @min(lim, @as(usize, 1)) else 1;
@@ -2848,7 +2949,7 @@ fn replyField(reply: []const u8, comptime key: []const u8) ?[]const u8 {
 fn sqlProjName(pj: sql_mod.Proj) []const u8 {
     return switch (pj) {
         .star => "ts,value",
-        .agg => |a| sql_mod.aggName(a),
+        .agg => |a| sql_mod.aggName(a.fn_),
     };
 }
 
@@ -2856,7 +2957,7 @@ fn sqlProjName(pj: sql_mod.Proj) []const u8 {
 fn sqlAggValue(agg: engine_mod.Aggregate, pj: sql_mod.Proj) f64 {
     return switch (pj) {
         .star => 0,
-        .agg => |a| switch (a) {
+        .agg => |a| switch (a.fn_) {
             .count => @floatFromInt(agg.count),
             .sum => agg.sum,
             .avg => agg.avg,

@@ -201,6 +201,12 @@ pub const Point = struct {
     value: f64,
 };
 
+/// 第56轮（多列 schema）：整行（ts + 最多 4 个列值）—— `SELECT *` / 宽行查询用
+pub const WideRow = struct {
+    ts: i64 = 0,
+    vals: [max_cols]f64 = .{ 0, 0, 0, 0 },
+};
+
 pub const op_insert: u8 = 1;
 pub const op_insert_batch: u8 = 2;
 /// 第43轮：等步长时间戳的批量写入（载荷压缩）。
@@ -227,6 +233,19 @@ pub const op_drop_table: u8 = 6;
 /// 布局：`[7][u16 nl][table][u8 fl][file][i64 min_ts][i64 max_ts][u64 points]`。
 /// 只在快照里出现（不进 Raft 日志/WAL）：段只是内存的存放方式，逻辑数据不变。
 pub const op_register_segment: u8 = 7;
+/// 第56轮（多列 schema）：列主序的整批写入（只在 ncols ≥ 2 时使用；单列表仍走 op1/op2/op3/op4）。
+/// 布局：`[8][u16 nl][name][u8 ncols][u32 count][i64 ts × count][f64 col0 × count]…[f64 col_{n-1} × count]`
+pub const op_insert_wide: u8 = 8;
+/// 第56轮（多列 schema）：建表 / 声明列（幂等：列名与已有完全一致则无操作，不一致报错）。
+/// 布局：`[9][u16 nl][name][u8 ncols][ (u16 len)(名字) × ncols ]`
+pub const op_create_table: u8 = 9;
+
+/// 第56轮（多列 schema）：一张表最多 4 个数值列（列 0 就是原来的 `value`／`v`）。
+/// 为什么是 4：多余列的值按块定长存档（`ExtraCols`），内存可预测；
+/// 且单列表的块仍是 ts+value 交织 16B/点，热路径一个字节不改。
+pub const max_cols: usize = 4;
+/// 列名最大长度（定长存档，不单独分配，避免表销毁时的生命周期问题）
+pub const max_col_name: usize = 32;
 
 pub const max_table_name = 256;
 pub const max_batch_rows = 65_536;
@@ -440,6 +459,62 @@ pub fn encodeRegisterSegment(
     try out.appendSlice(gpa, &b8);
 }
 
+/// 第56轮（多列 schema）：编码一条建表命令（声明列名；列 0 是原来的 value 列）
+pub fn encodeCreateTable(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    table: []const u8,
+    cols: []const []const u8,
+) !void {
+    if (table.len == 0 or table.len > max_table_name) return error.BadTableName;
+    if (cols.len == 0 or cols.len > max_cols) return error.BadSchema;
+    for (cols) |c| {
+        if (c.len == 0 or c.len > max_col_name) return error.BadSchema;
+    }
+    try out.append(gpa, op_create_table);
+    try appendU16(out, gpa, @intCast(table.len));
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, @intCast(cols.len));
+    for (cols) |c| {
+        try appendU16(out, gpa, @intCast(c.len));
+        try out.appendSlice(gpa, c);
+    }
+}
+
+/// 第56轮（多列 schema）：编码一条「列主序」的整批写入。
+/// `points` 提供 ts + 第 0 列；`extras` 是第 1..n 列（每列与 points 等长，可为空 = 用 0 补齐）。
+pub fn encodeInsertWide(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    table: []const u8,
+    points: []const Point,
+    extras: []const []const f64,
+) !void {
+    if (table.len == 0 or table.len > max_table_name) return error.BadTableName;
+    if (points.len == 0 or points.len > max_batch_rows) return error.BadBatchSize;
+    const ncols = 1 + extras.len;
+    if (ncols == 0 or ncols > max_cols) return error.BadSchema;
+    for (points) |p| {
+        if (!std.math.isFinite(p.value)) return error.BadValue;
+    }
+    for (extras) |col| {
+        if (col.len != points.len) return error.BadBatchSize;
+        for (col) |v| {
+            if (!std.math.isFinite(v)) return error.BadValue;
+        }
+    }
+    try out.append(gpa, op_insert_wide);
+    try appendU16(out, gpa, @intCast(table.len));
+    try out.appendSlice(gpa, table);
+    try out.append(gpa, @intCast(ncols));
+    try appendU32(out, gpa, @intCast(points.len));
+    for (points) |p| try appendI64(out, gpa, p.ts);
+    for (points) |p| try appendF64(out, gpa, p.value);
+    for (extras) |col| {
+        for (col) |v| try appendF64(out, gpa, v);
+    }
+}
+
 /// 第43/44轮 · 载荷压缩：把一条 `op_insert_batch` 命令压成紧凑帧。
 /// 成功返回 true（`out` 里是新命令）；false = 不等步长 / 格式不符（`out` 不变，调用方用原命令）。
 /// 时间戳等步长 → 时间戳不存；值列若可压（整数 delta / XOR varint 更省）→ `op_insert_batch_packed`，
@@ -523,9 +598,25 @@ pub fn compactBatchCommand(gpa: std.mem.Allocator, out: *std.ArrayList(u8), data
 /// （实测：1 节点 4 连接写同一张表，整表搬移比每连接独立表慢 6 倍）。
 pub const block_cap: usize = 512;
 
+/// 第56轮（多列）：块内第 1..max_cols-1 列的值（列主序，定长 512 点）：3 列 × 512 × 8B = 12KB。
+/// 只有多列表的块才会分配它（单列表 `Block.extra == null`）——
+/// 这样单列热路径（ts+value 交织、单次 memcpy）保持原样，性能标准不降。
+const ExtraCols = struct {
+    v: [max_cols - 1][block_cap]f64 = undefined,
+};
+
+/// 第56轮（多列）：一次写入附带的「列 1..n」的值（每列一条切片，长度与本次 points 相同）。
+/// `n` = 列 1..n 的个数（= ncols - 1）；单列表传 null 即可。
+pub const ExtraSlices = struct {
+    n: u8 = 0,
+    v: [max_cols - 1][]const f64 = .{ &.{}, &.{}, &.{} },
+};
+
 const Block = struct {
     len: usize = 0,
     pts: [block_cap]Point = undefined,
+    /// 第56轮（多列）：列 1..n 的值；单列表恒 null
+    extra: ?*ExtraCols = null,
 
     fn firstTs(self: *const Block) i64 {
         return self.pts[0].ts;
@@ -537,6 +628,12 @@ const Block = struct {
 
     fn slice(self: *const Block) []const Point {
         return self.pts[0..self.len];
+    }
+
+    /// 第56轮（多列）：块内第 i 行、第 col 列的值
+    inline fn valAt(self: *const Block, col: u8, i: usize) f64 {
+        if (col == 0) return self.pts[i].value;
+        return self.extra.?.v[col - 1][i];
     }
 };
 
@@ -578,6 +675,18 @@ const BlockIter = struct {
 
 pub const Table = struct {
     name: []u8,
+    /// 第56轮（多列 schema）：列数（1 = 旧单值表）
+    ncols: u8 = 1,
+    /// 列名是不是显式声明过（`CREATE TABLE`）；隐式建表的单列表为 false
+    has_schema: bool = false,
+    /// 列名（定长存档；列 0 默认 `value`，与 SQL 里的 value 一致）
+    col_names: [max_cols][max_col_name]u8 = blk: {
+        var a: [max_cols][max_col_name]u8 = @splat(@splat(0));
+        const d = "value";
+        @memcpy(a[0][0..d.len], d);
+        break :blk a;
+    },
+    col_lens: [max_cols]u8 = .{ 5, 0, 0, 0 },
     chunks: std.ArrayList(*BlockChunk) = .empty,
     n_blocks: usize = 0,
     row_count: usize = 0,
@@ -593,13 +702,35 @@ pub const Table = struct {
         //   两者的 destroy 都是 no-op，整 slab 在 Engine.deinit → BlockArena.deinit 释放）；
         //   name 是 Engine 用 self.gpa 分配的，仍用 gpa 释放。
         for (self.chunks.items) |c| {
-            for (c.refs[0..c.len]) |r| block_gpa.destroy(r.b);
+            for (c.refs[0..c.len]) |r| {
+                if (r.b.extra) |ex| block_gpa.destroy(ex);
+                block_gpa.destroy(r.b);
+            }
             block_gpa.destroy(c);
         }
         self.chunks.deinit(block_gpa);
         for (self.segments.items) |sg| gpa.free(sg.path);
         self.segments.deinit(gpa);
         gpa.free(self.name);
+    }
+
+    /// 第56轮（多列）：列名（越界返空串；列 0 默认 `v`）
+    pub fn colName(self: *const Table, i: usize) []const u8 {
+        if (i >= self.ncols) return "";
+        const n = self.col_lens[i];
+        if (n == 0) return "";
+        return self.col_names[i][0..n];
+    }
+
+    /// 第56轮（多列）：按列名找下标（不区分大小写）；找不到返回 null
+    pub fn colIndex(self: *const Table, name: []const u8) ?u8 {
+        var i: usize = 0;
+        while (i < self.ncols) : (i += 1) {
+            const cn = self.colName(i);
+            if (cn.len == 0) continue;
+            if (std.ascii.eqlIgnoreCase(cn, name)) return @intCast(i);
+        }
+        return null;
     }
 
     pub fn rowCount(self: *const Table) usize {
@@ -740,7 +871,8 @@ pub const Table = struct {
 
     /// 批量追加（前置条件：points 按 ts 非降序，且 points[0].ts >= 表内现有最大 ts）
     /// 顺序写入主路径：整段 memcpy 进块，不逐点走插入逻辑
-    fn appendAscending(self: *Table, gpa: std.mem.Allocator, points: []const Point) !void {
+    /// 第56轮（多列）：`ex_opt` 为列 1..n 的值（与 points 等长）；单列表传 null
+    fn appendAscending(self: *Table, gpa: std.mem.Allocator, points: []const Point, ex_opt: ?*const ExtraSlices) !void {
         var i: usize = 0;
         while (i < points.len) {
             if (self.n_blocks == 0) {
@@ -754,6 +886,7 @@ pub const Table = struct {
                 continue;
             }
             const take = @min(room, points.len - i);
+            if (last.extra) |lex| self.copyExtrasInto(lex, last.len, ex_opt, i, take);
             @memcpy(last.pts[last.len..][0..take], points[i..][0..take]);
             last.len += take;
             self.refAt(n - 1).max_ts = last.lastTs();
@@ -762,9 +895,25 @@ pub const Table = struct {
         }
     }
 
+    /// 第56轮（多列）：把列 1..n 的一段拷进块（`dst_off` 为目标行起点）。
+    /// 只在 `b.extra != null`（多列表）时调用 —— 单列热路径上只有一次 null 判断。
+    inline fn copyExtrasInto(self: *const Table, lex: *ExtraCols, dst_off: usize, ex_opt: ?*const ExtraSlices, src_off: usize, take: usize) void {
+        const ncols: usize = self.ncols - 1;
+        var ci: usize = 0;
+        while (ci < ncols) : (ci += 1) {
+            const dst = lex.v[ci][dst_off..][0..take];
+            const src: []const f64 = if (ex_opt) |ex| (if (ci < ex.n) ex.v[ci] else &.{}) else &.{};
+            if (src_off + take <= src.len) {
+                @memcpy(dst, src[src_off..][0..take]);
+            } else {
+                @memset(dst, 0);
+            }
+        }
+    }
+
     /// 批量插入（points 按 ts 非降序，但位置在表的**中间**——多连接写同一张表时很常见）：
     /// 按块整段搬：每块一次二分 + 一次 memmove + 一次 memcpy，不再逐点 insertPoint
-    fn insertAscendingMid(self: *Table, gpa: std.mem.Allocator, points: []const Point) !void {
+    fn insertAscendingMid(self: *Table, gpa: std.mem.Allocator, points: []const Point, ex_opt: ?*const ExtraSlices) !void {
         var i: usize = 0;
         while (i < points.len) {
             const n = self.n_blocks;
@@ -781,15 +930,37 @@ pub const Table = struct {
             }
             const limit: i64 = if (bi + 1 < n) self.blockAt(bi + 1).pts[0].ts else std.math.maxInt(i64);
             const pos = upperBound(b.slice(), points[i].ts);
+            // 第56轮修正：整段插入的右边界不只受「下一块首 ts」限制，还必须 ≤ 插入点右侧已有的那个 ts
+            // （否则 15/25/35 一起插进 [0,10,20,30,40] 会变成 0,10,15,25,35,20,30 → 破坏块内有序）
+            const ceil_ts: i64 = if (pos < b.len) b.pts[pos].ts else limit;
             var take: usize = 0;
-            while (i + take < points.len and b.len + take < block_cap and points[i + take].ts <= limit) : (take += 1) {}
+            while (i + take < points.len and b.len + take < block_cap and points[i + take].ts <= ceil_ts) : (take += 1) {}
             if (take == 0) {
                 // 不该出现（ts ≤ 本块 max ≤ 下一块首 ts 且本块未满）；兜底：退回逐点不丢数据
-                for (points[i..]) |p| try self.insertPoint(gpa, p);
+                var j: usize = i;
+                while (j < points.len) : (j += 1) {
+                    var one: [max_cols - 1]f64 = .{ 0, 0, 0 };
+                    if (ex_opt) |ex| {
+                        var ci: usize = 0;
+                        while (ci < ex.n and ci < max_cols - 1) : (ci += 1) {
+                            if (j < ex.v[ci].len) one[ci] = ex.v[ci][j];
+                        }
+                    }
+                    try self.insertPoint(gpa, points[j], one);
+                }
                 return;
             }
             const tail = b.len - pos;
-            if (tail > 0) std.mem.copyBackwards(Point, b.pts[pos + take ..][0..tail], b.pts[pos..][0..tail]);
+            if (tail > 0) {
+                std.mem.copyBackwards(Point, b.pts[pos + take ..][0..tail], b.pts[pos..][0..tail]);
+                if (b.extra) |bex| {
+                    var ci: usize = 0;
+                    while (ci < self.ncols - 1) : (ci += 1) {
+                        std.mem.copyBackwards(f64, bex.v[ci][pos + take ..][0..tail], bex.v[ci][pos..][0..tail]);
+                    }
+                }
+            }
+            if (b.extra) |bex| self.copyExtrasInto(bex, pos, ex_opt, i, take);
             @memcpy(b.pts[pos..][0..take], points[i..][0..take]);
             b.len += take;
             self.refAt(bi).max_ts = b.lastTs();
@@ -798,17 +969,33 @@ pub const Table = struct {
         }
     }
 
-    fn newBlock(gpa: std.mem.Allocator) !*Block {
+    fn newBlock(gpa: std.mem.Allocator, ncols: u8) !*Block {
         const b = try gpa.create(Block);
+        errdefer gpa.destroy(b);
         b.* = .{};
+        if (ncols > 1) {
+            const ex = try gpa.create(ExtraCols);
+            ex.* = .{};
+            b.extra = ex;
+        }
         return b;
+    }
+
+    /// 把块连同它的额外列一起释放（单列表的 extra 为 null）
+    fn destroyBlock(block_gpa: std.mem.Allocator, b: *Block) void {
+        if (b.extra) |ex| block_gpa.destroy(ex);
+        block_gpa.destroy(b);
     }
 
     /// 在 `at` 位插入一个空块（带最末 ts 占位）
     fn insertEmptyBlockAt(self: *Table, gpa: std.mem.Allocator, at: usize, max_ts: i64) !void {
-        const b = try newBlock(gpa);
-        errdefer gpa.destroy(b);
+        const b = try newBlock(gpa, self.ncols);
+        errdefer destroyBlockForErr(gpa, b);
         try self.insertRefAt(gpa, at, .{ .b = b, .max_ts = max_ts });
+    }
+
+    fn destroyBlockForErr(gpa: std.mem.Allocator, b: *Block) void {
+        destroyBlock(gpa, b);
     }
 
     /// 把满块从中间拆成两块（后半段搬到新块）
@@ -816,22 +1003,32 @@ pub const Table = struct {
         const b = self.blockAt(bi);
         const mid = b.len / 2;
         const upper = b.len - mid;
-        const nb = try newBlock(gpa);
-        errdefer gpa.destroy(nb);
+        const nb = try newBlock(gpa, self.ncols);
+        errdefer destroyBlockForErr(gpa, nb);
         @memcpy(nb.pts[0..upper], b.pts[mid..b.len]);
+        if (b.extra) |bex| {
+            if (nb.extra) |nex| {
+                var ci: usize = 0;
+                while (ci < self.ncols - 1) : (ci += 1) {
+                    @memcpy(nex.v[ci][0..upper], bex.v[ci][mid..b.len]);
+                }
+            }
+        }
         nb.len = upper;
         b.len = mid;
         try self.insertRefAt(gpa, bi + 1, .{ .b = nb, .max_ts = nb.lastTs() });
         self.refAt(bi).max_ts = b.lastTs();
     }
 
-    fn insertPoint(self: *Table, gpa: std.mem.Allocator, p: Point) !void {
+    /// 第56轮（多列）：`ex` = 该行的列 1..n 的值（单列表忽略）
+    fn insertPoint(self: *Table, gpa: std.mem.Allocator, p: Point, ex: [max_cols - 1]f64) !void {
         while (true) {
             const n = self.n_blocks;
             if (n == 0) {
                 try self.insertEmptyBlockAt(gpa, 0, p.ts);
                 const b0 = self.blockAt(0);
                 b0.pts[0] = p;
+                self.setExtraAt(b0, 0, ex);
                 b0.len = 1;
                 self.row_count += 1;
                 return;
@@ -844,6 +1041,7 @@ pub const Table = struct {
                     continue;
                 }
                 last.pts[last.len] = p;
+                self.setExtraAt(last, last.len, ex);
                 last.len += 1;
                 self.refAt(n - 1).max_ts = p.ts;
                 self.row_count += 1;
@@ -860,11 +1058,26 @@ pub const Table = struct {
             var k: usize = b.len;
             while (k > pos) : (k -= 1) b.pts[k] = b.pts[k - 1];
             b.pts[pos] = p;
+            if (b.extra) |bex| {
+                var ci: usize = 0;
+                while (ci < self.ncols - 1) : (ci += 1) {
+                    var j: usize = b.len;
+                    while (j > pos) : (j -= 1) bex.v[ci][j] = bex.v[ci][j - 1];
+                    bex.v[ci][pos] = ex[ci];
+                }
+            }
             b.len += 1;
             if (pos == b.len - 1) self.refAt(bi).max_ts = p.ts;
             self.row_count += 1;
             return;
         }
+    }
+
+    /// 第56轮（多列）：把一行的额外列写到块内指定位置（单列表忽略）
+    inline fn setExtraAt(self: *const Table, b: *Block, i: usize, ex: [max_cols - 1]f64) void {
+        const bex = b.extra orelse return;
+        var ci: usize = 0;
+        while (ci < self.ncols - 1) : (ci += 1) bex.v[ci][i] = ex[ci];
     }
 
     /// 第45轮（TTL / 保留期）：删掉表内 `ts < cutoff` 的点，返回删掉的点数。
@@ -879,14 +1092,14 @@ pub const Table = struct {
                 const b = c.refs[keep_from].b;
                 if (b.len == 0) {
                     self.n_blocks -= 1;
-                    block_gpa.destroy(b);
+                    destroyBlock(block_gpa, b);
                     keep_from += 1;
                     continue;
                 }
                 if (b.lastTs() < cutoff) {
                     removed += b.len;
                     self.n_blocks -= 1;
-                    block_gpa.destroy(b);
+                    destroyBlock(block_gpa, b);
                     keep_from += 1;
                     continue;
                 }
@@ -895,6 +1108,12 @@ pub const Table = struct {
                     if (s > 0) {
                         const rest = b.len - s;
                         std.mem.copyForwards(Point, b.pts[0..rest], b.pts[s..b.len]);
+                        if (b.extra) |bex| {
+                            var ci: usize = 0;
+                            while (ci < self.ncols - 1) : (ci += 1) {
+                                std.mem.copyForwards(f64, bex.v[ci][0..rest], bex.v[ci][s..b.len]);
+                            }
+                        }
                         b.len = rest;
                         removed += s;
                     }
@@ -925,7 +1144,7 @@ pub const Table = struct {
             for (c.refs[0..take]) |r| {
                 removed += r.b.len;
                 self.n_blocks -= 1;
-                block_gpa.destroy(r.b);
+                destroyBlock(block_gpa, r.b);
             }
             const rest = c.len - take;
             if (rest > 0) std.mem.copyForwards(BlockRef, c.refs[0..rest], c.refs[take..c.len]);
@@ -998,9 +1217,25 @@ fn readFileExact(io: std.Io, file: std.Io.File, buf: []u8, path: []const u8, wha
     return got;
 }
 
+/// 第56轮（多列）：段里一帧解出来的「宽行视图」（列主序：ts[] + 各列[]）
+pub const Frame = struct {
+    len: usize = 0,
+    ncols: u8 = 1,
+    ts: []const i64 = &.{},
+    vals: [max_cols][]const f64 = .{ &.{}, &.{}, &.{}, &.{} },
+
+    pub inline fn value(self: *const Frame, col: u8, i: usize) f64 {
+        if (col >= self.ncols) return 0;
+        const v = self.vals[col];
+        if (i >= v.len) return 0;
+        return v[i];
+    }
+};
+
 /// 第50轮（段查询流式化）：逐帧读段文件 —— 只持一个帧缓冲（一个块 ≤ 512 点），
 /// 不再把整段（可能几百 MB）一次性读进内存。
-/// 用法：`var rd = eng.segmentReader(&sg) orelse continue; defer rd.deinit(); while (rd.next()) |rows| { ... }`
+/// 第56轮（多列）：帧可以是老的单列格式（op2/op3/op4）或列主序的宽帧（op8），统一产出 `Frame`。
+/// 用法：`var rd = eng.segmentReader(&sg) orelse continue; defer rd.deinit(); while (rd.next()) |fr| { ... }`
 const SegmentReader = struct {
     eng: *const Engine,
     io: std.Io,
@@ -1010,12 +1245,17 @@ const SegmentReader = struct {
     frame_idx: u32 = 0,
     frame: std.ArrayList(u8) = .empty,
     pts: std.ArrayList(Point) = .empty,
+    ts: std.ArrayList(i64) = .empty,
+    vals: [max_cols]std.ArrayList(f64) = .{ .empty, .empty, .empty, .empty },
+    ncols: u8 = 1,
     broken: bool = false,
 
     fn deinit(self: *SegmentReader) void {
         self.file.close(self.io);
         self.frame.deinit(self.eng.gpa);
         self.pts.deinit(self.eng.gpa);
+        self.ts.deinit(self.eng.gpa);
+        for (&self.vals) |*v| v.deinit(self.eng.gpa);
     }
 
     /// 是否完整读完（没出错且帧数用尽）。TTL 要它来判「能不能删段文件」
@@ -1023,8 +1263,12 @@ const SegmentReader = struct {
         return !self.broken and self.frames_left == 0;
     }
 
-    /// 下一帧的点（空 = 读完或出错，已 warn）；返回切片在下一次 next() 前有效
-    fn next(self: *SegmentReader) ?[]const Point {
+    fn sliceVals(self: *const SegmentReader) [max_cols][]const f64 {
+        return .{ self.vals[0].items, self.vals[1].items, self.vals[2].items, self.vals[3].items };
+    }
+
+    /// 下一帧（空 = 读完或出错，已 warn）；返回视图在下一次 next() 前有效
+    fn next(self: *SegmentReader) ?Frame {
         if (self.broken or self.frames_left == 0) return null;
         self.frames_left -= 1;
         self.frame_idx += 1;
@@ -1051,13 +1295,43 @@ const SegmentReader = struct {
             self.broken = true;
             return null;
         }
+        if (self.frame.items.len > 0 and self.frame.items[0] == op_insert_wide) {
+            // 第56轮（多列）：列主序宽帧
+            self.ts.clearRetainingCapacity();
+            for (&self.vals) |*v| v.clearRetainingCapacity();
+            const wf = Engine.decodeWideFrame(self.eng.gpa, self.frame.items, &self.ts, &self.vals) catch |e| {
+                log.warn("SST 段宽帧解码失败：{s}（第 {d} 帧，{d} 字节）：{s}", .{ self.path, self.frame_idx, flen, @errorName(e) });
+                self.broken = true;
+                return null;
+            };
+            self.ncols = wf.ncols;
+            return .{ .len = wf.count, .ncols = wf.ncols, .ts = self.ts.items, .vals = self.sliceVals() };
+        }
         self.pts.clearRetainingCapacity();
         _ = Engine.decodeBatchFrame(self.eng.gpa, self.frame.items, &self.pts) catch |e| {
             log.warn("SST 段解码失败：{s}（第 {d} 帧，{d} 字节）：{s}", .{ self.path, self.frame_idx, flen, @errorName(e) });
             self.broken = true;
             return null;
         };
-        return self.pts.items;
+        // 单列帧 → 统一成列主序视图（ts + 第 0 列）
+        self.ts.clearRetainingCapacity();
+        self.vals[0].clearRetainingCapacity();
+        self.ts.ensureTotalCapacity(self.eng.gpa, self.pts.items.len) catch |e| {
+            log.err("SST 读取失败：段 {s} 第 {d} 帧建 ts 缓冲出错：{s}", .{ self.path, self.frame_idx, @errorName(e) });
+            self.broken = true;
+            return null;
+        };
+        self.vals[0].ensureTotalCapacity(self.eng.gpa, self.pts.items.len) catch |e| {
+            log.err("SST 读取失败：段 {s} 第 {d} 帧建 value 缓冲出错：{s}", .{ self.path, self.frame_idx, @errorName(e) });
+            self.broken = true;
+            return null;
+        };
+        for (self.pts.items) |p| {
+            self.ts.appendAssumeCapacity(p.ts);
+            self.vals[0].appendAssumeCapacity(p.value);
+        }
+        self.ncols = 1;
+        return .{ .len = self.pts.items.len, .ncols = 1, .ts = self.ts.items, .vals = self.sliceVals() };
     }
 };
 
@@ -1097,6 +1371,9 @@ pub const Engine = struct {
     order: std.ArrayList(*Table) = .empty,
     /// 批量写入的复用缓冲（避免每批 malloc 800KB）
     scratch: std.ArrayList(Point) = .empty,
+    /// 第56轮（多列）：宽帧解码的复用缓冲（ts 一列 + 各列值）
+    wide_ts: std.ArrayList(i64) = .empty,
+    wide_vals: [max_cols]std.ArrayList(f64) = .{ .empty, .empty, .empty, .empty },
     /// 诊断：批量 apply 的解码 / 插入耗时（ns，累计）与批次数
     prof_decode_ns: u64 = 0,
     prof_insert_ns: u64 = 0,
@@ -1161,6 +1438,8 @@ pub const Engine = struct {
         self.order.deinit(self.gpa);
         self.tables.deinit(self.gpa);
         self.scratch.deinit(self.gpa);
+        self.wide_ts.deinit(self.gpa);
+        for (&self.wide_vals) |*v| v.deinit(self.gpa);
         if (self.sst_dir) |d| {
             self.gpa.free(d);
             self.sst_dir = null;
@@ -1195,6 +1474,28 @@ pub const Engine = struct {
         return t;
     }
 
+    /// 第56轮（多列 schema）：建表 / 声明列（幂等；已声明过且列数不同则报错）
+    pub fn createTable(self: *Engine, name: []const u8, cols: []const []const u8) !void {
+        if (name.len == 0 or name.len > max_table_name) return error.BadTableName;
+        if (cols.len == 0 or cols.len > max_cols) return error.BadSchema;
+        for (cols) |c| {
+            if (c.len == 0 or c.len > max_col_name) return error.BadSchema;
+        }
+        const t = try self.findOrCreateTable(name);
+        if (t.has_schema) {
+            if (t.ncols != cols.len) return error.SchemaMismatch;
+            return;
+        }
+        t.ncols = @intCast(cols.len);
+        t.has_schema = true;
+        for (cols, 0..) |nm, i| {
+            @memcpy(t.col_names[i][0..nm.len], nm);
+            t.col_lens[i] = @intCast(nm.len);
+        }
+        t.gen += 1;
+        log.info("引擎：建表 {s}（{d} 列）", .{ name, cols.len });
+    }
+
     /// 第45轮（TTL / 保留期）：删掉表内 `ts < cutoff` 的点，返回删掉的点数；表不存在返回 null
     pub fn dropBefore(self: *Engine, table: []const u8, cutoff: i64) ?usize {
         const t = self.tables.get(table) orelse return null;
@@ -1204,6 +1505,8 @@ pub const Engine = struct {
         if (t.segments.items.len > 0) {
             var keep_pts: std.ArrayList(Point) = .empty;
             defer keep_pts.deinit(self.gpa);
+            var keep_cols: [max_cols - 1]std.ArrayList(f64) = .{ .empty, .empty, .empty };
+            defer for (&keep_cols) |*kc| kc.deinit(self.gpa);
             var i: usize = 0;
             var keep: usize = 0;
             while (i < t.segments.items.len) : (i += 1) {
@@ -1221,6 +1524,7 @@ pub const Engine = struct {
                 }
                 if (sg.min_ts < cutoff) {
                     keep_pts.clearRetainingCapacity();
+                    for (&keep_cols) |*kc| kc.clearRetainingCapacity();
                     var rd = self.segmentReader(&sg) orelse {
                         // 打开失败（已 warn）：保留段元数据（数据不丢）
                         t.segments.items[keep] = sg;
@@ -1228,14 +1532,26 @@ pub const Engine = struct {
                         continue;
                     };
                     var gather_ok = true;
-                    while (rd.next()) |rows| {
-                        for (rows) |p| {
-                            if (p.ts < cutoff) continue;
-                            keep_pts.append(self.gpa, p) catch |e| {
+                    while (rd.next()) |fr| {
+                        for (0..fr.len) |k| {
+                            const ts = fr.ts[k];
+                            if (ts < cutoff) continue;
+                            keep_pts.append(self.gpa, .{ .ts = ts, .value = fr.value(0, k) }) catch |e| {
                                 log.err("TTL：段 {s} 读回缓冲分配失败（已收 {d} 点）：{s}", .{ sg.path, keep_pts.items.len, @errorName(e) });
                                 gather_ok = false;
                                 break;
                             };
+                            if (t.ncols > 1 and gather_ok) {
+                                var ci: usize = 0;
+                                while (ci < t.ncols - 1) : (ci += 1) {
+                                    keep_cols[ci].append(self.gpa, fr.value(@intCast(ci + 1), k)) catch |e| {
+                                        log.err("TTL：段 {s} 读回列缓冲分配失败：{s}", .{ sg.path, @errorName(e) });
+                                        gather_ok = false;
+                                        break;
+                                    };
+                                }
+                            }
+                            if (!gather_ok) break;
                         }
                         if (!gather_ok) break;
                     }
@@ -1255,8 +1571,13 @@ pub const Engine = struct {
                     }
                     self.gpa.free(sg.path);
                     removed += sg.points - keep_pts.items.len;
-                    for (keep_pts.items) |p| {
-                        t.insertPoint(self.block_gpa, p) catch |e| {
+                    for (keep_pts.items, 0..) |p, k| {
+                        var one: [max_cols - 1]f64 = .{ 0, 0, 0 };
+                        var ci: usize = 0;
+                        while (ci < t.ncols - 1 and ci < max_cols - 1) : (ci += 1) {
+                            if (k < keep_cols[ci].items.len) one[ci] = keep_cols[ci].items[k];
+                        }
+                        t.insertPoint(self.block_gpa, p, one) catch |e| {
                             log.err("TTL：段读回内存失败表 {s}（ts={d}）：{s}", .{ table, p.ts, @errorName(e) });
                             break;
                         };
@@ -1294,16 +1615,40 @@ pub const Engine = struct {
         defer frame.deinit(self.gpa);
         var compacted: std.ArrayList(u8) = .empty;
         defer compacted.deinit(self.gpa);
+        // 第56轮（多列）：宽表段的列缓冲（只有 ncols > 1 才会用到）
+        var wcols: [max_cols]std.ArrayList(f64) = .{ .empty, .empty, .empty, .empty };
+        defer for (&wcols) |*wc| wc.deinit(self.gpa);
         var it = t.iterFrom(0);
         while (got < nblocks) {
             const b = it.next() orelse break;
             if (b.len == 0) continue;
             frame.clearRetainingCapacity();
-            try encodeInsertBatch(self.gpa, &frame, table, b.slice());
-            const use_compact = compactBatchCommand(self.gpa, &compacted, frame.items) catch |e| blk: {
-                log.warn("SST 落盘：表 {s} 压缩帧失败（{s}），按原帧写", .{ table, @errorName(e) });
-                break :blk false;
-            };
+            var use_compact = false;
+            if (t.ncols > 1) {
+                // 列主序宽帧：列 0 直接用块内的 ts+value，列 1..n 从 extra 抬出来
+                var c: usize = 0;
+                while (c < t.ncols) : (c += 1) {
+                    wcols[c].clearRetainingCapacity();
+                    try wcols[c].ensureTotalCapacity(self.gpa, b.len);
+                }
+                var k: usize = 0;
+                while (k < b.len) : (k += 1) {
+                    wcols[0].appendAssumeCapacity(b.pts[k].value);
+                    var c2: usize = 1;
+                    while (c2 < t.ncols) : (c2 += 1) wcols[c2].appendAssumeCapacity(b.valAt(@intCast(c2), k));
+                }
+                var ex: [max_cols - 1][]const f64 = .{ &.{}, &.{}, &.{} };
+                var ci: usize = 1;
+                while (ci < t.ncols) : (ci += 1) ex[ci - 1] = wcols[ci].items;
+                const ex_slice: []const []const f64 = ex[0 .. t.ncols - 1];
+                try encodeInsertWide(self.gpa, &frame, table, b.slice(), ex_slice);
+            } else {
+                try encodeInsertBatch(self.gpa, &frame, table, b.slice());
+                use_compact = compactBatchCommand(self.gpa, &compacted, frame.items) catch |e| blk: {
+                    log.warn("SST 落盘：表 {s} 压缩帧失败（{s}），按原帧写", .{ table, @errorName(e) });
+                    break :blk false;
+                };
+            }
             const body = if (use_compact) compacted.items else frame.items;
             std.mem.writeInt(u32, &b4, @intCast(body.len), .little);
             try prep.buf.appendSlice(self.gpa, &b4);
@@ -1486,6 +1831,60 @@ pub const Engine = struct {
         ascending: bool,
     };
 
+    /// 第56轮（多列）：宽帧（op_insert_wide）解出的头信息
+    const WideFrame = struct {
+        table: []const u8,
+        ncols: u8,
+        count: u32,
+        ascending: bool,
+    };
+
+    /// 第56轮（多列）：把 `op_insert_wide` 解成列主序的 ts + 各列值（不清空入参的旧内容，先 clear）
+    fn decodeWideFrame(
+        gpa: std.mem.Allocator,
+        data: []const u8,
+        ts: *std.ArrayList(i64),
+        vals: *[max_cols]std.ArrayList(f64),
+    ) !WideFrame {
+        if (data.len < 8 or data[0] != op_insert_wide) return error.BadCommand;
+        const nl = std.mem.readInt(u16, data[1..3], .little);
+        if (nl == 0 or nl > max_table_name) return error.BadCommand;
+        const name = data[3 .. 3 + nl];
+        var pos: usize = 3 + @as(usize, nl);
+        if (data.len < pos + 5) return error.Truncated;
+        const ncols = data[pos];
+        pos += 1;
+        if (ncols == 0 or ncols > max_cols) return error.BadCommand;
+        const count = std.mem.readInt(u32, data[pos..][0..4], .little);
+        pos += 4;
+        if (count == 0 or count > max_batch_rows) return error.BadCommand;
+        const need = pos + @as(usize, count) * 8 * (@as(usize, ncols) + 1);
+        if (data.len != need) return error.BadCommand;
+        try ts.resize(gpa, count);
+        var ascending = true;
+        var prev: i64 = 0;
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            const t = std.mem.readInt(i64, data[pos + @as(usize, i) * 8 ..][0..8], .little);
+            if (i > 0 and t < prev) ascending = false;
+            prev = t;
+            ts.items[i] = t;
+        }
+        pos += @as(usize, count) * 8;
+        var c: usize = 0;
+        while (c < ncols) : (c += 1) {
+            try vals[c].resize(gpa, count);
+            var k: u32 = 0;
+            while (k < count) : (k += 1) {
+                const v: f64 = @bitCast(std.mem.readInt(u64, data[pos + @as(usize, k) * 8 ..][0..8], .little));
+                if (!std.math.isFinite(v)) return error.BadValue;
+                vals[c].items[k] = v;
+            }
+            pos += @as(usize, count) * 8;
+        }
+        return .{ .table = name, .ncols = ncols, .count = count, .ascending = ascending };
+    }
+
     /// 第49轮：把批量写入帧（op2 / op3 / op4）解成点往 `out` 追写（不清空 out）。
     /// applyCommand 与段文件回放共用同一套解码（否则两份逻辑容易跑偏）。
     fn decodeBatchFrame(gpa: std.mem.Allocator, data: []const u8, out: *std.ArrayList(Point)) !BatchFrame {
@@ -1608,7 +2007,11 @@ pub const Engine = struct {
                 const value: f64 = @bitCast(std.mem.readInt(u64, data[3 + nl + 8 ..][0..8], .little));
                 if (!std.math.isFinite(value)) return error.BadValue;
                 const t = try self.findOrCreateTable(name);
-                try t.insertPoint(self.block_gpa, .{ .ts = ts, .value = value });
+                if (t.ncols != 1) {
+                    log.err("引擎：单值写入打到了多列表 {s}（{d} 列）—— 用宽写入（INSERT ... VALUES (ts, 多值)）", .{ name, t.ncols });
+                    return error.SchemaMismatch;
+                }
+                try t.insertPoint(self.block_gpa, .{ .ts = ts, .value = value }, .{ 0, 0, 0 });
                 t.gen += 1;
             },
             op_insert_batch, op_insert_batch_step, op_insert_batch_packed => {
@@ -1618,7 +2021,78 @@ pub const Engine = struct {
                 const bf = try decodeBatchFrame(self.gpa, data, &self.scratch);
                 const te1 = nowNsEngine();
                 const t = try self.findOrCreateTable(bf.table);
-                try self.applyBatchTail(t, te0, te1, bf.count, bf.ascending);
+                if (t.ncols != 1) {
+                    log.err("引擎：单列批量帧打到了多列表 {s}（{d} 列）—— 用宽写入", .{ bf.table, t.ncols });
+                    return error.SchemaMismatch;
+                }
+                try self.applyBatchTail(t, te0, te1, bf.count, bf.ascending, null);
+            },
+            op_insert_wide => {
+                // 第56轮（多列 schema）：列主序整批写入（ts + 各列值）
+                const te0 = nowNsEngine();
+                self.scratch.clearRetainingCapacity();
+                self.wide_ts.clearRetainingCapacity();
+                for (&self.wide_vals) |*v| v.clearRetainingCapacity();
+                const wf = try decodeWideFrame(self.gpa, data, &self.wide_ts, &self.wide_vals);
+                const te1 = nowNsEngine();
+                // 第56轮（多列）：宽写入必须落在一张已声明过列的表上（不隐式建多列表）
+                const t = self.tables.get(wf.table) orelse {
+                    log.err("引擎：宽写入目标表 {s} 不存在（{d} 列 / {d} 行）—— 先 CREATE TABLE", .{ wf.table, wf.ncols, wf.count });
+                    return error.SchemaMismatch;
+                };
+                if (t.ncols != wf.ncols) {
+                    log.err("引擎：宽写入列数不匹配 —— 表 {s} 声明 {d} 列，命令带 {d} 列（{d} 行）", .{ wf.table, t.ncols, wf.ncols, wf.count });
+                    return error.SchemaMismatch;
+                }
+                try self.scratch.ensureUnusedCapacity(self.gpa, wf.count);
+                var i: u32 = 0;
+                while (i < wf.count) : (i += 1) {
+                    self.scratch.appendAssumeCapacity(.{ .ts = self.wide_ts.items[i], .value = self.wide_vals[0].items[i] });
+                }
+                var ex: ExtraSlices = .{ .n = if (wf.ncols > 1) wf.ncols - 1 else 0 };
+                var ci: usize = 0;
+                while (ci + 1 < wf.ncols) : (ci += 1) ex.v[ci] = self.wide_vals[ci + 1].items;
+                try self.applyBatchTail(t, te0, te1, wf.count, wf.ascending, if (wf.ncols > 1) &ex else null);
+            },
+            op_create_table => {
+                // 第56轮（多列 schema）：声明列（幂等；列名与已有不一致则报错）
+                if (data.len < 5) return error.Truncated;
+                const nl = std.mem.readInt(u16, data[1..3], .little);
+                if (nl == 0 or nl > max_table_name) return error.BadCommand;
+                const name = data[3 .. 3 + nl];
+                var pos: usize = 3 + @as(usize, nl);
+                const ncols = data[pos];
+                pos += 1;
+                if (ncols == 0 or ncols > max_cols) return error.BadCommand;
+                var names_buf: [max_cols][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                var ci: usize = 0;
+                while (ci < ncols) : (ci += 1) {
+                    if (data.len < pos + 2) return error.Truncated;
+                    const cl = std.mem.readInt(u16, data[pos..][0..2], .little);
+                    pos += 2;
+                    if (cl == 0 or cl > max_col_name or data.len < pos + cl) return error.BadCommand;
+                    names_buf[ci] = data[pos .. pos + cl];
+                    pos += cl;
+                }
+                if (pos != data.len) return error.BadCommand;
+                const t = try self.findOrCreateTable(name);
+                if (t.has_schema) {
+                    if (t.ncols != ncols) {
+                        log.err("引擎：建表 {s} 列数冲突（已有 {d} 列，命令 {d} 列）", .{ name, t.ncols, ncols });
+                        return error.SchemaMismatch;
+                    }
+                    return; // 已是同一份 schema（快照/日志重放幂等）
+                }
+                t.ncols = ncols;
+                t.has_schema = true;
+                ci = 0;
+                while (ci < ncols) : (ci += 1) {
+                    const nm = names_buf[ci];
+                    @memcpy(t.col_names[ci][0..nm.len], nm);
+                    t.col_lens[ci] = @intCast(nm.len);
+                }
+                t.gen += 1;
+                log.info("引擎：建表 {s}（{d} 列）", .{ name, ncols });
             },
             op_drop_before => {
                 // 第45轮（TTL）：[5][u16 nl][name][i64 cutoff] —— 删掉 ts < cutoff 的点
@@ -1682,16 +2156,27 @@ pub const Engine = struct {
         }
     }
 
-    /// 批写入的公共尾段：顺序/乱序插入 + 统计埋点（op_insert_batch 与 op_insert_batch_step 共用）
-    fn applyBatchTail(self: *Engine, t: *Table, te0: u64, te1: u64, count: u32, ascending: bool) !void {
+    /// 批写入的公共尾段：顺序/乱序插入 + 统计埋点（单列帧与宽帧共用）
+    /// 第56轮（多列）：`ex_opt` = 列 1..n 的值（单列表传 null）
+    fn applyBatchTail(self: *Engine, t: *Table, te0: u64, te1: u64, count: u32, ascending: bool, ex_opt: ?*const ExtraSlices) !void {
         const pts = self.scratch.items;
         // 顺序写入主路径（整批接在表尾且本身升序）：块内 memcpy，不逐点二分
         const at_tail = if (t.maxTs()) |m| pts[0].ts >= m else true;
         if (ascending) {
             // 整批接在表尾：块内直接 memcpy
-            if (at_tail) try t.appendAscending(self.block_gpa, pts) else try t.insertAscendingMid(self.block_gpa, pts);
+            if (at_tail) try t.appendAscending(self.block_gpa, pts, ex_opt) else try t.insertAscendingMid(self.block_gpa, pts, ex_opt);
         } else {
-            for (pts) |p| try t.insertPoint(self.block_gpa, p);
+            var i: usize = 0;
+            while (i < pts.len) : (i += 1) {
+                var one: [max_cols - 1]f64 = .{ 0, 0, 0 };
+                if (ex_opt) |ex| {
+                    var ci: usize = 0;
+                    while (ci < ex.n and ci < max_cols - 1) : (ci += 1) {
+                        if (i < ex.v[ci].len) one[ci] = ex.v[ci][i];
+                    }
+                }
+                try t.insertPoint(self.block_gpa, pts[i], one);
+            }
         }
         const te2 = nowNsEngine();
         self.prof_decode_ns += te1 - te0;
@@ -1702,9 +2187,15 @@ pub const Engine = struct {
         t.gen += 1;
     }
 
-    /// 时间区间 [since, until] 的聚合；表不存在返回 null
+    /// 时间区间 [since, until] 的聚合（第 0 列，即旧 `v` 列）；表不存在返回 null
     pub fn aggregate(self: *const Engine, table: []const u8, since: i64, until: i64) ?Aggregate {
+        return self.aggregateCol(table, 0, since, until);
+    }
+
+    /// 第56轮（多列 schema）：指定列的区间聚合；列越界/表不存在返回 null
+    pub fn aggregateCol(self: *const Engine, table: []const u8, col: u8, since: i64, until: i64) ?Aggregate {
         const t = self.tables.get(table) orelse return null;
+        if (col >= t.ncols) return null;
         var agg: Aggregate = .{ .count = 0 };
         if (t.n_blocks == 0) {
             // 第49轮：内存可能已被 SST 落盘清空 —— 还得看段
@@ -1720,39 +2211,43 @@ pub const Engine = struct {
             const e = upperBound(rows, until);
             if (s >= e) continue;
             if (agg.count == 0) {
-                agg.min = rows[s].value;
-                agg.max = rows[s].value;
+                agg.min = b.valAt(col, s);
+                agg.max = b.valAt(col, s);
                 agg.first_ts = rows[s].ts;
             }
-            for (rows[s..e]) |p| {
-                if (p.value < agg.min) agg.min = p.value;
-                if (p.value > agg.max) agg.max = p.value;
-                agg.sum += p.value;
+            for (rows[s..e], s..) |p, k| {
+                const v = b.valAt(col, k);
+                if (v < agg.min) agg.min = v;
+                if (v > agg.max) agg.max = v;
+                agg.sum += v;
+                _ = p;
             }
             agg.count += e - s;
             agg.last_ts = rows[e - 1].ts;
         }
-        // 第49轮：段里的旧数据也要算进来（第50轮：流式读，不再整段进内存）
+        // 第49轮：段里的旧数据也要算进来（第50轮：流式读；第56轮：按帧的列主序取列）
         if (t.segments.items.len > 0) {
             for (t.segments.items) |*sg| {
                 if (sg.max_ts < since or sg.min_ts > until) continue;
                 var rd = self.segmentReader(sg) orelse continue;
                 defer rd.deinit();
-                while (rd.next()) |rows| {
-                    for (rows) |p| {
-                        if (p.ts < since or p.ts > until) continue;
+                while (rd.next()) |fr| {
+                    for (0..fr.len) |i| {
+                        const ts = fr.ts[i];
+                        if (ts < since or ts > until) continue;
+                        const v = fr.value(col, i);
                         if (agg.count == 0) {
-                            agg.min = p.value;
-                            agg.max = p.value;
-                            agg.first_ts = p.ts;
-                            agg.last_ts = p.ts;
+                            agg.min = v;
+                            agg.max = v;
+                            agg.first_ts = ts;
+                            agg.last_ts = ts;
                         } else {
-                            if (p.ts < agg.first_ts) agg.first_ts = p.ts;
-                            if (p.ts > agg.last_ts) agg.last_ts = p.ts;
+                            if (ts < agg.first_ts) agg.first_ts = ts;
+                            if (ts > agg.last_ts) agg.last_ts = ts;
                         }
-                        if (p.value < agg.min) agg.min = p.value;
-                        if (p.value > agg.max) agg.max = p.value;
-                        agg.sum += p.value;
+                        if (v < agg.min) agg.min = v;
+                        if (v > agg.max) agg.max = v;
+                        agg.sum += v;
                         agg.count += 1;
                     }
                 }
@@ -1774,8 +2269,22 @@ pub const Engine = struct {
         window_ms: i64,
         out: *std.ArrayList(Bucket),
     ) !?void {
+        return self.aggregateWindowedCol(table, 0, since, until, window_ms, out);
+    }
+
+    /// 第56轮（多列 schema）：指定列的窗口聚合（col = 0 就是旧 `v` 列）
+    pub fn aggregateWindowedCol(
+        self: *const Engine,
+        table: []const u8,
+        col: u8,
+        since: i64,
+        until: i64,
+        window_ms: i64,
+        out: *std.ArrayList(Bucket),
+    ) !?void {
         if (window_ms <= 0) return error.BadWindow;
         const t = self.tables.get(table) orelse return null;
+        if (col >= t.ncols) return null;
         if (t.n_blocks == 0 and t.segments.items.len == 0) return {};
         const start_bi = t.firstBlockWithMaxAtLeast(since);
         var it = t.iterFrom(start_bi);
@@ -1786,7 +2295,8 @@ pub const Engine = struct {
             const s = lowerBound(rows, since);
             const e = upperBound(rows, until);
             if (s >= e) continue;
-            for (rows[s..e]) |p| {
+            for (rows[s..e], s..) |p, k| {
+                const v = b.valAt(col, k);
                 const rel: i128 = @as(i128, p.ts) - @as(i128, since);
                 const idx = @divFloor(rel, @as(i128, window_ms));
                 const bs128: i128 = @as(i128, since) + idx * @as(i128, window_ms);
@@ -1794,16 +2304,16 @@ pub const Engine = struct {
                 if (out.items.len == 0 or out.items[out.items.len - 1].start_ts != bs) {
                     try out.append(self.gpa, .{ .start_ts = bs, .agg = .{
                         .count = 0,
-                        .min = p.value,
-                        .max = p.value,
+                        .min = v,
+                        .max = v,
                         .first_ts = p.ts,
                         .last_ts = p.ts,
                     } });
                 }
                 const bk = &out.items[out.items.len - 1];
-                if (p.value < bk.agg.min) bk.agg.min = p.value;
-                if (p.value > bk.agg.max) bk.agg.max = p.value;
-                bk.agg.sum += p.value;
+                if (v < bk.agg.min) bk.agg.min = v;
+                if (v > bk.agg.max) bk.agg.max = v;
+                bk.agg.sum += v;
                 bk.agg.count += 1;
                 bk.agg.last_ts = p.ts;
             }
@@ -1816,20 +2326,22 @@ pub const Engine = struct {
                 if (sg.max_ts < since or sg.min_ts > until) continue;
                 var rd = self.segmentReader(sg) orelse continue;
                 defer rd.deinit();
-                while (rd.next()) |rows| {
-                    for (rows) |p| {
-                        if (p.ts < since or p.ts > until) continue;
-                        const rel: i128 = @as(i128, p.ts) - @as(i128, since);
+                while (rd.next()) |fr| {
+                    for (0..fr.len) |i| {
+                        const ts = fr.ts[i];
+                        if (ts < since or ts > until) continue;
+                        const v = fr.value(col, i);
+                        const rel: i128 = @as(i128, ts) - @as(i128, since);
                         const idx = @divFloor(rel, @as(i128, window_ms));
                         const bs128: i128 = @as(i128, since) + idx * @as(i128, window_ms);
                         const bs = std.math.cast(i64, bs128) orelse continue;
                         try out.append(self.gpa, .{ .start_ts = bs, .agg = .{
                             .count = 1,
-                            .min = p.value,
-                            .max = p.value,
-                            .sum = p.value,
-                            .first_ts = p.ts,
-                            .last_ts = p.ts,
+                            .min = v,
+                            .max = v,
+                            .sum = v,
+                            .first_ts = ts,
+                            .last_ts = ts,
                         } });
                         merged = true;
                     }
@@ -1908,11 +2420,12 @@ pub const Engine = struct {
             for (t.segments.items) |*sg| {
                 var rd = self.segmentReader(sg) orelse continue;
                 defer rd.deinit();
-                while (rd.next()) |rows| {
-                    for (rows) |p| {
-                        const k = @divFloor(@as(i128, p.ts), @as(i128, partition_ms));
+                while (rd.next()) |fr| {
+                    for (0..fr.len) |i| {
+                        const ts = fr.ts[i];
+                        const k = @divFloor(@as(i128, ts), @as(i128, partition_ms));
                         const start = std.math.cast(i64, k * @as(i128, partition_ms)) orelse continue;
-                        try addPartitionStat(out, self.gpa, start, partition_ms, 1, p.ts, p.ts);
+                        try addPartitionStat(out, self.gpa, start, partition_ms, 1, ts, ts);
                     }
                 }
             }
@@ -2016,11 +2529,45 @@ pub const Engine = struct {
                 try out.appendSlice(gpa, &b4);
                 try out.appendSlice(gpa, cmd.items);
             }
+            // 第56轮（多列 schema）：显式声明过列的的表先把 schema 写进快照（列名/列数随重启保留）
+            if (t.has_schema) {
+                var cmd: std.ArrayList(u8) = .empty;
+                defer cmd.deinit(gpa);
+                var names: [max_cols][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                var ci: usize = 0;
+                while (ci < t.ncols) : (ci += 1) names[ci] = t.colName(ci);
+                encodeCreateTable(gpa, &cmd, t.name, names[0..t.ncols]) catch |e| {
+                    log.err("快照：表 {s} 建表命令编码失败（列名重启后会退化为默认）：{s}", .{ t.name, @errorName(e) });
+                };
+                if (cmd.items.len > 0) {
+                    var b4c: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &b4c, @intCast(cmd.items.len), .little);
+                    try out.appendSlice(gpa, &b4c);
+                    try out.appendSlice(gpa, cmd.items);
+                }
+            }
             var it = t.iterFrom(0);
             while (it.next()) |b| {
                 if (b.len == 0) continue;
-                const cmd_len: usize = 1 + 2 + t.name.len + 4 + b.len * 16;
                 var b4: [4]u8 = undefined;
+                if (t.ncols > 1) {
+                    // 第56轮（多列）：列主序宽帧（与段文件、WAL 同一编码，回放走 applyCommand）
+                    var cmd: std.ArrayList(u8) = .empty;
+                    defer cmd.deinit(gpa);
+                    var ex: [max_cols - 1][]const f64 = .{ &.{}, &.{}, &.{} };
+                    // 列 1..n 在块里是定长数组，直接按 b.len 切片
+                    if (b.extra) |bex| {
+                        var ci: usize = 0;
+                        while (ci + 1 < t.ncols) : (ci += 1) ex[ci] = bex.v[ci][0..b.len];
+                    }
+                    const ex_slice: []const []const f64 = ex[0 .. t.ncols - 1];
+                    try encodeInsertWide(gpa, &cmd, t.name, b.slice(), ex_slice);
+                    std.mem.writeInt(u32, &b4, @intCast(cmd.items.len), .little);
+                    try out.appendSlice(gpa, &b4);
+                    try out.appendSlice(gpa, cmd.items);
+                    continue;
+                }
+                const cmd_len: usize = 1 + 2 + t.name.len + 4 + b.len * 16;
                 std.mem.writeInt(u32, &b4, @intCast(cmd_len), .little);
                 try out.appendSlice(gpa, &b4);
                 try out.append(gpa, op_insert_batch);
@@ -2060,10 +2607,11 @@ pub const Engine = struct {
                 if (sg.max_ts < since or sg.min_ts > until) continue;
                 var rd = self.segmentReader(sg) orelse continue;
                 defer rd.deinit();
-                while (rd.next()) |rows| {
-                    for (rows) |p| {
-                        if (p.ts < since or p.ts > until) continue;
-                        try out.append(self.gpa, p);
+                while (rd.next()) |fr| {
+                    for (0..fr.len) |i| {
+                        const ts = fr.ts[i];
+                        if (ts < since or ts > until) continue;
+                        try out.append(self.gpa, .{ .ts = ts, .value = fr.value(0, i) });
                         added += 1;
                         if (added >= limit) break :seg_loop;
                     }
@@ -2083,6 +2631,113 @@ pub const Engine = struct {
             const take = @min(e - s, limit - added);
             try out.appendSlice(self.gpa, rows[s .. s + take]);
             added += take;
+            if (added >= limit) break;
+        }
+        return added;
+    }
+
+    /// 第56轮（多列 schema）：按列取行（输出 Point 的 value 即该列的值）
+    pub fn appendRangeCol(
+        self: *const Engine,
+        table: []const u8,
+        col: u8,
+        since: i64,
+        until: i64,
+        limit: usize,
+        out: *std.ArrayList(Point),
+    ) !?usize {
+        if (col == 0) return self.appendRange(table, since, until, limit, out);
+        const t = self.tables.get(table) orelse return null;
+        if (col >= t.ncols) return null;
+        if (limit == 0) return 0;
+        var added: usize = 0;
+        if (t.segments.items.len > 0) {
+            seg_loop: for (t.segments.items) |*sg| {
+                if (added >= limit) break;
+                if (sg.max_ts < since or sg.min_ts > until) continue;
+                var rd = self.segmentReader(sg) orelse continue;
+                defer rd.deinit();
+                while (rd.next()) |fr| {
+                    for (0..fr.len) |i| {
+                        const ts = fr.ts[i];
+                        if (ts < since or ts > until) continue;
+                        try out.append(self.gpa, .{ .ts = ts, .value = fr.value(col, i) });
+                        added += 1;
+                        if (added >= limit) break :seg_loop;
+                    }
+                }
+            }
+        }
+        if (added >= limit or t.n_blocks == 0) return added;
+        const start_bi = t.firstBlockWithMaxAtLeast(since);
+        var it = t.iterFrom(start_bi);
+        while (it.next()) |b| {
+            if (b.len == 0) continue;
+            if (b.firstTs() > until) break;
+            const rows = b.slice();
+            const s = lowerBound(rows, since);
+            const e = upperBound(rows, until);
+            if (s >= e) continue;
+            var k = s;
+            while (k < e and added < limit) : (k += 1) {
+                try out.append(self.gpa, .{ .ts = rows[k].ts, .value = b.valAt(col, k) });
+                added += 1;
+            }
+            if (added >= limit) break;
+        }
+        return added;
+    }
+
+    /// 第56轮（多列 schema）：宽行（ts + 各列值）——`SELECT *` / 整行查询用
+    pub fn appendRangeWide(
+        self: *const Engine,
+        table: []const u8,
+        since: i64,
+        until: i64,
+        limit: usize,
+        out: *std.ArrayList(WideRow),
+    ) !?usize {
+        const t = self.tables.get(table) orelse return null;
+        if (limit == 0) return 0;
+        var added: usize = 0;
+        if (t.segments.items.len > 0) {
+            seg_loop: for (t.segments.items) |*sg| {
+                if (added >= limit) break;
+                if (sg.max_ts < since or sg.min_ts > until) continue;
+                var rd = self.segmentReader(sg) orelse continue;
+                defer rd.deinit();
+                while (rd.next()) |fr| {
+                    for (0..fr.len) |i| {
+                        const ts = fr.ts[i];
+                        if (ts < since or ts > until) continue;
+                        var row: WideRow = .{ .ts = ts };
+                        var c: usize = 0;
+                        while (c < t.ncols) : (c += 1) row.vals[c] = fr.value(@intCast(c), i);
+                        try out.append(self.gpa, row);
+                        added += 1;
+                        if (added >= limit) break :seg_loop;
+                    }
+                }
+            }
+        }
+        if (added >= limit or t.n_blocks == 0) return added;
+        const start_bi = t.firstBlockWithMaxAtLeast(since);
+        var it = t.iterFrom(start_bi);
+        while (it.next()) |b| {
+            if (b.len == 0) continue;
+            if (b.firstTs() > until) break;
+            const rows = b.slice();
+            const s = lowerBound(rows, since);
+            const e = upperBound(rows, until);
+            if (s >= e) continue;
+            var k = s;
+            while (k < e and added < limit) : (k += 1) {
+                var row: WideRow = .{ .ts = rows[k].ts };
+                var c: usize = 0;
+                while (c < t.ncols) : (c += 1) row.vals[c] = b.valAt(@intCast(c), k);
+                try out.append(self.gpa, row);
+                added += 1;
+            }
             if (added >= limit) break;
         }
         return added;
@@ -3248,4 +3903,208 @@ test "SST：启动清理孤儿段（pruneOrphanSegments 只删不被引用的、
     defer eng3.deinit();
     try eng3.enableSegments(io, "zig-test-tmp/sx-sst-8-none");
     try std.testing.expectEqual(@as(usize, 0), eng3.pruneOrphanSegments());
+}
+
+test "第56轮 多列 schema：建表 + 宽帧写入 + 按列聚合/取行 + 乱序 + TTL + 快照回放" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    // 建表（3 列）
+    try encodeCreateTable(gpa, &buf, "mt", &.{ "cpu", "mem", "disk" });
+    try eng.applyCommand(buf.items);
+    const t = eng.getTable("mt").?;
+    try std.testing.expectEqual(@as(u8, 3), t.ncols);
+    try std.testing.expectEqualStrings("cpu", t.colName(0));
+    try std.testing.expectEqualStrings("disk", t.colName(2));
+    try std.testing.expectEqual(@as(?u8, 2), t.colIndex("disk"));
+    try std.testing.expectEqual(@as(?u8, 0), t.colIndex("CPU")); // 不区分大小写
+    try std.testing.expect(t.colIndex("nope") == null);
+
+    // 700 行（> block_cap=512，必然拆块）：cpu=i, mem=i*10, disk=100+i
+    const n: usize = 700;
+    const pts = try gpa.alloc(Point, n);
+    defer gpa.free(pts);
+    const c1 = try gpa.alloc(f64, n);
+    defer gpa.free(c1);
+    const c2 = try gpa.alloc(f64, n);
+    defer gpa.free(c2);
+    for (0..n) |i| {
+        pts[i] = .{ .ts = @intCast(i * 10), .value = @floatFromInt(i) };
+        c1[i] = @floatFromInt(i * 10);
+        c2[i] = @floatFromInt(100 + i);
+    }
+    buf.clearRetainingCapacity();
+    try encodeInsertWide(gpa, &buf, "mt", pts, &.{ c1, c2 });
+    try eng.applyCommand(buf.items);
+    try std.testing.expectEqual(n, t.rowCount());
+
+    // 按列聚合（列 0 兼容旧接口）
+    const a0 = eng.aggregate("mt", 0, 6990).?;
+    try std.testing.expectEqual(n, a0.count);
+    try std.testing.expectEqual(@as(f64, 699.0), a0.max);
+    const a1 = eng.aggregateCol("mt", 1, 0, 6990).?;
+    try std.testing.expectEqual(n, a1.count);
+    try std.testing.expectEqual(@as(f64, 6990.0), a1.max);
+    try std.testing.expectEqual(@as(f64, 2446500.0), a1.sum);
+    const a2 = eng.aggregateCol("mt", 2, 0, 6990).?;
+    try std.testing.expectEqual(@as(f64, 100.0), a2.min);
+    try std.testing.expectEqual(@as(f64, 799.0), a2.max);
+    try std.testing.expect(eng.aggregateCol("mt", 3, 0, 6990) == null); // 列越界
+
+    // 窗口聚合（按列）
+    var buckets: std.ArrayList(Bucket) = .empty;
+    defer buckets.deinit(gpa);
+    _ = try eng.aggregateWindowedCol("mt", 2, 0, 999, 1000, &buckets);
+    try std.testing.expectEqual(@as(usize, 1), buckets.items.len);
+    try std.testing.expectEqual(@as(usize, 100), buckets.items[0].agg.count);
+    try std.testing.expectEqual(@as(f64, 100.0), buckets.items[0].agg.min);
+    try std.testing.expectEqual(@as(f64, 199.0), buckets.items[0].agg.max);
+
+    // 宽行（SELECT * 用）
+    var rows: std.ArrayList(WideRow) = .empty;
+    defer rows.deinit(gpa);
+    _ = try eng.appendRangeWide("mt", 100, 120, 10, &rows);
+    try std.testing.expectEqual(@as(usize, 3), rows.items.len); // ts = 100 / 110 / 120
+    try std.testing.expectEqual(@as(i64, 100), rows.items[0].ts);
+    try std.testing.expectEqual(@as(f64, 10.0), rows.items[0].vals[0]);
+    try std.testing.expectEqual(@as(f64, 100.0), rows.items[0].vals[1]);
+    try std.testing.expectEqual(@as(f64, 110.0), rows.items[0].vals[2]);
+
+    // 单列取行（第 2 列）
+    var colrows: std.ArrayList(Point) = .empty;
+    defer colrows.deinit(gpa);
+    _ = try eng.appendRangeCol("mt", 2, 0, 6990, 5000, &colrows);
+    try std.testing.expectEqual(n, colrows.items.len);
+    try std.testing.expectEqual(@as(f64, 100.0), colrows.items[0].value);
+    try std.testing.expectEqual(@as(f64, 799.0), colrows.items[n - 1].value);
+
+    // 乱序宽帧（中间插入 3 行，走 insertAscendingMid / insertPoint 路径）
+    const mid_pts = [_]Point{
+        .{ .ts = 15, .value = 1.5 },
+        .{ .ts = 25, .value = 2.5 },
+        .{ .ts = 35, .value = 3.5 },
+    };
+    const m1 = [_]f64{ 15.0, 25.0, 35.0 };
+    const m2 = [_]f64{ 115.0, 125.0, 135.0 };
+    buf.clearRetainingCapacity();
+    try encodeInsertWide(gpa, &buf, "mt", &mid_pts, &.{ &m1, &m2 });
+    try eng.applyCommand(buf.items);
+    try std.testing.expectEqual(n + 3, t.rowCount());
+    rows.clearRetainingCapacity();
+    _ = try eng.appendRangeWide("mt", 15, 35, 10, &rows);
+    try std.testing.expectEqual(@as(usize, 5), rows.items.len); // 15/20/25/30/35
+    try std.testing.expectEqual(@as(i64, 15), rows.items[0].ts);
+    try std.testing.expectEqual(@as(f64, 15.0), rows.items[0].vals[1]);
+    try std.testing.expectEqual(@as(f64, 115.0), rows.items[0].vals[2]);
+    try std.testing.expectEqual(@as(i64, 25), rows.items[2].ts);
+    try std.testing.expectEqual(@as(f64, 125.0), rows.items[2].vals[2]);
+    try std.testing.expectEqual(@as(f64, 135.0), rows.items[4].vals[2]);
+
+    // 降序宽帧（乱序整批）
+    const desc_pts = [_]Point{
+        .{ .ts = 95, .value = 9.5 },
+        .{ .ts = 85, .value = 8.5 },
+    };
+    const d1 = [_]f64{ 95.0, 85.0 };
+    const d2 = [_]f64{ 195.0, 185.0 };
+    buf.clearRetainingCapacity();
+    try encodeInsertWide(gpa, &buf, "mt", &desc_pts, &.{ &d1, &d2 });
+    try eng.applyCommand(buf.items);
+    try std.testing.expectEqual(n + 5, t.rowCount());
+    rows.clearRetainingCapacity();
+    _ = try eng.appendRangeWide("mt", 85, 95, 10, &rows);
+    try std.testing.expectEqual(@as(usize, 3), rows.items.len); // 85/90/95
+    try std.testing.expectEqual(@as(i64, 85), rows.items[0].ts);
+    try std.testing.expectEqual(@as(f64, 185.0), rows.items[0].vals[2]);
+    try std.testing.expectEqual(@as(i64, 95), rows.items[2].ts);
+    try std.testing.expectEqual(@as(f64, 195.0), rows.items[2].vals[2]);
+    try std.testing.expectEqual(@as(f64, 9.0), rows.items[1].vals[0]);
+
+    // TTL：删 ts < 1000 的点（100 个整点 + 上面的 5 个乱序点）——列也一起剪
+    const removed = eng.dropBefore("mt", 1000).?;
+    try std.testing.expectEqual(@as(usize, 105), removed);
+    try std.testing.expectEqual(n + 5 - 105, t.rowCount());
+    rows.clearRetainingCapacity();
+    _ = try eng.appendRangeWide("mt", 0, 100000, 1, &rows);
+    try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+    try std.testing.expectEqual(@as(i64, 1000), rows.items[0].ts);
+    try std.testing.expectEqual(@as(f64, 100.0), rows.items[0].vals[0]);
+    try std.testing.expectEqual(@as(f64, 1000.0), rows.items[0].vals[1]);
+    try std.testing.expectEqual(@as(f64, 200.0), rows.items[0].vals[2]);
+
+    // 快照序列化 + 回放（列数/列名/数据都要保住）
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(gpa);
+    try eng.writeSnapshot(gpa, &snap);
+    var eng2 = Engine.init(gpa);
+    defer eng2.deinit();
+    var pos: usize = 0;
+    while (pos + 4 <= snap.items.len) {
+        const clen = std.mem.readInt(u32, snap.items[pos..][0..4], .little);
+        pos += 4;
+        try eng2.applyCommand(snap.items[pos .. pos + clen]);
+        pos += clen;
+    }
+    const t2 = eng2.getTable("mt").?;
+    try std.testing.expectEqual(@as(u8, 3), t2.ncols);
+    try std.testing.expectEqualStrings("mem", t2.colName(1));
+    try std.testing.expectEqual(t.rowCount(), t2.rowCount());
+    // TTL 之后的两边对拍（列 2）
+    const a2_after = eng.aggregateCol("mt", 2, 0, 6990).?;
+    const a2b = eng2.aggregateCol("mt", 2, 0, 6990).?;
+    try std.testing.expectEqual(@as(usize, 600), a2_after.count);
+    try std.testing.expectEqual(a2_after.count, a2b.count);
+    try std.testing.expectEqual(a2_after.max, a2b.max);
+    try std.testing.expectEqual(a2_after.sum, a2b.sum);
+}
+
+test "第56轮 多列 schema：宽帧/建表的坏数据与列数不匹配被拒" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    // 编码期校验
+    try std.testing.expectError(error.BadSchema, encodeCreateTable(gpa, &buf, "t", &.{}));
+    var long_buf: [max_col_name + 1]u8 = @splat('x');
+    const too_long: []const u8 = &long_buf;
+    try std.testing.expectError(error.BadSchema, encodeCreateTable(gpa, &buf, "t", &.{too_long}));
+    try std.testing.expectError(error.BadTableName, encodeCreateTable(gpa, &buf, "", &.{"a"}));
+    const pts = [_]Point{.{ .ts = 1, .value = 1.0 }};
+    const bad = [_]f64{std.math.inf(f64)};
+    try std.testing.expectError(error.BadValue, encodeInsertWide(gpa, &buf, "t", &pts, &.{&bad}));
+    const wrong_len = [_]f64{ 1.0, 2.0 };
+    try std.testing.expectError(error.BadBatchSize, encodeInsertWide(gpa, &buf, "t", &pts, &.{&wrong_len}));
+
+    // 宽写入目标表不存在 → SchemaMismatch
+    const col1 = [_]f64{7.0};
+    try encodeInsertWide(gpa, &buf, "nope", &pts, &.{&col1});
+    try std.testing.expectError(error.SchemaMismatch, eng.applyCommand(buf.items));
+
+    // 建表 2 列，再发 3 列的宽帧 → SchemaMismatch
+    buf.clearRetainingCapacity();
+    try encodeCreateTable(gpa, &buf, "m2", &.{ "a", "b" });
+    try eng.applyCommand(buf.items);
+    buf.clearRetainingCapacity();
+    try encodeInsertWide(gpa, &buf, "m2", &pts, &.{ &col1, &col1 });
+    try std.testing.expectError(error.SchemaMismatch, eng.applyCommand(buf.items));
+    // 列数冲突的建表命令也被拒
+    buf.clearRetainingCapacity();
+    try encodeCreateTable(gpa, &buf, "m2", &.{"only"});
+    try std.testing.expectError(error.SchemaMismatch, eng.applyCommand(buf.items));
+    // 同 schema 重复建表是幂等的
+    buf.clearRetainingCapacity();
+    try encodeCreateTable(gpa, &buf, "m2", &.{ "a", "b" });
+    try eng.applyCommand(buf.items);
+
+    // 截断 / 多余字节的宽帧被拒
+    buf.clearRetainingCapacity();
+    try encodeInsertWide(gpa, &buf, "m2", &pts, &.{&col1});
+    const good_len = buf.items.len;
+    try std.testing.expectError(error.BadCommand, eng.applyCommand(buf.items[0 .. good_len - 1]));
+    try std.testing.expectError(error.BadCommand, eng.applyCommand(buf.items[0 .. good_len - 3]));
 }
