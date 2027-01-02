@@ -14,7 +14,8 @@ Zig 0.17.1 实现的高性能时序数据库（架构对标 TDengine 3.0：内�
 - 时序引擎：分块内存表（512 点/块）、时间窗聚合 INTERVAL、时间分区 + 分区级 TTL、SST 段落盘
   （手工 `FLUSH_SST` 或自动 `--sst-flush-rows`）、删表同步清段文件、段查询流式读
 - 查询加速：**块级 / 段级 / 帧级预聚合摘要**（每列 count/sum/min/max，整块·整段·整帧命中即 O(1) 合并，块内容一变摘要失效；**段摘要与帧摘要随段文件落盘**，冷启动 / 重启后首查直接读摘要、不解码数据）；**窗口聚合 INTERVAL 同样走下推**（块 / 整段 / 整帧落在同一桶即 O(1) 合并，不再逐点扫）、`SELECT count(*)` 走 O(1) 表计数、列掩码只解码所需列（列式 SST）
-- 一键回归 `tools/regression.ps1`：构建 + 80 个单元测试 + 12 个真实 TCP 集成测试 + bench 冒烟
+- 一键回归 `tools/regression.ps1`：构建 + 81 个单元测试 + 12 个真实 TCP 集成测试 + bench 冒烟
+- SQL 排序分页：`ORDER BY ts [ASC|DESC]` + `LIMIT n [OFFSET m]`（`DESC` 走**尾部取行**：内存块倒着走、段用环形缓冲取尾，来源按 max_ts 从新到旧处理，内存够就不碰段）
 - 查询基准 `sxq`：`sxq --rows=10000000 --batch=5000 [--sst-pct=50] [--reps=5]`
   （全表聚合 / 窄区间 / 窗口聚合 / 范围取行 / SQL count / SQL sum，各 warmup 1 次 + reps 次取中位，行长连接不复用短连接）
 
@@ -65,6 +66,8 @@ SQL 子集（关键字大小写不敏感，与上面的数据命令走同一套�
 ```powershell
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "INSERT INTO sensor_1 VALUES (1700000000000, 1.5)"
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT * FROM sensor_1 WHERE ts BETWEEN 100 AND 900 LIMIT 10"
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT * FROM sensor_1 ORDER BY ts DESC LIMIT 10"        # 最新 10 条（从尾部取）
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT * FROM sensor_1 ORDER BY ts DESC LIMIT 10 OFFSET 20" # 分页
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT count(*), sum(v), avg(v), min(v), max(v) FROM sensor_1 WHERE ts >= 0 AND ts <= 1000"
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT count(*), sum(value) FROM sensor_1 WHERE ts >= 0 AND ts <= 10000 INTERVAL(10s)"
 

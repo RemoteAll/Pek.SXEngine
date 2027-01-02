@@ -1051,6 +1051,28 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=ts,value rows=2\n100 1\n200 2"));
     }
+    // 第65轮：ORDER BY ts DESC + OFFSET 分页
+    {
+        const r = try ctlRetry(io, addr, "SELECT * FROM sql_t ORDER BY ts DESC LIMIT 3");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=ts,value rows=3\n900 9\n800 8\n700 7"));
+    }
+    {
+        const r = try ctlRetry(io, addr, "SELECT * FROM sql_t ORDER BY ts DESC LIMIT 2 OFFSET 3");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=ts,value rows=2\n600 6\n500 5"));
+    }
+    {
+        const r = try ctlRetry(io, addr, "SELECT * FROM sql_t LIMIT 3 OFFSET 8");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=ts,value rows=2\n800 8\n900 9"));
+    }
+    {
+        // 聚合 + ORDER BY：明确报错（不是静默乱序）
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t ORDER BY ts DESC");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "ERR ORDER BY 目前只支持 SELECT *"));
+    }
     // INTERVAL 分桶（200ms → 5 个桶，每桶 2 点；sum = 1,5,9,13,17）
     {
         const r = try ctlRetry(io, addr, "SELECT count(*), sum(value) FROM sql_t WHERE ts >= 0 AND ts <= 1000 INTERVAL(200ms)");

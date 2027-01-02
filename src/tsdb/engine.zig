@@ -4165,6 +4165,101 @@ pub const Engine = struct {
         }
         return added;
     }
+
+    /// 第65轮（SELECT ... ORDER BY ts DESC LIMIT n）：取 `[since, until]` 内 **ts 最大** 的最多 `limit` 行，
+    /// 按 ts **降序**追加到 out。
+    /// 实现：把「内存」和「每个段」各看成一个来源，各自取本来源的尾部 N 行（内存按块倒着走；
+    /// 段是顺序流，用环形缓冲保留尾部），再按 ts 降序合并取前 N 行。
+    /// 来源按 `max_ts` 从新到旧处理，攒够且剩余来源不可能更大就提前停（内存里有最新数据时根本不碰段）。
+    pub fn appendRangeWideTail(
+        self: *const Engine,
+        table: []const u8,
+        since: i64,
+        until: i64,
+        limit: usize,
+        out: *std.ArrayList(WideRow),
+    ) !?usize {
+        const t = self.tables.get(table) orelse return null;
+        if (limit == 0) return 0;
+        const Src = struct { seg: isize, max_ts: i64 }; // seg < 0 = 内存
+        var srcs: std.ArrayList(Src) = .empty;
+        defer srcs.deinit(self.gpa);
+        if (t.n_blocks > 0) {
+            const lb = t.blockAt(t.n_blocks - 1);
+            if (lb.len > 0) try srcs.append(self.gpa, .{ .seg = -1, .max_ts = lb.lastTs() });
+        }
+        for (t.segments.items, 0..) |sg, gi| try srcs.append(self.gpa, .{ .seg = @intCast(gi), .max_ts = sg.max_ts });
+        std.mem.sort(Src, srcs.items, {}, struct {
+            fn lt(_: void, a: Src, b: Src) bool {
+                return a.max_ts > b.max_ts;
+            }
+        }.lt);
+
+        var cand: std.ArrayList(WideRow) = .empty;
+        defer cand.deinit(self.gpa);
+        var ring: std.ArrayList(WideRow) = .empty;
+        defer ring.deinit(self.gpa);
+
+        for (srcs.items) |src| {
+            // 候选已满且本来源最大 ts 不比候选中最小的大 → 进不了前 N，停
+            if (cand.items.len >= limit and src.max_ts <= cand.items[cand.items.len - 1].ts) break;
+            if (src.seg < 0) {
+                var bi: usize = t.n_blocks;
+                var got: usize = 0;
+                while (bi > 0 and got < limit) {
+                    bi -= 1;
+                    const b = t.blockAt(bi);
+                    if (b.len == 0) continue;
+                    if (b.firstTs() > until) continue;
+                    if (b.lastTs() < since) break;
+                    const rows = b.slice();
+                    const lo = lowerBound(rows, since);
+                    var hi = upperBound(rows, until);
+                    while (hi > lo and got < limit) {
+                        hi -= 1;
+                        var row: WideRow = .{ .ts = rows[hi].ts };
+                        var c: usize = 0;
+                        while (c < t.ncols) : (c += 1) row.vals[c] = b.valAt(@intCast(c), hi);
+                        try cand.append(self.gpa, row);
+                        got += 1;
+                    }
+                }
+            } else {
+                const sg = &t.segments.items[@intCast(src.seg)];
+                if (sg.max_ts < since or sg.min_ts > until) continue;
+                var rd = self.segmentReader(sg, 0xffff) orelse continue;
+                defer rd.deinit();
+                ring.clearRetainingCapacity();
+                try ring.resize(self.gpa, limit);
+                var total: usize = 0;
+                while (rd.next()) |fr| {
+                    for (0..fr.len) |i| {
+                        const ts = fr.ts[i];
+                        if (ts < since or ts > until) continue;
+                        var row: WideRow = .{ .ts = ts };
+                        var c: usize = 0;
+                        while (c < t.ncols) : (c += 1) row.vals[c] = fr.value(@intCast(c), i);
+                        ring.items[total % limit] = row;
+                        total += 1;
+                    }
+                }
+                if (total > 0) {
+                    const n = @min(total, limit);
+                    var k: usize = 0;
+                    while (k < n) : (k += 1) try cand.append(self.gpa, ring.items[(total - 1 - k) % limit]);
+                }
+            }
+            std.mem.sort(WideRow, cand.items, {}, struct {
+                fn lt(_: void, a: WideRow, b: WideRow) bool {
+                    return a.ts > b.ts;
+                }
+            }.lt);
+            if (cand.items.len > limit) cand.shrinkRetainingCapacity(limit);
+        }
+        const n = @min(limit, cand.items.len);
+        try out.appendSlice(self.gpa, cand.items[0..n]);
+        return n;
+    }
 };
 
 // ------------------------- 测试 -------------------------
@@ -5786,6 +5881,88 @@ test "第62轮 块/段级预聚合摘要：跨块聚合正确 + 块被改后摘�
     const a6 = eng.aggregate("st62", 0, 100).?; // 只在段内（块 0 的数据 0..255 等）
     try std.testing.expect(a6.count > 0);
     try std.testing.expectEqual(@as(f64, 0.0), a6.min);
+}
+
+test "第65轮 尾部取行（ORDER BY ts DESC）：内存 / 混合（内存+段）/ 全段，与升序对拍" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sx-tail65";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    var tail: std.ArrayList(WideRow) = .empty;
+    defer tail.deinit(gpa);
+    var all: std.ArrayList(WideRow) = .empty;
+    defer all.deinit(gpa);
+
+    // 1500 点（ts 0..1499，value = ts）→ 3 块
+    for (0..1500) |i| try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i) });
+    try encodeInsertBatch(gpa, &buf, "t65", pts.items);
+    try eng.applyCommand(buf.items);
+
+    // 内存：尾部 5 行 = 1499..1495（降序）
+    try std.testing.expectEqual(@as(usize, 5), (try eng.appendRangeWideTail("t65", 0, 100_000, 5, &tail)).?);
+    for (0..5) |k| try std.testing.expectEqual(@as(i64, @intCast(1499 - k)), tail.items[k].ts);
+    try std.testing.expectEqual(@as(f64, 1499.0), tail.items[0].vals[0]);
+
+    // 区间 [1000, 1200] 的尾部 3 行 = 1200, 1199, 1198
+    tail.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 3), (try eng.appendRangeWideTail("t65", 1000, 1200, 3, &tail)).?);
+    try std.testing.expectEqual(@as(i64, 1200), tail.items[0].ts);
+    try std.testing.expectEqual(@as(i64, 1199), tail.items[1].ts);
+    try std.testing.expectEqual(@as(i64, 1198), tail.items[2].ts);
+
+    // limit 大于行数 → 全表降序
+    tail.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 1500), (try eng.appendRangeWideTail("t65", 0, 100_000, 10_000, &tail)).?);
+    try std.testing.expectEqual(@as(i64, 1499), tail.items[0].ts);
+    try std.testing.expectEqual(@as(i64, 0), tail.items[1499].ts);
+
+    // 落盘前 1024 点（块 0/1 进段，内存余 ts 1024..1499）→ 尾部取 600 行必须跨「内存 + 段」两来源
+    _ = try eng.flushToSegment("t65", 1024);
+    tail.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 600), (try eng.appendRangeWideTail("t65", 0, 100_000, 600, &tail)).?);
+    for (0..600) |k| try std.testing.expectEqual(@as(i64, @intCast(1499 - k)), tail.items[k].ts);
+
+    // 与升序取行的尾部对拍（升序全量 → 取末尾 600 行反转）
+    all.clearRetainingCapacity();
+    _ = try eng.appendRangeWide("t65", 0, 100_000, 10_000, &all);
+    try std.testing.expectEqual(@as(usize, 1500), all.items.len);
+    for (0..600) |k| {
+        try std.testing.expectEqual(all.items[1500 - 1 - k].ts, tail.items[k].ts);
+        try std.testing.expectEqual(all.items[1500 - 1 - k].vals[0], tail.items[k].vals[0]);
+    }
+
+    // 全部落盘 → 只剩段（2 个段）
+    _ = try eng.flushToSegment("t65", 100_000);
+    const t2 = eng.getTable("t65").?;
+    try std.testing.expectEqual(@as(usize, 0), t2.rowCount());
+    tail.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 7), (try eng.appendRangeWideTail("t65", 0, 100_000, 7, &tail)).?);
+    for (0..7) |k| try std.testing.expectEqual(@as(i64, @intCast(1499 - k)), tail.items[k].ts);
+
+    // 段内区间尾部：区间 [200, 260] 取 4 行 → 260, 259, 258, 257
+    tail.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 4), (try eng.appendRangeWideTail("t65", 200, 260, 4, &tail)).?);
+    try std.testing.expectEqual(@as(i64, 260), tail.items[0].ts);
+    try std.testing.expectEqual(@as(i64, 257), tail.items[3].ts);
+
+    // 边界：表不存在 → null；limit=0 → 0 行；无满足条件的行 → 0 行
+    try std.testing.expect((try eng.appendRangeWideTail("nope", 0, 100, 5, &tail)) == null);
+    tail.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 0), (try eng.appendRangeWideTail("t65", 0, 100_000, 0, &tail)).?);
+    try std.testing.expectEqual(@as(usize, 0), (try eng.appendRangeWideTail("t65", 5000, 6000, 5, &tail)).?);
 }
 
 test "第64轮 窗口聚合整块/整段摘要下推：同桶 O(1) 合并 + 跨桶与逐点一致 + 落盘后一致" {

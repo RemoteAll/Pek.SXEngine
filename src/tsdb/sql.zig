@@ -6,8 +6,9 @@
 //!
 //!   CREATE TABLE <table> (<col>, <col>, ...)              -- 最多 4 个数值列
 //!   INSERT INTO <table> VALUES (<ts>, <v1> [, <v2> ...])   -- 列值个数须与表 schema 一致
-//!   SELECT * FROM <table> [WHERE <cond>] [LIMIT <n>]       -- 输出全部列（列名取 schema）
-//!   SELECT <agg>(<col>), ... FROM <table> [WHERE <cond>] [INTERVAL(<dur>)] [LIMIT <n>]
+//!   SELECT * FROM <table> [WHERE <cond>] [ORDER BY ts [ASC|DESC]] [LIMIT <n>] [OFFSET <n>]   -- 输出全部列（列名取 schema）
+//!   SELECT <agg>(<col>), ... FROM <table> [WHERE <cond>] [INTERVAL(<dur>)] [LIMIT <n>] [OFFSET <n>]
+//!   （第65轮：ORDER BY 只支持 ts 列；OFFSET 跳过前面若干行/桶）
 //!
 //! - `<agg>`：COUNT / SUM / AVG / MIN / MAX；`<col>` 是列名（`*` 或省略 → 第 0 列；`v`/`value`/`val` 也指第 0 列）
 //! - 一个查询里的聚合只能针对同一列（多列请分开查）
@@ -84,6 +85,10 @@ pub const Stmt = struct {
     interval_ms: ?i64 = null,
     /// LIMIT（对输出行数生效）
     limit: ?usize = null,
+    /// 第65轮：OFFSET（跳过前面多少行 / 桶 / 分组）
+    offset: usize = 0,
+    /// 第65轮：ORDER BY ts DESC（默认 false = ASC；目前只允许 SELECT * 行查询用 DESC）
+    order_desc: bool = false,
     has_star: bool = false,
     /// 第57轮（超级表）：tag 等值过滤（多个 AND 收窄）
     tag_filters: []TagCond = &.{},
@@ -432,7 +437,7 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
     while (true) {
         const t = sc.next();
         if (t.kind == .end) break;
-        if (t.kind != .ident) return .{ .fail = try std.fmt.allocPrint(gpa, "子句无法识别：{s}（支持 WHERE / INTERVAL(...) / LIMIT）", .{tokText(t)}) };
+        if (t.kind != .ident) return .{ .fail = try std.fmt.allocPrint(gpa, "子句无法识别：{s}（支持 WHERE / INTERVAL(...) / LIMIT / OFFSET / ORDER BY ts）", .{tokText(t)}) };
         if (std.ascii.eqlIgnoreCase(t.text, "where")) {
             if (try parseWhere(gpa, &sc, &stmt, &tag_filters)) |msg| return .{ .fail = msg };
             continue;
@@ -460,6 +465,42 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
             if (try parseInterval(gpa, &sc, &stmt)) |msg| return .{ .fail = msg };
             continue;
         }
+        if (std.ascii.eqlIgnoreCase(t.text, "order")) {
+            // 第65轮：ORDER BY ts [ASC|DESC]（只认 ts 列）
+            const by = sc.next();
+            if (by.kind != .ident or !std.ascii.eqlIgnoreCase(by.text, "by"))
+                return .{ .fail = try std.fmt.allocPrint(gpa, "ORDER 后面需要 BY ts [ASC|DESC]（实际：{s}）", .{tokText(by)}) };
+            const ck = sc.next();
+            if (ck.kind != .ident)
+                return .{ .fail = try std.fmt.allocPrint(gpa, "ORDER BY 后面需要列名 ts（实际：{s}）", .{tokText(ck)}) };
+            if (!std.ascii.eqlIgnoreCase(ck.text, "ts"))
+                return .{ .fail = try std.fmt.allocPrint(gpa, "ORDER BY 只支持 ts 列（实际：{s}）", .{ck.text}) };
+            const dir = sc.next();
+            if (dir.kind == .ident) {
+                if (std.ascii.eqlIgnoreCase(dir.text, "desc")) {
+                    stmt.order_desc = true;
+                } else if (std.ascii.eqlIgnoreCase(dir.text, "asc")) {
+                    stmt.order_desc = false;
+                } else {
+                    return .{ .fail = try std.fmt.allocPrint(gpa, "ORDER BY ts 后面只能是 ASC 或 DESC（实际：{s}）", .{dir.text}) };
+                }
+            } else {
+                sc.unread(dir);
+            }
+            continue;
+        }
+        if (std.ascii.eqlIgnoreCase(t.text, "offset")) {
+            // 第65轮：OFFSET <非负整数>
+            const n = sc.next();
+            if (n.kind != .number) return .{ .fail = try std.fmt.allocPrint(gpa, "OFFSET 后面需要非负整数（实际：{s}）", .{tokText(n)}) };
+            const off = std.fmt.parseInt(usize, n.text, 10) catch |e| return .{ .fail = try std.fmt.allocPrint(
+                gpa,
+                "OFFSET 不是合法非负整数：{s}（{s}）",
+                .{ n.text, @errorName(e) },
+            ) };
+            stmt.offset = off;
+            continue;
+        }
         if (std.ascii.eqlIgnoreCase(t.text, "limit")) {
             const n = sc.next();
             if (n.kind != .number) return .{ .fail = try std.fmt.allocPrint(gpa, "LIMIT 后面需要正整数（实际：{s}）", .{tokText(n)}) };
@@ -472,7 +513,7 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
             stmt.limit = lim;
             continue;
         }
-        return .{ .fail = try std.fmt.allocPrint(gpa, "不支持的子句：{s}（支持 WHERE / INTERVAL(...) / LIMIT）", .{t.text}) };
+        return .{ .fail = try std.fmt.allocPrint(gpa, "不支持的子句：{s}（支持 WHERE / INTERVAL(...) / LIMIT / OFFSET / ORDER BY ts）", .{t.text}) };
     }
     if (stmt.interval_ms != null and has_star)
         return .{ .fail = try std.fmt.allocPrint(gpa, "INTERVAL 只能和聚合函数一起用（如 SELECT count(*) FROM t INTERVAL(10s)）", .{}) };
@@ -965,6 +1006,48 @@ test "SQL 解析：SELECT * / 聚合 / WHERE / INTERVAL / LIMIT 正常解析" {
         }
     }
 
+    // 4b) 第65轮：ORDER BY ts [ASC|DESC] + OFFSET
+    {
+        var r = try parseSelect(gpa, "SELECT * FROM s5 WHERE ts >= 1 ORDER BY ts DESC LIMIT 3 OFFSET 2");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*s| {
+                defer s.deinit(gpa);
+                try std.testing.expect(s.order_desc);
+                try std.testing.expectEqual(@as(?usize, 3), s.limit);
+                try std.testing.expectEqual(@as(usize, 2), s.offset);
+                try std.testing.expectEqual(@as(?i64, 1), s.since);
+            },
+        }
+        var r2 = try parseSelect(gpa, "SELECT * FROM s5 ORDER BY ts");
+        switch (r2) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*s| {
+                defer s.deinit(gpa);
+                try std.testing.expect(!s.order_desc); // 默认升序
+                try std.testing.expectEqual(@as(usize, 0), s.offset);
+            },
+        }
+        var r3 = try parseSelect(gpa, "SELECT * FROM s5 ORDER BY ts asc OFFSET 0");
+        switch (r3) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*s| {
+                defer s.deinit(gpa);
+                try std.testing.expect(!s.order_desc);
+                try std.testing.expectEqual(@as(usize, 0), s.offset);
+            },
+        }
+    }
+
     // 5) 时长单位
     try std.testing.expectEqual(@as(?i64, 500), parseDurationMs("500"));
     try std.testing.expectEqual(@as(?i64, 500), parseDurationMs("500ms"));
@@ -1009,7 +1092,12 @@ test "SQL 解析：错误输入给出明确中文报错" {
     try Bad.expectFail("SELECT count(*) FROM t INTERVAL(0s)", "必须大于 0");
     try Bad.expectFail("SELECT count(*) FROM t INTERVAL(abc)", "INTERVAL 值非法");
     try Bad.expectFail("SELECT * FROM t LIMIT 0", "LIMIT 必须大于 0");
-    try Bad.expectFail("SELECT * FROM t ORDER BY ts", "不支持的子句");
+    try Bad.expectFail("SELECT * FROM t ORDER BY v", "只支持 ts");
+    try Bad.expectFail("SELECT * FROM t ORDER BY ts SIDEWAYS", "只能是 ASC 或 DESC");
+    try Bad.expectFail("SELECT * FROM t ORDER ts", "ORDER 后面需要 BY");
+    try Bad.expectFail("SELECT * FROM t OFFSET", "OFFSET 后面需要非负整数");
+    try Bad.expectFail("SELECT * FROM t OFFSET -1", "OFFSET 不是合法非负整数");
+    try Bad.expectFail("SELECT * FROM t SAMPLE 5", "不支持的子句");
 }
 
 test "SQL 解析：INSERT INTO ... VALUES (ts, value)" {

@@ -2559,6 +2559,7 @@ pub const Node = struct {
             if (stmt.group_bys.len > 0)
                 return std.fmt.allocPrint(self.gpa, "ERR 超级表 {s} 的 SELECT * 不能和 GROUP BY 一起用（请用聚合，或先按 tag 过滤到子表）", .{stmt.table});
             const lim = stmt.limit orelse 100;
+            const want = lim +| stmt.offset; // 第65轮：OFFSET
             const StarRow = struct { ts: i64, ci: usize, v: engine_mod.WideRow };
             var got: std.ArrayList(StarRow) = .empty;
             defer got.deinit(self.gpa);
@@ -2567,18 +2568,32 @@ pub const Node = struct {
             for (cand.items) |ci| {
                 const c = &st.children.items[ci];
                 tmp.clearRetainingCapacity();
-                _ = (eng.appendRangeWide(c.table, since, until, lim, &tmp) catch |e| {
+                _ = (if (stmt.order_desc)
+                    eng.appendRangeWideTail(c.table, since, until, want, &tmp)
+                else
+                    eng.appendRangeWide(c.table, since, until, want, &tmp)) catch |e| {
                     return std.fmt.allocPrint(self.gpa, "ERR SQL 查询失败 table={s}（子表 {s}）：{s}", .{ stmt.table, c.table, @errorName(e) });
-                }) orelse continue;
+                } orelse continue;
                 for (tmp.items) |r| try got.append(self.gpa, .{ .ts = r.ts, .ci = ci, .v = r });
             }
-            std.mem.sort(StarRow, got.items, {}, struct {
-                fn lt(_: void, a: StarRow, b: StarRow) bool {
-                    if (a.ts != b.ts) return a.ts < b.ts;
-                    return a.ci < b.ci;
-                }
-            }.lt);
-            const rows = @min(lim, got.items.len);
+            if (stmt.order_desc) {
+                std.mem.sort(StarRow, got.items, {}, struct {
+                    fn lt(_: void, a: StarRow, b: StarRow) bool {
+                        if (a.ts != b.ts) return a.ts > b.ts;
+                        return a.ci < b.ci;
+                    }
+                }.lt);
+            } else {
+                std.mem.sort(StarRow, got.items, {}, struct {
+                    fn lt(_: void, a: StarRow, b: StarRow) bool {
+                        if (a.ts != b.ts) return a.ts < b.ts;
+                        return a.ci < b.ci;
+                    }
+                }.lt);
+            }
+            const got_n = @min(want, got.items.len);
+            const skip = @min(stmt.offset, got_n);
+            const rows = got_n - skip;
             try aw.writer.print("OK cols=", .{});
             var ti: usize = 0;
             while (ti < st.ntags) : (ti += 1) try aw.writer.print("{s},", .{st.tagName(ti)});
@@ -2586,7 +2601,7 @@ pub const Node = struct {
             var cj: usize = 0;
             while (cj < st.ncols) : (cj += 1) try aw.writer.print(",{s}", .{st.colName(cj)});
             try aw.writer.print(" rows={d}{s}", .{ rows, mark });
-            for (got.items[0..rows]) |r| {
+            for (got.items[skip..got_n]) |r| {
                 const ch = &st.children.items[r.ci];
                 try aw.writer.print("\n", .{});
                 var q: usize = 0;
@@ -2597,6 +2612,10 @@ pub const Node = struct {
             }
             return aw.toOwnedSlice();
         }
+
+        // 第65轮：ORDER BY ts DESC 只对 SELECT * 开放
+        if (stmt.order_desc)
+            return std.fmt.allocPrint(self.gpa, "ERR ORDER BY 目前只支持 SELECT * 行查询（超级表的聚合 / GROUP BY / INTERVAL 用默认升序）", .{});
 
         // 列解析（与单表同一套口径）
         var pcol: u8 = 0;
@@ -2711,7 +2730,8 @@ pub const Node = struct {
             var total: usize = 0;
             for (groups.items) |grp| total += grp.buckets.items.len;
             const lim = stmt.limit orelse total;
-            const rows = @min(lim, total);
+            const askip = @min(stmt.offset, total); // 第65轮：OFFSET（按扁平输出顺序跳）
+            const rows = @min(lim, total - askip);
             try aw.writer.print("OK cols=", .{});
             if (has_group) {
                 for (stmt.group_bys) |gb| try aw.writer.print("{s},", .{gb});
@@ -2720,8 +2740,13 @@ pub const Node = struct {
             for (stmt.projs) |pj| try aw.writer.print(",{s}", .{sqlProjName(pj)});
             try aw.writer.print(" rows={d}{s}", .{ rows, mark });
             var out_rows: usize = 0;
+            var seen: usize = 0;
             outer: for (groups.items) |grp| {
                 for (grp.buckets.items) |bk| {
+                    if (seen < askip) {
+                        seen += 1;
+                        continue;
+                    }
                     if (out_rows >= rows) break :outer;
                     try aw.writer.print("\n", .{});
                     if (has_group) try printStableKey(&aw.writer, grp.key);
@@ -2734,7 +2759,9 @@ pub const Node = struct {
         }
 
         const lim = stmt.limit orelse groups.items.len;
-        const rows = @min(lim, groups.items.len);
+        const gskip = @min(stmt.offset, groups.items.len); // 第65轮：OFFSET
+        const gavail = groups.items.len - gskip;
+        const rows = @min(lim, gavail);
         try aw.writer.print("OK cols=", .{});
         if (has_group) {
             for (stmt.group_bys) |gb| try aw.writer.print("{s},", .{gb});
@@ -2744,7 +2771,7 @@ pub const Node = struct {
             try aw.writer.print("{s}", .{sqlProjName(pj)});
         }
         try aw.writer.print(" rows={d}{s}", .{ rows, mark });
-        for (groups.items[0..rows]) |grp| {
+        for (groups.items[gskip .. gskip + rows]) |grp| {
             try aw.writer.print("\n", .{});
             if (has_group) try printStableKey(&aw.writer, grp.key);
             for (stmt.projs, 0..) |pj, i| {
@@ -2794,6 +2821,10 @@ pub const Node = struct {
                     return self.handleSqlSelectStable(&stmt, st, eng, since, until, &aw, mark);
                 }
 
+                // 第65轮：ORDER BY ts DESC 目前只对 SELECT * 行查询开放（聚合 / INTERVAL / GROUP BY 是升序输出）
+                if (!stmt.has_star and stmt.order_desc)
+                    return std.fmt.allocPrint(self.gpa, "ERR ORDER BY 目前只支持 SELECT * 行查询（聚合 / INTERVAL / GROUP BY 请用默认升序）", .{});
+
                 if (stmt.has_star) {
                     // 第56轮（多列 schema）：SELECT * 输出全部列（列名取表 schema）
                     const tv = eng.getTable(stmt.table) orelse
@@ -2801,16 +2832,23 @@ pub const Node = struct {
                     var got: std.ArrayList(engine_mod.WideRow) = .empty;
                     defer got.deinit(self.gpa);
                     const limit = stmt.limit orelse 100;
-                    const added = (eng.appendRangeWide(stmt.table, since, until, limit, &got) catch |e| {
+                    // 第65轮：OFFSET（先跳过 N 行）+ ORDER BY ts DESC（改从尾部取）
+                    const want = limit +| stmt.offset;
+                    const got_n = (if (stmt.order_desc)
+                        eng.appendRangeWideTail(stmt.table, since, until, want, &got)
+                    else
+                        eng.appendRangeWide(stmt.table, since, until, want, &got)) catch |e| {
                         return std.fmt.allocPrint(self.gpa, "ERR SQL 查询失败 table={s}：{s}", .{ stmt.table, @errorName(e) });
-                    }) orelse {
+                    } orelse {
                         return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
                     };
+                    const skip = @min(stmt.offset, got_n);
+                    const rows_out = got_n - skip;
                     try aw.writer.print("OK cols=ts", .{});
                     var c: usize = 0;
                     while (c < tv.ncols) : (c += 1) try aw.writer.print(",{s}", .{tv.colName(c)});
-                    try aw.writer.print(" rows={d}{s}", .{ added, mark });
-                    for (got.items) |r| {
+                    try aw.writer.print(" rows={d}{s}", .{ rows_out, mark });
+                    for (got.items[skip..got_n]) |r| {
                         try aw.writer.print("\n{d}", .{r.ts});
                         var k: usize = 0;
                         while (k < tv.ncols) : (k += 1) try aw.writer.print(" {d}", .{r.vals[k]});
@@ -2862,11 +2900,14 @@ pub const Node = struct {
                         return std.fmt.allocPrint(self.gpa, "ERR SQL 时间窗聚合失败 table={s} window={d}：{s}", .{ stmt.table, w, @errorName(e) });
                     };
                     if (res == null) return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
-                    const rows = if (stmt.limit) |lim| @min(lim, buckets.items.len) else buckets.items.len;
+                    // 第65轮：OFFSET 跳过前 N 个桶
+                    const bskip = @min(stmt.offset, buckets.items.len);
+                    const bavail = buckets.items.len - bskip;
+                    const rows = if (stmt.limit) |lim| @min(lim, bavail) else bavail;
                     try aw.writer.print("OK cols=start_ts", .{});
                     for (stmt.projs) |pj| try aw.writer.print(",{s}", .{sqlProjName(pj)});
                     try aw.writer.print(" rows={d}{s}", .{ rows, mark });
-                    for (buckets.items[0..rows]) |bk| {
+                    for (buckets.items[bskip .. bskip + rows]) |bk| {
                         try aw.writer.print("\n{d}", .{bk.start_ts});
                         for (stmt.projs) |pj| try aw.writer.print(" {d}", .{sqlAggValue(bk.agg, pj)});
                     }
@@ -2890,7 +2931,8 @@ pub const Node = struct {
                             return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
                         var fast: engine_mod.Aggregate = .{};
                         fast.count = tv.rowCount() + tv.segPoints();
-                        const rows0: usize = if (stmt.limit) |lim| @min(lim, @as(usize, 1)) else 1;
+                        const one0: usize = @as(usize, 1) - @min(stmt.offset, @as(usize, 1)); // 第65轮：OFFSET
+                        const rows0: usize = if (stmt.limit) |lim| @min(lim, one0) else one0;
                         try aw.writer.print("OK cols=", .{});
                         for (stmt.projs, 0..) |pj, i| {
                             if (i > 0) try aw.writer.print(",", .{});
@@ -2911,7 +2953,8 @@ pub const Node = struct {
                 const agg = eng.aggregateCol(stmt.table, pcol, since, until) orelse {
                     return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
                 };
-                const rows: usize = if (stmt.limit) |lim| @min(lim, @as(usize, 1)) else 1;
+                const one1: usize = @as(usize, 1) - @min(stmt.offset, @as(usize, 1)); // 第65轮：OFFSET
+                const rows: usize = if (stmt.limit) |lim| @min(lim, one1) else one1;
                 try aw.writer.print("OK cols=", .{});
                 for (stmt.projs, 0..) |pj, i| {
                     if (i > 0) try aw.writer.print(",", .{});
