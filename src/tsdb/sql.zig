@@ -7,6 +7,7 @@
 //!   CREATE TABLE <table> (<col>, <col>, ...)              -- 最多 4 个数值列
 //!   INSERT INTO <table> VALUES (<ts>, <v1> [, <v2> ...])   -- 列值个数须与表 schema 一致
 //!   SELECT * FROM <table> [WHERE <cond>] [ORDER BY ts [ASC|DESC]] [LIMIT <n>] [OFFSET <n>]   -- 输出全部列（列名取 schema）
+//!   SELECT LAST_ROW(*) FROM <table> …                        -- 第70轮：最新一行（= SELECT * ORDER BY ts DESC LIMIT 1）
 //!   SELECT <agg>(<col>), ... FROM <table> [WHERE <cond>] [INTERVAL(<dur>)] [LIMIT <n>] [OFFSET <n>]
 //!   （第65轮：ORDER BY 只支持 ts 列；OFFSET 跳过前面若干行/桶）
 //!
@@ -380,10 +381,22 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
     // --- 投影列表 ---
     var has_star = false;
     var has_agg = false;
+    var has_last_row = false; // 第70轮：SELECT LAST_ROW(*)
     while (true) {
         const t = sc.next();
         if (t.kind == .star) {
             has_star = true;
+            try projs.append(gpa, .star);
+        } else if (t.kind == .ident and std.ascii.eqlIgnoreCase(t.text, "last_row")) {
+            // 第70轮：LAST_ROW(*) —— 最新一行（等价 SELECT * ORDER BY ts DESC LIMIT 1）
+            const lp = sc.next();
+            if (lp.kind != .lparen) return .{ .fail = try std.fmt.allocPrint(gpa, "LAST_ROW 后面需要括号（实际：{s}）", .{tokText(lp)}) };
+            const arg = sc.next();
+            if (arg.kind != .star) return .{ .fail = try std.fmt.allocPrint(gpa, "LAST_ROW 只支持 LAST_ROW(*) 写法（实际：{s}）", .{tokText(arg)}) };
+            const rp = sc.next();
+            if (rp.kind != .rparen) return .{ .fail = try std.fmt.allocPrint(gpa, "LAST_ROW(*) 缺少右括号（实际：{s}）", .{tokText(rp)}) };
+            has_star = true;
+            has_last_row = true;
             try projs.append(gpa, .star);
         } else if (t.kind == .ident) {
             const a = aggFromName(t.text) orelse return .{ .fail = try std.fmt.allocPrint(
@@ -529,6 +542,10 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
     stmt.projs = try projs.toOwnedSlice(gpa);
     stmt.tag_filters = try tag_filters.toOwnedSlice(gpa);
     stmt.group_bys = try group_bys.toOwnedSlice(gpa);
+    if (has_last_row) { // 第70轮：LAST_ROW(*) = 最新一行
+        stmt.order_desc = true;
+        if (stmt.limit == null) stmt.limit = 1;
+    }
     committed = true;
     return .{ .ok = stmt };
 }
@@ -1034,6 +1051,35 @@ test "SQL 解析：SELECT * / 聚合 / WHERE / INTERVAL / LIMIT 正常解析" {
         }
     }
 
+    // 4a1) 第70轮：LAST_ROW(*)
+    {
+        var r = try parseSelect(gpa, "SELECT LAST_ROW(*) FROM s8 WHERE ts >= 0");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expect(st.has_star);
+                try std.testing.expect(st.order_desc);
+                try std.testing.expectEqual(@as(?usize, 1), st.limit);
+                try std.testing.expectEqual(@as(?i64, 0), st.since);
+            },
+        }
+        var r2 = try parseSelect(gpa, "SELECT last_row(*) FROM s8 LIMIT 5");
+        switch (r2) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expectEqual(@as(?usize, 5), st.limit); // 显式 LIMIT 不被覆盖
+            },
+        }
+    }
+
     // 4a2) 第68轮：stddev 聚合函数
     {
         var r = try parseSelect(gpa, "SELECT stddev(v), count(*) FROM s7");
@@ -1142,6 +1188,7 @@ test "SQL 解析：错误输入给出明确中文报错" {
     try Bad.expectFail("SELECT * FROM t OFFSET", "OFFSET 后面需要非负整数");
     try Bad.expectFail("SELECT * FROM t OFFSET -1", "OFFSET 不是合法非负整数");
     try Bad.expectFail("SELECT * FROM t SAMPLE 5", "不支持的子句");
+    try Bad.expectFail("SELECT LAST_ROW(v) FROM t", "只支持 LAST_ROW(*)");
 }
 
 test "SQL 解析：INSERT INTO ... VALUES (ts, value)" {

@@ -2635,9 +2635,10 @@ pub const Node = struct {
             return aw.toOwnedSlice();
         }
 
-        // 第65轮：ORDER BY ts DESC 只对 SELECT * 开放
-        if (stmt.order_desc)
-            return std.fmt.allocPrint(self.gpa, "ERR ORDER BY 目前只支持 SELECT * 行查询（超级表的聚合 / GROUP BY / INTERVAL 用默认升序）", .{});
+        // 第70轮：ORDER BY ts DESC 支持 SELECT *（已在上面处理）、单组聚合与不分组的 INTERVAL（桶倒序）；
+        // 带 GROUP BY 时各组之间没有单一 ts 顺序 → 仍报错
+        if (stmt.order_desc and stmt.group_bys.len > 0)
+            return std.fmt.allocPrint(self.gpa, "ERR ORDER BY DESC 不支持带 GROUP BY 的超级表查询（分组结果无单一时间顺序）", .{});
 
         // 列解析（与单表同一套口径）
         var pcol: u8 = 0;
@@ -2749,6 +2750,9 @@ pub const Node = struct {
 
         if (stmt.interval_ms != null) {
             for (groups.items) |*grp| sortMergeBuckets(&grp.buckets);
+            if (stmt.order_desc) {
+                for (groups.items) |*grp| std.mem.reverse(engine_mod.Bucket, grp.buckets.items); // 第70轮
+            }
             var total: usize = 0;
             for (groups.items) |grp| total += grp.buckets.items.len;
             const lim = stmt.limit orelse total;
@@ -2843,10 +2847,7 @@ pub const Node = struct {
                     return self.handleSqlSelectStable(&stmt, st, eng, since, until, &aw, mark);
                 }
 
-                // 第65轮：ORDER BY ts DESC 目前只对 SELECT * 行查询开放（聚合 / INTERVAL / GROUP BY 是升序输出）
-                if (!stmt.has_star and stmt.order_desc)
-                    return std.fmt.allocPrint(self.gpa, "ERR ORDER BY 目前只支持 SELECT * 行查询（聚合 / INTERVAL / GROUP BY 请用默认升序）", .{});
-
+                // 第70轮：ORDER BY ts DESC 也支持 INTERVAL（桶倒序）与单行聚合（无影响）；SELECT * 走下方尾部取行
                 if (stmt.has_star) {
                     // 第56轮（多列 schema）：SELECT * 输出全部列（列名取表 schema）
                     const tv = eng.getTable(stmt.table) orelse
@@ -2922,6 +2923,7 @@ pub const Node = struct {
                         return std.fmt.allocPrint(self.gpa, "ERR SQL 时间窗聚合失败 table={s} window={d}：{s}", .{ stmt.table, w, @errorName(e) });
                     };
                     if (res == null) return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+                    if (stmt.order_desc) std.mem.reverse(engine_mod.Bucket, buckets.items); // 第70轮：INTERVAL 桶按时间倒序
                     // 第65轮：OFFSET 跳过前 N 个桶
                     const bskip = @min(stmt.offset, buckets.items.len);
                     const bavail = buckets.items.len - bskip;

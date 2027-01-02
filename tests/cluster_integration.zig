@@ -1101,11 +1101,21 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=ts,value rows=2\n800 8\n900 9"));
     }
+    // 第70轮：ORDER BY ts DESC 也支持 INTERVAL（桶按时间倒序）与单行聚合（无影响）
     {
-        // 聚合 + ORDER BY：明确报错（不是静默乱序）
-        const r = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t ORDER BY ts DESC");
+        const r = try ctlRetry(io, addr, "SELECT count(*), sum(v) FROM sql_t WHERE ts >= 0 AND ts <= 1000 INTERVAL(200ms) ORDER BY ts DESC");
         defer gpa.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "ERR ORDER BY 目前只支持 SELECT *"));
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=start_ts,count,sum rows=5"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n800 2 17") != null); // 最大的桶在最前
+        const r2 = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t ORDER BY ts DESC");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.indexOf(u8, r2, "\n10") != null);
+    }
+    // 第70轮：SELECT LAST_ROW(*) = 最新一行（= SELECT * ORDER BY ts DESC LIMIT 1）
+    {
+        const r = try ctlRetry(io, addr, "SELECT LAST_ROW(*) FROM sql_t");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=ts,value rows=1\n900 9"));
     }
     // INTERVAL 分桶（200ms → 5 个桶，每桶 2 点；sum = 1,5,9,13,17）
     {
