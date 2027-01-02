@@ -2547,9 +2547,11 @@ pub const Node = struct {
         aw: *std.Io.Writer.Allocating,
         mark: []const u8,
     ) ![]u8 {
-        // 第75轮：FILL 暂只做单表
+        // 第75/76轮：FILL / SLIDING 暂只做单表
         if (stmt.fill != null)
             return std.fmt.allocPrint(self.gpa, "ERR 超级表暂不支持 FILL（请对子表查询）", .{});
+        if (stmt.sliding_ms != null)
+            return std.fmt.allocPrint(self.gpa, "ERR 超级表暂不支持 SLIDING（请对子表查询）", .{});
 
         // 第74轮：值列过滤暂只做单表（超级表要跨子表展开，留给以后）
         if (stmt.val_filters.len > 0)
@@ -3022,6 +3024,11 @@ pub const Node = struct {
                 if (stmt.interval_ms) |w| {
                     if (projsNeedDistinct(stmt.projs))
                         return std.fmt.allocPrint(self.gpa, "ERR count(distinct …) 不支持 INTERVAL 分窗（请去掉 INTERVAL 再查）", .{});
+                    // 第76轮（SLIDING）：滑动步长 != 窗口长度 → 逐窗口聚合（步长 == 窗口长度时就是普通 INTERVAL，直接走下面的老路径）
+                    if (stmt.sliding_ms) |sl| {
+                        if (sl != w)
+                            return self.handleSqlSliding(&aw, &stmt, eng, pcol, stmt.since, stmt.until, w, sl, if (vpred) |*p| p else null, mark);
+                    }
                     var buckets: std.ArrayList(engine_mod.Bucket) = .empty;
                     defer buckets.deinit(self.gpa);
                     const res = eng.aggregateWindowedColFiltered(stmt.table, pcol, since, until, w, if (vpred) |*p| p else null, projsNeedBounds(stmt.projs), &buckets) catch |e| {
@@ -3592,6 +3599,83 @@ pub const Node = struct {
         for (eng.order.items) |t| {
             if (t.hidden) continue;
             try aw.writer.print("\n{s} rows={d} mem_rows={d} segs={d}", .{ t.name, t.rowCount() + t.segPoints(), t.rowCount(), t.segments.items.len });
+        }
+        return aw.toOwnedSlice();
+    }
+
+    /// 第76轮（SLIDING）：滑动窗口聚合 —— 窗口长度 `w`、步长 `sl`（`0 < sl < w`），
+    /// 第 k 个窗口 = `[bs, bs + w - 1]`，`bs = base + k*sl`（对齐基准 base = `WHERE ts >= X` 的 X，
+    /// 没写下界时用**第一个数据点**——否则 1e12 级毫秒时间戳会生成天文数字个窗口）。
+    /// 每个窗口复用既有 `aggregateColFiltered`（块/段/帧/子块摘要照样生效）；
+    /// 输出与 INTERVAL 同形（`OK cols=start_ts,…` + 每窗口一行），`OFFSET / LIMIT` 作用在这些窗口上。
+    /// 有 `FILL(...)` 时交给 `writeFilledBuckets`（步长 = `sl`）。
+    fn handleSqlSliding(
+        self: *Node,
+        aw: *std.Io.Writer.Allocating,
+        stmt: *const sql_mod.Stmt,
+        eng: *engine_mod.Engine,
+        pcol: u8,
+        since_opt: ?i64,
+        until_opt: ?i64,
+        w: i64,
+        sl: i64,
+        vpred: ?*const engine_mod.Engine.ValPred,
+        mark: []const u8,
+    ) ![]u8 {
+        const need_bounds = projsNeedBounds(stmt.projs);
+        // 数据范围：整段聚合一次拿 first_ts / last_ts（也顺手拿到总数）
+        const whole = eng.aggregateColFiltered(stmt.table, pcol, since_opt orelse std.math.minInt(i64), until_opt orelse std.math.maxInt(i64), vpred, false) orelse
+            return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+        if (whole.count == 0) {
+            try aw.writer.print("OK cols=start_ts", .{});
+            for (stmt.projs) |pj| try aw.writer.print(",{s}", .{sqlProjName(pj)});
+            try aw.writer.print(" rows=0{s}", .{mark});
+            return aw.toOwnedSlice();
+        }
+        const base: i64 = since_opt orelse whole.first_ts;
+        const last: i64 = if (until_opt) |u| @min(u, whole.last_ts) else whole.last_ts;
+        if (last < base) {
+            try aw.writer.print("OK cols=start_ts", .{});
+            for (stmt.projs) |pj| try aw.writer.print(",{s}", .{sqlProjName(pj)});
+            try aw.writer.print(" rows=0{s}", .{mark});
+            return aw.toOwnedSlice();
+        }
+        const n_all: i128 = @divTrunc(@as(i128, last) - @as(i128, base), @as(i128, sl)) + 1;
+        if (n_all > 1_000_000)
+            return std.fmt.allocPrint(self.gpa, "ERR SLIDING 会生成 {d} 个窗口（超过 100 万上限），请加 WHERE 收窄时间范围或加大 SLIDING", .{n_all});
+
+        var buckets: std.ArrayList(engine_mod.Bucket) = .empty;
+        defer buckets.deinit(self.gpa);
+        var k: i128 = 0;
+        while (k < n_all) : (k += 1) {
+            const bs_i: i128 = @as(i128, base) + k * @as(i128, sl);
+            const be_i: i128 = bs_i + @as(i128, w) - 1;
+            const bs: i64 = std.math.cast(i64, bs_i) orelse break;
+            const be_raw: i64 = std.math.cast(i64, be_i) orelse std.math.maxInt(i64);
+            // 窗口右端不能越过查询上界（否则窗口内会算进 WHERE 之外的点，实测踩过）
+            const be: i64 = if (until_opt) |u| @min(be_raw, u) else be_raw;
+            const a = eng.aggregateColFiltered(stmt.table, pcol, bs, be, vpred, need_bounds) orelse continue;
+            if (a.count == 0) continue;
+            try buckets.append(self.gpa, .{ .start_ts = bs, .agg = a });
+        }
+        // 有 FILL：补齐空窗口（步长 = sl）
+        if (stmt.fill) |fm| {
+            if (fm != .none) {
+                if (stmt.order_desc)
+                    return std.fmt.allocPrint(self.gpa, "ERR FILL 暂不支持 ORDER BY ts DESC（请去掉 DESC 或去掉 FILL）", .{});
+                return self.writeFilledBuckets(aw, stmt, buckets.items, sl, mark);
+            }
+        }
+        if (stmt.order_desc) std.mem.reverse(engine_mod.Bucket, buckets.items);
+        const bskip = @min(stmt.offset, buckets.items.len);
+        const bavail = buckets.items.len - bskip;
+        const rows = if (stmt.limit) |lim| @min(lim, bavail) else bavail;
+        try aw.writer.print("OK cols=start_ts", .{});
+        for (stmt.projs) |pj| try aw.writer.print(",{s}", .{sqlProjName(pj)});
+        try aw.writer.print(" rows={d}{s}", .{ rows, mark });
+        for (buckets.items[bskip .. bskip + rows]) |bk| {
+            try aw.writer.print("\n{d}", .{bk.start_ts});
+            for (stmt.projs) |pj| try aw.writer.print(" {d}", .{sqlAggValue(bk.agg, pj)});
         }
         return aw.toOwnedSlice();
     }

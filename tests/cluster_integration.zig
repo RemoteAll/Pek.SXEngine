@@ -1145,6 +1145,26 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
         try std.testing.expect(std.mem.indexOf(u8, r, "\n0 2 1\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, r, "\n800 2 17") != null);
     }
+    // 第76轮：SLIDING 滑动窗口 —— WHERE ts BETWEEN 0 AND 400 + INTERVAL(200ms) SLIDING(100ms)
+    // 窗口起点 0/100/200/300/400，窗口长度 200ms（闭区间 → 覆盖 [bs, bs+199]）
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t WHERE ts >= 0 AND ts <= 400 INTERVAL(200ms) SLIDING(100ms)");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=start_ts,count rows=5"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n0 2\n100 2\n200 2\n300 2\n400 1") != null);
+        const r2 = try ctlRetry(io, addr, "SELECT sum(v) FROM sql_t WHERE ts >= 0 AND ts <= 400 INTERVAL(200ms) SLIDING(100ms)");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.indexOf(u8, r2, "\n0 1\n100 3\n200 5\n300 7\n400 4") != null);
+        // 不写 WHERE：对齐基准取第一个数据点（ts 0）→ 10 个窗口，最后一个只剩 ts 900
+        const r3 = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t INTERVAL(200ms) SLIDING(100ms)");
+        defer gpa.free(r3);
+        try std.testing.expect(std.mem.startsWith(u8, r3, "OK cols=start_ts,count rows=10"));
+        try std.testing.expect(std.mem.indexOf(u8, r3, "\n900 1") != null);
+        // SLIDING == INTERVAL 时等于普通分桶（走老路径）
+        const r4 = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t WHERE ts >= 0 AND ts <= 400 INTERVAL(200ms) SLIDING(200ms)");
+        defer gpa.free(r4);
+        try std.testing.expect(std.mem.startsWith(u8, r4, "OK cols=start_ts,count rows=3"));
+    }
     // 第75轮：FILL（空桶补齐）—— ts BETWEEN 0 AND 200 + INTERVAL(50ms)：
     // 有数据的桶是 0（ts 0）/ 100（ts 100）/ 200（ts 200），50 与 150 是空桶
     {

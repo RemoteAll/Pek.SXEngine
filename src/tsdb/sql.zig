@@ -21,6 +21,7 @@
 //! - 第74轮：`<数值列> <比较符> <数字>` 值列过滤（`WHERE v > 100 AND v < 200`）——
 //!   同一个数值列最多 4 条 AND；右边是数字才算值列条件（字符串仍是 tag 条件）
 //! - 第75轮：`FILL(NONE|NULL|PREV|LINEAR|VALUE, <数>)` 窗口空桶填充（必须配合 INTERVAL）
+//! - 第76轮：`SLIDING(<dur>)` 滑动窗口步长（必须配合 INTERVAL，且 `0 < SLIDING <= INTERVAL`）
 //! - `<dur>`：`1000`（毫秒）、`500ms`、`10s`、`5m`、`1h`、`1d`
 //!
 //! 列名 → 列下标的解析在 `cluster/node.zig`（那里能看到表 schema）；本文件只做词法/语法。
@@ -131,6 +132,8 @@ pub const Stmt = struct {
     val_filters: []ValCond = &.{},
     /// 第75轮（FILL）：空桶填充策略（只在带 INTERVAL 时有意义；null = 没写 FILL）
     fill: ?FillMode = null,
+    /// 第76轮（SLIDING）：滑动窗口步长（毫秒）；null = 不滑动（= INTERVAL 的普通分桶）
+    sliding_ms: ?i64 = null,
     /// 第59轮（超级表）：`GROUP BY <tag>[, <tag>…]`（最多 max_tags 个）
     group_bys: [][]u8 = &.{},
 
@@ -603,6 +606,28 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
             }
             continue;
         }
+        if (std.ascii.eqlIgnoreCase(t.text, "sliding")) {
+            // 第76轮：SLIDING(<dur>) —— 滑动窗口步长（必须配合 INTERVAL，且 ≤ INTERVAL）
+            const lp = sc.next();
+            var text: []const u8 = undefined;
+            if (lp.kind == .lparen) {
+                const rest = sc.line[sc.pos..];
+                const close = std.mem.indexOfScalar(u8, rest, ')') orelse
+                    return .{ .fail = try std.fmt.allocPrint(gpa, "SLIDING( 缺少右括号", .{}) };
+                text = std.mem.trim(u8, rest[0..close], " \t");
+                sc.pos += close + 1;
+                sc.last_end = sc.pos;
+            } else if (lp.kind == .number) {
+                text = lp.text;
+            } else {
+                return .{ .fail = try std.fmt.allocPrint(gpa, "SLIDING 后面需要 (时长)，如 SLIDING(5s)（实际：{s}）", .{tokText(lp)}) };
+            }
+            const ms = parseDurationMs(text) orelse
+                return .{ .fail = try std.fmt.allocPrint(gpa, "SLIDING 值非法：'{s}'（形如 1000 / 500ms / 10s / 5m / 1h / 1d）", .{text}) };
+            if (ms <= 0) return .{ .fail = try std.fmt.allocPrint(gpa, "SLIDING 必须大于 0（收到 '{s}'）", .{text}) };
+            stmt.sliding_ms = ms;
+            continue;
+        }
         if (std.ascii.eqlIgnoreCase(t.text, "fill")) {
             // 第75轮：FILL(NONE|NULL|PREV|LINEAR|VALUE, <数>)
             const lp = sc.next();
@@ -674,6 +699,12 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
         return .{ .fail = try std.fmt.allocPrint(gpa, "INTERVAL 只能和聚合函数一起用（如 SELECT count(*) FROM t INTERVAL(10s)）", .{}) };
     if (stmt.fill != null and stmt.interval_ms == null)
         return .{ .fail = try std.fmt.allocPrint(gpa, "FILL 只能和 INTERVAL 一起用（如 SELECT count(*) FROM t INTERVAL(10s) FILL(PREV)）", .{}) };
+    if (stmt.sliding_ms != null and stmt.interval_ms == null)
+        return .{ .fail = try std.fmt.allocPrint(gpa, "SLIDING 只能和 INTERVAL 一起用（如 SELECT count(*) FROM t INTERVAL(10s) SLIDING(5s)）", .{}) };
+    if (stmt.sliding_ms != null and stmt.interval_ms != null) {
+        if (stmt.sliding_ms.? > stmt.interval_ms.?)
+            return .{ .fail = try std.fmt.allocPrint(gpa, "SLIDING({d}ms) 不能大于 INTERVAL({d}ms)：滑动步长必须 ≤ 窗口长度", .{ stmt.sliding_ms.?, stmt.interval_ms.? }) };
+    }
 
     stmt.projs = try projs.toOwnedSlice(gpa);
     stmt.tag_filters = try tag_filters.toOwnedSlice(gpa);
@@ -1339,6 +1370,34 @@ test "SQL 解析：SELECT * / 聚合 / WHERE / INTERVAL / LIMIT 正常解析" {
         }
     }
 
+    // 4a6) 第76轮：SLIDING
+    {
+        var r = try parseSelect(gpa, "SELECT count(*) FROM s7 INTERVAL(10s) SLIDING(5s)");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expectEqual(@as(?i64, 10_000), st.interval_ms);
+                try std.testing.expectEqual(@as(?i64, 5_000), st.sliding_ms);
+            },
+        }
+        var r2 = try parseSelect(gpa, "SELECT sum(v) FROM s7 INTERVAL(1m) SLIDING 30000 FILL(PREV)");
+        switch (r2) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expectEqual(@as(?i64, 30_000), st.sliding_ms); // 不带括号的纯毫秒数
+                try std.testing.expect(st.fill.? == .prev);
+            },
+        }
+    }
+
     // 4a5) 第75轮：FILL
     {
         var r = try parseSelect(gpa, "SELECT count(*) FROM s7 INTERVAL(10s) FILL(PREV)");
@@ -1525,6 +1584,12 @@ test "SQL 解析：错误输入给出明确中文报错" {
     try Bad.expectFail("SELECT count(distinct) FROM t", "需要列名");
     try Bad.expectFail("SELECT DISTINCT * FROM t", "DISTINCT 后面需要列名");
     try Bad.expectFail("SELECT DISTINCT v, w FROM t", "只支持单列");
+    // 第76轮：SLIDING 相关报错
+    try Bad.expectFail("SELECT count(*) FROM t SLIDING(5s)", "只能和 INTERVAL 一起用");
+    try Bad.expectFail("SELECT count(*) FROM t INTERVAL(5s) SLIDING(10s)", "不能大于 INTERVAL");
+    try Bad.expectFail("SELECT count(*) FROM t INTERVAL(5s) SLIDING(0s)", "SLIDING 必须大于 0");
+    try Bad.expectFail("SELECT count(*) FROM t INTERVAL(5s) SLIDING(abc)", "SLIDING 值非法");
+    try Bad.expectFail("SELECT count(*) FROM t INTERVAL(5s) SLIDING(5s", "缺少右括号");
     // 第75轮：FILL 相关报错
     try Bad.expectFail("SELECT count(*) FROM t FILL(PREV)", "只能和 INTERVAL 一起用");
     try Bad.expectFail("SELECT count(*) FROM t INTERVAL(10s) FILL(BAD)", "FILL 只支持");
