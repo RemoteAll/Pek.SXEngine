@@ -106,6 +106,10 @@ pub const Raft = struct {
     /// ★ 不能用 inflight_ms（发出时间）：补心跳会刷新它，对端真挂时兑底回滚就永远不触发
     ///   （实测：旧 leader 宕机重选主用例里，重起的节点永远追不上 → applied=0）。
     last_reply_ms: []u64,
+    /// 第55轮（leader lease）：对端最近一次「**本任期**内回过 AppendEntriesReply」的时间（ms）。
+    /// 与 last_reply_ms 分开：后者在 becomeLeader 时被填成 now_ms（兑底回滚用），不能当租约凭据。
+    /// 选主时清零 → 只统计选完之后真正听到我们心跳的多数派。
+    lease_ack_ms: []u64,
     /// 已发到哪个索引（乐观推进）。与 next_index（已确认位置）分开，
     /// 否则每次 propose / 提交 / 心跳都会把整段未确认后缀重新发一遍（实测重复 8 份以上）
     send_next: []Index,
@@ -153,6 +157,9 @@ pub const Raft = struct {
         const last_reply_ms = try gpa.alloc(u64, peers.len);
         errdefer gpa.free(last_reply_ms);
         @memset(last_reply_ms, 0);
+        const lease_ack_ms = try gpa.alloc(u64, peers.len);
+        errdefer gpa.free(lease_ack_ms);
+        @memset(lease_ack_ms, 0);
 
         const send_next = try gpa.alloc(Index, peers.len);
         errdefer gpa.free(send_next);
@@ -172,6 +179,7 @@ pub const Raft = struct {
             .inflight_ms = inflight_ms,
             .last_sent_ms = last_sent_ms,
             .last_reply_ms = last_reply_ms,
+            .lease_ack_ms = lease_ack_ms,
             .send_next = send_next,
             .rng = std.Random.Xoshiro256.init(cfg.seed ^ (@as(u64, cfg.id) *% 0x9E3779B97F4A7C15)),
             .now_ms = now_ms,
@@ -218,6 +226,7 @@ pub const Raft = struct {
         self.gpa.free(self.inflight_ms);
         self.gpa.free(self.last_sent_ms);
         self.gpa.free(self.last_reply_ms);
+        self.gpa.free(self.lease_ack_ms);
         self.gpa.free(self.send_next);
         self.gpa.free(self.peers);
         self.gpa.destroy(self);
@@ -316,6 +325,7 @@ pub const Raft = struct {
         @memset(self.inflight, 0);
         @memset(self.last_sent_ms, 0);
         @memset(self.last_reply_ms, now_ms);
+        @memset(self.lease_ack_ms, 0); // 租约只认「选完之后」的回复
         @memset(self.send_next, next);
 
         // 追加 noop：把此前任期的条目「带出来」提交（Raft §5.4.2）
@@ -329,6 +339,32 @@ pub const Raft = struct {
         // 否则重启后只要没有新的写入，commit_index 会永远停在 snapshot_index
         // （实测：单节点重启后元数据组 commit=0 applied=0 → 节点表/vgroup 表全空 → 查询报 no_vgroup）
         try self.maybeAdvanceCommit();
+    }
+
+    /// 第55轮（leader lease）：租约时长（ms）—— 取「2×心跳」与「选举超时下限的一半」的较大者。
+    /// 为什么用这两个：租约必须明显短于选举超时（follower 最早也要 election_timeout_min 后才可能另选新主），
+    /// 又要长于几个心跳周期，避免正常抖动就把租约丢掉。
+    pub fn leaseMs(self: *const Raft) u64 {
+        const a = self.cfg.heartbeat_interval_ms * 2;
+        const b = self.cfg.election_timeout_min_ms / 2;
+        return if (a > b) a else b;
+    }
+
+    /// 第55轮（leader lease）：now_ms 时刻是否仍在「确定自己仍是 leader」的租约内。
+    /// 判据 = 本节点 + 最近 lease_ms 内「本任期内回过 AppendEntriesReply」的对端 >= 多数派。
+    /// 用途：follower read（lease 档）的 `READ_INDEX` 必须拒绝租约失效的 leader ——
+    /// 被分区隔离的旧 leader 仍会按自己旧的 commit_index 应答，读者据此本地读就会读到旧值。
+    pub fn leaderLeaseValid(self: *const Raft, now_ms: u64, lease_ms: u64) bool {
+        if (self.role != .leader) return false;
+        var acks: usize = 1; // 自己
+        for (self.peers, 0..) |p, i| {
+            if (p == self.id) continue;
+            const t = self.lease_ack_ms[i];
+            if (t == 0) continue;
+            if (now_ms >= t and now_ms - t <= lease_ms) acks += 1;
+        }
+        const quorum = self.peers.len / 2 + 1;
+        return acks >= quorum;
     }
 
     fn becomeFollower(self: *Raft, new_term: Term, leader: ?NodeId, now_ms: u64) !void {
@@ -784,6 +820,8 @@ pub const Raft = struct {
         const reply = msg.payload.append_entries_reply;
         // 对端已回包（无论成败）：释放一个在飞名额，下面按需续发
         self.last_reply_ms[i] = self.now_ms;
+        // 第55轮（leader lease）：本任期内的真实回包 → 续上 leader 租约凭据
+        self.lease_ack_ms[i] = self.now_ms;
         if (self.inflight[i] > 0) self.inflight[i] -= 1;
 
         if (reply.success) {

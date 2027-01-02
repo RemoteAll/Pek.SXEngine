@@ -2669,6 +2669,14 @@ pub const Node = struct {
         if (g.raft.role != .leader) {
             return std.fmt.allocPrint(self.gpa, "ERR not_leader group={d} role={s} leader={d}", .{ gid, g.raft.role.name(), g.raft.leader_id orelse 0 });
         }
+        // 第55轮（leader lease）：租约失效的 leader（被分区隔离的旧主）不得应答 READ_INDEX，
+        // 否则它会按旧的 commit_index 骗到 follower 本地读（读到旧值）→ 让读者走回退（转发 leader 读）
+        const lease_ms = g.raft.leaseMs();
+        const now = nowMs(self.io);
+        if (!g.raft.leaderLeaseValid(now, lease_ms)) {
+            log.warn("节点 {d} READ_INDEX 拒答：组 {d} 虽 role=leader 但租约失效（最近 {d}ms 内未收到多数派回包，term={d}）", .{ self.id, gid, lease_ms, g.raft.term });
+            return std.fmt.allocPrint(self.gpa, "ERR not_leader group={d} reason=lease_expired term={d} lease_ms={d}", .{ gid, g.raft.term, lease_ms });
+        }
         return std.fmt.allocPrint(self.gpa, "OK group={d} commit={d} applied={d}", .{ gid, g.raft.commit_index, g.raft.last_applied });
     }
 
@@ -2835,7 +2843,6 @@ fn replyField(reply: []const u8, comptime key: []const u8) ?[]const u8 {
     while (end < reply.len and reply[end] != ' ' and reply[end] != '\n' and reply[end] != '\r') end += 1;
     return reply[start..end];
 }
-
 
 /// 第53轮（SQL 子集）：投影项的输出列名（聚合函数名；`*` 不会走到这里，但给出合理值）
 fn sqlProjName(pj: sql_mod.Proj) []const u8 {

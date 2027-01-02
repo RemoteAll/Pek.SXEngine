@@ -13,7 +13,7 @@ Zig 0.17.1 实现的高性能时序数据库（架构对标 TDengine 3.0：内�
 - 快照 + WAL 截断、LZ 载荷压缩（等步长时间戳 + 值列 varint）、TTL 保留期删除 / 删表（`DROP_BEFORE` / `DROP_TABLE`）
 - 时序引擎：分块内存表（512 点/块）、时间窗聚合 INTERVAL、时间分区 + 分区级 TTL、SST 段落盘
   （手工 `FLUSH_SST` 或自动 `--sst-flush-rows`）、删表同步清段文件、段查询流式读
-- 一键回归 `tools/regression.ps1`：构建 + 68 个单元测试 + 8 个真实 TCP 集成测试 + bench 冒烟
+- 一键回归 `tools/regression.ps1`：构建 + 69 个单元测试 + 8 个真实 TCP 集成测试 + bench 冒烟
 
 ## 快速开始
 
@@ -85,8 +85,8 @@ SST 落盘（冷数据出内存）：`FLUSH_SST <table> <cutoff_ts>` 把 `ts < c
 
 读写分离（follower read）：`--follower-read=off|local|lease`（默认 `off`，写永远只走 leader）
 - `local`：本节点是该 vgroup 副本就本地读（**弱一致**，无 leader 时也能读旧值）；回包首行末带 ` served=follower`
-- `lease`：本地读前向 leader `READ_INDEX <gid>` 取提交下标并等本地 apply 追平（最多 300ms）再读；追不上就回退转发 leader
-
+- `lease`：本地读前向 leader `READ_INDEX <gid>` 取提交下标并等本地 apply 追平（最多 300ms）再读；追不上就回退转发 leader- leader lease：leader 应答 `READ_INDEX` 前必须证明「最近 250ms 内还有多数派回过心跳」，
+  否则回 `ERR not_leader reason=lease_expired`（防被分区的旧 leader 拿旧 commit 下标骗到本地读）
 写入载荷会自动压缩（`--wal-sync=strict` 档）：时间戳等步长时省掉时间戳，值列再用整数 delta / XOR varint 编码，
 实测 3 节点 3 副本 3 vgroup 12 连接 **53–60M 点/秒**（16B/点 → 约 1–2B/点）。
 

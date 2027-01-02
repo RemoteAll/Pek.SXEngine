@@ -648,3 +648,57 @@ test "重启恢复：WAL 里残留 ≤ snapshot_index 的条目应被丢弃（�
     try std.testing.expectEqual(@as(usize, 1), r.log.entries.items.len);
     try std.testing.expectEqualStrings("c", r.log.entries.items[0].data);
 }
+
+test "leader lease：选主后需本任期多数派回复才有效；租约过期/被隔离即失效" {
+    const gpa = std.testing.allocator;
+    const ids = [_]NodeId{ 1, 2, 3 };
+    const w = try World.init(gpa, &ids, 0);
+    defer w.deinit();
+
+    const li = try w.electLeader(40);
+    const n = w.nodes[li].?;
+    const lease = n.leaseMs();
+    // 默认配置：max(2×心跳=160, 选举超时下限/2=250) = 250ms
+    try std.testing.expectEqual(@as(u64, 250), lease);
+    // 选主过程里已经收到对方 AppendEntriesReply → 租约有效
+    try std.testing.expect(n.role == .leader);
+    try std.testing.expect(n.leaderLeaseValid(w.now_ms, lease));
+    // 时间推进超过租约窗口、又没有新回复 → 失效
+    try std.testing.expect(!n.leaderLeaseValid(w.now_ms + lease + 1, lease));
+
+    // 被隔离的旧 leader：其余两节点另选新主，旧主自己不知道（role 仍是 leader），但租约已失效
+    w.isolated[li] = true;
+    var k: usize = 0;
+    while (k < 60) : (k += 1) try w.step(50);
+    try std.testing.expect(n.role == .leader);
+    try std.testing.expect(!n.leaderLeaseValid(w.now_ms, lease));
+
+    // 单节点组：多数派就是自己 → 选主后租约恒有效（不依赖对端回复）
+    {
+        const sids = [_]NodeId{9};
+        const w1 = try World.init(gpa, &sids, 0);
+        defer w1.deinit();
+        _ = try w1.electLeader(40);
+        const s = w1.nodes[0].?;
+        const sl = s.leaseMs();
+        // 多数派就是自己 → 租约恒成立（没有别的节点能在本任期当选，不需要等对端回复）
+        try std.testing.expect(s.leaderLeaseValid(w1.now_ms, sl));
+        try std.testing.expect(s.leaderLeaseValid(w1.now_ms + sl * 100, sl));
+    }
+
+    // 非 leader（follower）一律无租约
+    {
+        var fidx: ?usize = null;
+        for (w.nodes, 0..) |maybe_n, i| {
+            const nn = maybe_n orelse continue;
+            if (w.isolated[i]) continue;
+            if (nn.role != .leader) {
+                fidx = i;
+                break;
+            }
+        }
+        const follower = w.nodes[fidx orelse return error.NoFollower] orelse return error.NoFollower;
+        try std.testing.expect(follower.role != .leader);
+        try std.testing.expect(!follower.leaderLeaseValid(w.now_ms, follower.leaseMs()));
+    }
+}

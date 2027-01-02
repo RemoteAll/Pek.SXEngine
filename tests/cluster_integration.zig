@@ -1306,6 +1306,12 @@ test "follower read（lease）：follower 等本地追平再本地读（读到�
 
     // 写第 9 个点，紧接着在 follower 上读：lease 模式必须等本地 apply 追平后本地读，且看到 count=9
     const fi = c.pickFollower(c.g1_leader) orelse return error.NoFollowerFound;
+    // 第55轮：非 leader 对 READ_INDEX 明确拒答（不能随便给 commit 下标）
+    {
+        const r = try ctlRetry(io, c.addrs[fi], "READ_INDEX 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "ERR not_leader"));
+    }
     try c.writeN("frl_t", 8, 1);
     {
         var ok = false;
