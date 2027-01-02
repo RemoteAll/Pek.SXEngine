@@ -13,7 +13,8 @@ Zig 0.17.1 实现的高性能时序数据库（架构对标 TDengine 3.0：内�
 - 快照 + WAL 截断、LZ 载荷压缩（等步长时间戳 + 值列 varint）、TTL 保留期删除 / 删表（`DROP_BEFORE` / `DROP_TABLE`）
 - 时序引擎：分块内存表（512 点/块）、时间窗聚合 INTERVAL、时间分区 + 分区级 TTL、SST 段落盘
   （手工 `FLUSH_SST` 或自动 `--sst-flush-rows`）、删表同步清段文件、段查询流式读
-- 一键回归 `tools/regression.ps1`：构建 + 77 个单元测试 + 12 个真实 TCP 集成测试 + bench 冒烟
+- 查询加速：**块级 / 段级预聚合摘要**（每列 count/sum/min/max，整块/整段命中即 O(1) 合并，块内容一变摘要失效）、`SELECT count(*)` 走 O(1) 表计数、列掩码只解码所需列（§58 列式 SST）
+- 一键回归 `tools/regression.ps1`：构建 + 78 个单元测试 + 12 个真实 TCP 集成测试 + bench 冒烟
 - 查询基准 `sxq`：`sxq --rows=10000000 --batch=5000 [--sst-pct=50] [--reps=5]`
   （全表聚合 / 窄区间 / 窗口聚合 / 范围取行 / SQL count / SQL sum，各 warmup 1 次 + reps 次取中位，行长连接不复用短连接）
 

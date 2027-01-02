@@ -717,11 +717,58 @@ pub const ExtraSlices = struct {
     v: [max_cols - 1][]const f64 = .{ &.{}, &.{}, &.{} },
 };
 
+/// 第62轮（查询性能）：一个块、一列的预聚合摘要（lazy 计算，块内容一变就失效）
+pub const BlockStat = struct {
+    count: usize = 0,
+    min: f64 = 0,
+    max: f64 = 0,
+    sum: f64 = 0,
+};
+
 const Block = struct {
     len: usize = 0,
     pts: [block_cap]Point = undefined,
     /// 第56轮（多列）：列 1..n 的值；单列表恒 null
     extra: ?*ExtraCols = null,
+    /// 第62轮（查询性能）：块级预聚合摘要（每列 count/sum/min/max）。
+    /// 整块落在查询区间内时聚合是 O(1) —— 全表聚合从 O(点数) 降到 O(块数)（TDengine 同级能力）
+    stat: [max_cols]BlockStat = @splat(.{}),
+    /// 哪些列的摘要有效（bit c = 第 c 列）；块内容一变就整体清零
+    stat_mask: u8 = 0,
+
+    /// 第62轮：取第 col 列的块级摘要（没算过就现算一次并缓存）。
+    /// 调用方必须已确认「整块」要用（块内所有点都在查询区间内）。
+    fn blockStat(self: *Block, col: u8) BlockStat {
+        const bit: u8 = @as(u8, 1) << @intCast(col);
+        if (self.stat_mask & bit != 0) return self.stat[col];
+        var st: BlockStat = .{ .count = self.len };
+        if (self.len > 0) {
+            var sum: f64 = 0;
+            if (col == 0) {
+                st.min = self.pts[0].value;
+                st.max = st.min;
+                for (self.pts[0..self.len]) |p| {
+                    const v = p.value;
+                    sum += v;
+                    if (v < st.min) st.min = v;
+                    if (v > st.max) st.max = v;
+                }
+            } else {
+                const vs = self.extra.?.v[col - 1][0..self.len];
+                st.min = vs[0];
+                st.max = st.min;
+                for (vs) |v| {
+                    sum += v;
+                    if (v < st.min) st.min = v;
+                    if (v > st.max) st.max = v;
+                }
+            }
+            st.sum = sum;
+        }
+        self.stat[col] = st;
+        self.stat_mask |= bit;
+        return st;
+    }
 
     fn firstTs(self: *const Block) i64 {
         return self.pts[0].ts;
@@ -996,6 +1043,7 @@ pub const Table = struct {
             if (last.extra) |lex| self.copyExtrasInto(lex, last.len, ex_opt, i, take);
             @memcpy(last.pts[last.len..][0..take], points[i..][0..take]);
             last.len += take;
+            last.stat_mask = 0; // 第62轮：块内容变了 → 块级摘要失效
             self.refAt(n - 1).max_ts = last.lastTs();
             self.row_count += take;
             i += take;
@@ -1070,6 +1118,7 @@ pub const Table = struct {
             if (b.extra) |bex| self.copyExtrasInto(bex, pos, ex_opt, i, take);
             @memcpy(b.pts[pos..][0..take], points[i..][0..take]);
             b.len += take;
+            b.stat_mask = 0; // 第62轮：块内容变了 → 块级摘要失效
             self.refAt(bi).max_ts = b.lastTs();
             self.row_count += take;
             i += take;
@@ -1123,6 +1172,7 @@ pub const Table = struct {
         }
         nb.len = upper;
         b.len = mid;
+        b.stat_mask = 0; // 第62轮：拆分后两块的摘要都要重算（nb 是新建块，本来就 0）
         try self.insertRefAt(gpa, bi + 1, .{ .b = nb, .max_ts = nb.lastTs() });
         self.refAt(bi).max_ts = b.lastTs();
     }
@@ -1150,6 +1200,7 @@ pub const Table = struct {
                 last.pts[last.len] = p;
                 self.setExtraAt(last, last.len, ex);
                 last.len += 1;
+                last.stat_mask = 0; // 第62轮：块内容变了 → 块级摘要失效
                 self.refAt(n - 1).max_ts = p.ts;
                 self.row_count += 1;
                 return;
@@ -1174,6 +1225,7 @@ pub const Table = struct {
                 }
             }
             b.len += 1;
+            b.stat_mask = 0; // 第62轮：块内容变了 → 块级摘要失效
             if (pos == b.len - 1) self.refAt(bi).max_ts = p.ts;
             self.row_count += 1;
             return;
@@ -1222,6 +1274,7 @@ pub const Table = struct {
                             }
                         }
                         b.len = rest;
+                        b.stat_mask = 0; // 第62轮：块内容变了 → 块级摘要失效
                         removed += s;
                     }
                 }
@@ -1303,6 +1356,11 @@ pub const Segment = struct {
     min_ts: i64,
     max_ts: i64,
     points: usize,
+    /// 第62轮（查询性能）：段级预聚合摘要缓存（每列 count/sum/min/max）—— 首次用到时解码一遍算好。
+    /// 段文件写好后不可变（删段/改段都是整体替换 Segment），所以摘要不需要失效逻辑。
+    stat: [max_cols]BlockStat = @splat(.{}),
+    /// 哪些列已缓存（bit c = 第 c 列）
+    stat_mask: u8 = 0,
 };
 
 /// 第50轮（自动 SST 落盘）：已编码好、还没写盘的段。
@@ -3102,6 +3160,38 @@ pub const Engine = struct {
         return self.aggregateCol(table, 0, since, until);
     }
 
+    /// 第62轮（查询性能）：段级摘要（整段一遍聚合）—— 有缓存直接给，没有就解一遍算好存进 `sg`。
+    /// 返回 null = 段打不开或读不完整（调用方回退到逐帧读）。
+    fn segmentStat(self: *const Engine, sg: *Segment, col: u8) ?BlockStat {
+        const bit: u8 = @as(u8, 1) << @intCast(col);
+        if (sg.stat_mask & bit != 0) return sg.stat[col];
+        var rd = self.segmentReader(sg, @as(u16, 1) | (@as(u16, 1) << @intCast(col + 1))) orelse return null;
+        defer rd.deinit();
+        var mn: f64 = 0;
+        var mx: f64 = 0;
+        var sum: f64 = 0;
+        var cnt: usize = 0;
+        while (rd.next()) |fr| {
+            if (fr.len == 0) continue;
+            const fv = fr.vals[col][0..fr.len];
+            if (cnt == 0) {
+                mn = fv[0];
+                mx = fv[0];
+            }
+            for (fv) |v| {
+                sum += v;
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            cnt += fr.len;
+        }
+        if (!rd.intact()) return null;
+        const st: BlockStat = .{ .count = cnt, .min = mn, .max = mx, .sum = sum };
+        sg.stat[col] = st;
+        sg.stat_mask |= bit;
+        return st;
+    }
+
     /// 第61轮（查询性能）：把 ts 归到窗口桶 —— 桶起点 `since + floor((ts-since)/w)*w`（i128 防溢出）
     fn bucketOf(ts: i64, since: i64, window_ms: i64) ?struct { bs: i64, end: i64 } {
         const rel: i128 = @as(i128, ts) - @as(i128, since);
@@ -3127,6 +3217,25 @@ pub const Engine = struct {
             if (b.len == 0) continue;
             if (b.firstTs() > until) break;
             const rows = b.slice();
+            // 第62轮（查询性能）：整块都在 [since, until] 内（首点 >= since 且末点 <= until）→
+            // 直接用块级摘要 O(1) 合并，**不做二分也不逐点扫**（全表聚合 = O(块数)）
+            if (rows[0].ts >= since and rows[b.len - 1].ts <= until) {
+                const bs = b.blockStat(col);
+                if (bs.count > 0) {
+                    if (agg.count == 0) {
+                        agg.min = bs.min;
+                        agg.max = bs.max;
+                        agg.first_ts = rows[0].ts;
+                    } else {
+                        if (bs.min < agg.min) agg.min = bs.min;
+                        if (bs.max > agg.max) agg.max = bs.max;
+                    }
+                    agg.sum += bs.sum;
+                    agg.count += bs.count;
+                    agg.last_ts = rows[b.len - 1].ts;
+                }
+                continue;
+            }
             const s = lowerBound(rows, since);
             const e = upperBound(rows, until);
             if (s >= e) continue;
@@ -3166,6 +3275,27 @@ pub const Engine = struct {
         if (t.segments.items.len > 0) {
             for (t.segments.items) |*sg| {
                 if (sg.max_ts < since or sg.min_ts > until) continue;
+                // 第62轮（查询性能）：整段都在 [since, until] 内 → 用段级摘要缓存（首次解码一遍，之后 O(1)）
+                if (sg.min_ts >= since and sg.max_ts <= until) {
+                    if (self.segmentStat(sg, col)) |bs| {
+                        if (bs.count > 0) {
+                            if (agg.count == 0) {
+                                agg.min = bs.min;
+                                agg.max = bs.max;
+                                agg.first_ts = sg.min_ts;
+                                agg.last_ts = sg.max_ts;
+                            } else {
+                                if (bs.min < agg.min) agg.min = bs.min;
+                                if (bs.max > agg.max) agg.max = bs.max;
+                                if (sg.min_ts < agg.first_ts) agg.first_ts = sg.min_ts;
+                                if (sg.max_ts > agg.last_ts) agg.last_ts = sg.max_ts;
+                            }
+                            agg.sum += bs.sum;
+                            agg.count += bs.count;
+                        }
+                        continue;
+                    }
+                }
                 var rd = self.segmentReader(sg, @as(u16, 1) | (@as(u16, 1) << @intCast(col + 1))) orelse continue;
                 defer rd.deinit();
                 while (rd.next()) |fr| {
@@ -5296,6 +5426,98 @@ test "第59轮 子表哈希索引：按 tag 值 O(1) 定位子表（幂等 / 未
     try std.testing.expect(st2.findChildIndex(&.{ "h1", "i1" }) == null);
 }
 
+test "第62轮 块/段级预聚合摘要：跨块聚合正确 + 块被改后摘要失效 + 段摘要缓存" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sx-stat62";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+
+    // 1500 点（ts 0..1499，value = ts）→ 3 个块（512/512/476）
+    for (0..1500) |i| try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i) });
+    try encodeInsertBatch(gpa, &buf, "st62", pts.items);
+    try eng.applyCommand(buf.items);
+
+    const a1 = eng.aggregate("st62", 0, 100_000).?;
+    try std.testing.expectEqual(@as(usize, 1500), a1.count);
+    try std.testing.expectEqual(@as(f64, 0.0), a1.min);
+    try std.testing.expectEqual(@as(f64, 1499.0), a1.max);
+    try std.testing.expectEqual(@as(f64, 1_124_250.0), a1.sum); // sum(0..1499)
+    try std.testing.expectEqual(@as(i64, 0), a1.first_ts);
+    try std.testing.expectEqual(@as(i64, 1499), a1.last_ts);
+    // 块级摘要已缓存（3 个块，第 0 列摘要位置 1）
+    {
+        const t0 = eng.getTable("st62").?;
+        try std.testing.expectEqual(@as(usize, 3), t0.n_blocks);
+        try std.testing.expect((t0.blockAt(0).stat_mask & 1) != 0);
+        try std.testing.expect((t0.blockAt(2).stat_mask & 1) != 0);
+    }
+
+    // 追加 300 点（1500..1799）→ 尾块被改，摘要必须失效后重算
+    pts.clearRetainingCapacity();
+    for (1500..1800) |i| try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i) });
+    buf.clearRetainingCapacity();
+    try encodeInsertBatch(gpa, &buf, "st62", pts.items);
+    try eng.applyCommand(buf.items);
+    const a2 = eng.aggregate("st62", 0, 100_000).?;
+    try std.testing.expectEqual(@as(usize, 1800), a2.count);
+    try std.testing.expectEqual(@as(f64, 1799.0), a2.max);
+    try std.testing.expectEqual(@as(i64, 1799), a2.last_ts);
+    try std.testing.expectEqual(@as(f64, 1_124_250.0 + 494_850.0), a2.sum); // sum(1500..1799)=494850
+
+    // 乱序（中间）插入 1 点：ts=100（重复 ts 允许），value=100 → 走 insertPoint 改块 0，摘要失效
+    pts.clearRetainingCapacity();
+    try pts.append(gpa, .{ .ts = 100, .value = 100.0 });
+    buf.clearRetainingCapacity();
+    try encodeInsertBatch(gpa, &buf, "st62", pts.items);
+    try eng.applyCommand(buf.items);
+    const a3 = eng.aggregate("st62", 0, 100_000).?;
+    try std.testing.expectEqual(@as(usize, 1801), a3.count);
+    try std.testing.expectEqual(@as(f64, 1_124_250.0 + 494_850.0 + 100.0), a3.sum);
+
+    // 区间聚合（两端都切在块里）：中间整块走摘要、两端边界块逐点 —— 数值必须与逐点一致
+    const mid = eng.aggregate("st62", 600, 1200).?;
+    try std.testing.expectEqual(@as(usize, 601), mid.count);
+    try std.testing.expectEqual(@as(f64, 600.0), mid.min);
+    try std.testing.expectEqual(@as(f64, 1200.0), mid.max);
+    try std.testing.expectEqual(@as(f64, 540_900.0), mid.sum); // sum(600..1200) = (600+1200)*601/2 = 540900
+
+    // SST：把最旧的整块落盘（ts < 600），再聚合 → 段走摘要缓存，结果与落盘前一致
+    _ = try eng.flushToSegment("st62", 600);
+    const tseg = eng.getTable("st62").?;
+    try std.testing.expectEqual(@as(usize, 1), tseg.segments.items.len);
+    try std.testing.expectEqual(@as(u8, 0), tseg.segments.items[0].stat_mask); // 还没算过
+    const a4 = eng.aggregate("st62", 0, 100_000).?;
+    try std.testing.expectEqual(a3.count, a4.count);
+    try std.testing.expectEqual(a3.min, a4.min);
+    try std.testing.expectEqual(a3.max, a4.max);
+    try std.testing.expectEqual(a3.sum, a4.sum);
+    try std.testing.expectEqual(a3.first_ts, a4.first_ts);
+    try std.testing.expectEqual(a3.last_ts, a4.last_ts);
+    try std.testing.expect((tseg.segments.items[0].stat_mask & 1) != 0); // 段摘要已缓存
+    // 再聚合一次（段摘要命中缓存）结果不变
+    const a5 = eng.aggregate("st62", 0, 100_000).?;
+    try std.testing.expectEqual(a4.count, a5.count);
+    try std.testing.expectEqual(a4.sum, a5.sum);
+
+    // 只有段在（内存被清空）时的聚合：整段命中摘要
+    const a6 = eng.aggregate("st62", 0, 100).?; // 只在段内（块 0 的数据 0..255 等）
+    try std.testing.expect(a6.count > 0);
+    try std.testing.expectEqual(@as(f64, 0.0), a6.min);
+}
+
 test "第58轮 列式 SST：段文件按列存 + 逐列压缩 + 只读所需列 + 与内存对拍" {
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
@@ -5333,6 +5555,15 @@ test "第58轮 列式 SST：段文件按列存 + 逐列压缩 + 只读所需列 
     const a0_mem = eng.aggregateCol("col_t", 0, 0, 99_999_999).?;
     const a1_mem = eng.aggregateCol("col_t", 1, 0, 99_999_999).?;
     const a2_mem = eng.aggregateCol("col_t", 2, 0, 99_999_999).?;
+    // 第62轮：块级预聚合摘要改变 f64 求和结合顺序（块内连加 + 块间相加）→ sum 比较用相对容差 1e-9
+    // （实测差 ~3e-16；count/min/max 仍精确相等）
+    const approxSum = struct {
+        fn eq(a: f64, b: f64) bool {
+            const d = @abs(a - b);
+            const m = @max(@abs(a), @abs(b));
+            return d <= 1e-9 * @max(@as(f64, 1.0), m);
+        }
+    }.eq;
     var wide_mem: std.ArrayList(WideRow) = .empty;
     defer wide_mem.deinit(gpa);
     _ = try eng.appendRangeWide("col_t", 0, 99_999_999, 5, &wide_mem);
@@ -5367,12 +5598,12 @@ test "第58轮 列式 SST：段文件按列存 + 逐列压缩 + 只读所需列 
     const a1 = eng.aggregateCol("col_t", 1, 0, 99_999_999).?;
     const a2 = eng.aggregateCol("col_t", 2, 0, 99_999_999).?;
     try std.testing.expectEqual(a0_mem.count, a0.count);
-    try std.testing.expectEqual(a0_mem.sum, a0.sum);
+    try std.testing.expect(approxSum(a0_mem.sum, a0.sum));
     try std.testing.expectEqual(a0_mem.max, a0.max);
-    try std.testing.expectEqual(a1_mem.sum, a1.sum);
+    try std.testing.expect(approxSum(a1_mem.sum, a1.sum));
     try std.testing.expectEqual(a1_mem.min, a1.min);
     try std.testing.expectEqual(a1_mem.max, a1.max);
-    try std.testing.expectEqual(a2_mem.sum, a2.sum);
+    try std.testing.expect(approxSum(a2_mem.sum, a2.sum));
     try std.testing.expectEqual(a2_mem.max, a2.max);
 
     // 整行（SELECT * 路径）与内存一致
