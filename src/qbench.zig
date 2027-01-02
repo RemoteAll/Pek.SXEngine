@@ -16,6 +16,7 @@
 //!   query_100 范围取 100 行（QUERY）
 //!   sql_cnt   SQL `SELECT count(*)`
 //!   sql_sum   SQL `SELECT sum(v) WHERE ts 区间`
+//!   sql_distinct SQL `SELECT count(distinct v)`（第71轮：哈希去重，逐点 O(n)）
 const std = @import("std");
 const zzig = @import("zzig");
 const sxengine = @import("sxengine");
@@ -326,6 +327,12 @@ pub fn main(init: std.process.Init) !void {
             .cmd = try std.fmt.allocPrint(a, "SELECT sum(v) FROM {s} WHERE ts >= 0 AND ts <= {d}", .{ table, max_ts }),
             .points = rows,
         },
+        .{
+            // 第71轮：count(distinct v) —— cycle 模式下只有 1000 个不同值（去重集合很小）
+            .name = "sql_distinct",
+            .cmd = try std.fmt.allocPrint(a, "SELECT count(distinct v) FROM {s}", .{table}),
+            .points = rows,
+        },
     };
 
     var medians: [scenarios.len]f64 = @splat(0);
@@ -357,8 +364,8 @@ pub fn main(init: std.process.Init) !void {
             sc.name, med, times[0], times[reps - 1], warm_ms, sc.points, mps,
         });
     }
-    std.debug.print("sxq 结果：rows={d} sst_pct={d} reps={d} win_ms={d} | agg_full={d:.3}ms agg_1pct={d:.3}ms agg_win={d:.3}ms query_100={d:.3}ms sql_cnt={d:.3}ms sql_sum={d:.3}ms\n", .{
-        rows, sst_pct, reps, win_ms, medians[0], medians[1], medians[2], medians[3], medians[4], medians[5],
+    std.debug.print("sxq 结果：rows={d} sst_pct={d} reps={d} win_ms={d} | agg_full={d:.3}ms agg_1pct={d:.3}ms agg_win={d:.3}ms query_100={d:.3}ms sql_cnt={d:.3}ms sql_sum={d:.3}ms sql_distinct={d:.3}ms\n", .{
+        rows, sst_pct, reps, win_ms, medians[0], medians[1], medians[2], medians[3], medians[4], medians[5], medians[6],
     });
 }
 

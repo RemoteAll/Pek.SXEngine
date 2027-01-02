@@ -945,27 +945,34 @@ test "自动 SST 落盘 + 重启：快照只带段清单，段仍在、内存不
         try std.testing.expect(std.mem.indexOf(u8, r, "mem_rows=10000") == null);
     }
     // 段目录里的 .sst 文件数 == 表引用的段数（没留下孤儿）
+    // 第71轮：这两次读不是原子的 —— 自动落盘线程可能正好在「数文件」与「读 segs」之间又落一个段
+    // （段文件先写盘、写成功后才登记进 segments，所以中间态必然会出现差 1）→ 重试到一致（断言不放宽）
     const sst_dir_path = dir ++ "/group-1/sst";
     var sst_files: usize = 0;
-    if (zzig.fsio.openDirIterable(io, sst_dir_path)) |d0| {
-        var d = d0;
-        defer d.close(io);
-        var it = d.iterate();
-        while (it.next(io) catch null) |e| {
-            if (std.mem.endsWith(u8, e.name, ".sst")) sst_files += 1;
-        }
-    } else |_| {}
-    try std.testing.expect(sst_files >= 1);
-    {
+    var segs_n: usize = 0;
+    var tries: usize = 0;
+    while (tries < 10) : (tries += 1) {
+        sst_files = 0;
+        if (zzig.fsio.openDirIterable(io, sst_dir_path)) |d0| {
+            var d = d0;
+            defer d.close(io);
+            var it = d.iterate();
+            while (it.next(io) catch null) |e| {
+                if (std.mem.endsWith(u8, e.name, ".sst")) sst_files += 1;
+            }
+        } else |_| {}
         const r = try ctlRetry(io, addr, "SHOW_TABLES 1");
         defer gpa.free(r);
         const at = std.mem.indexOf(u8, r, "segs=") orelse return error.TestUnexpectedResult;
         var end = at + 5;
         while (end < r.len and r[end] >= '0' and r[end] <= '9') end += 1;
-        const segs = try std.fmt.parseInt(usize, r[at + 5 .. end], 10);
-        try std.testing.expectEqual(segs, sst_files);
-        std.debug.print("集成测试：重启后段仍在（segs={d}，sst 文件 {d} 个，无孤儿）\n", .{ segs, sst_files });
+        segs_n = try std.fmt.parseInt(usize, r[at + 5 .. end], 10);
+        if (segs_n == sst_files and segs_n >= 1) break;
+        std.Io.sleep(io, .{ .nanoseconds = 50 * std.time.ns_per_ms }, .awake) catch {};
     }
+    try std.testing.expect(sst_files >= 1);
+    try std.testing.expectEqual(segs_n, sst_files);
+    std.debug.print("集成测试：重启后段仍在（segs={d}，sst 文件 {d} 个，无孤儿）\n", .{ segs_n, sst_files });
 }
 
 test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实集群可用（1 节点）" {
@@ -1116,6 +1123,19 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
         const r = try ctlRetry(io, addr, "SELECT LAST_ROW(*) FROM sql_t");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=ts,value rows=1\n900 9"));
+    }
+    // 第71轮：count(distinct v) + SELECT DISTINCT v（去重后按值升序）
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(distinct v) FROM sql_t");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=count_distinct rows=1\n10"));
+        const r2 = try ctlRetry(io, addr, "SELECT DISTINCT v FROM sql_t WHERE ts >= 700");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.startsWith(u8, r2, "OK cols=value rows=3\n7\n8\n9"));
+        // count(distinct) 与 DISTINCT 在带区间时都生效；不支持 INTERVAL
+        const r3 = try ctlRetry(io, addr, "SELECT count(distinct v) FROM sql_t WHERE ts >= 0 AND ts <= 300 INTERVAL(200ms)");
+        defer gpa.free(r3);
+        try std.testing.expect(std.mem.startsWith(u8, r3, "ERR count(distinct"));
     }
     // INTERVAL 分桶（200ms → 5 个桶，每桶 2 点；sum = 1,5,9,13,17）
     {

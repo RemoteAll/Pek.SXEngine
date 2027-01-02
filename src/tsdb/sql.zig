@@ -8,11 +8,13 @@
 //!   INSERT INTO <table> VALUES (<ts>, <v1> [, <v2> ...])   -- 列值个数须与表 schema 一致
 //!   SELECT * FROM <table> [WHERE <cond>] [ORDER BY ts [ASC|DESC]] [LIMIT <n>] [OFFSET <n>]   -- 输出全部列（列名取 schema）
 //!   SELECT LAST_ROW(*) FROM <table> …                        -- 第70轮：最新一行（= SELECT * ORDER BY ts DESC LIMIT 1）
+//!   SELECT DISTINCT <col> FROM <table> [WHERE <cond>] [LIMIT <n>] [OFFSET <n>]   -- 第71轮：该列去重后的值（升序）
 //!   SELECT <agg>(<col>), ... FROM <table> [WHERE <cond>] [INTERVAL(<dur>)] [LIMIT <n>] [OFFSET <n>]
 //!   （第65轮：ORDER BY 只支持 ts 列；OFFSET 跳过前面若干行/桶）
 //!
 //! - `<agg>`：COUNT / SUM / AVG / MIN / MAX / **FIRST / LAST**（第66轮：最早 / 最晚时间点处的值）
-//!   / **STDDEV**（第68轮：总体标准差；带 stddev / first / last 的查询会跳过摘要走逐点）；
+//!   / **STDDEV**（第68轮：总体标准差；带 stddev / first / last 的查询会跳过摘要走逐点）
+//!   / **`count(distinct <col>)`**（第71轮：不重复值个数；只有 COUNT 支持 DISTINCT，不支持 INTERVAL）；
 //!   `<col>` 是列名（`*` 或省略 → 第 0 列；`v`/`value`/`val` 也指第 0 列）
 //! - 一个查询里的聚合只能针对同一列（多列请分开查）
 //! - `<cond>`：`ts >= A`、`ts > A`、`ts <= B`、`ts < B`、`ts = X`，可用 `AND` 连接；也支持 `ts BETWEEN A AND B`（闭区间）
@@ -30,7 +32,7 @@ pub const max_cols: usize = engine_mod.max_cols;
 pub const max_tags: usize = engine_mod.max_tags;
 
 /// 支持的聚合函数（对应 `Engine.Aggregate` 已有的字段）
-pub const Agg = enum { count, sum, avg, min, max, first, last, stddev };
+pub const Agg = enum { count, sum, avg, min, max, first, last, stddev, count_distinct };
 
 pub fn aggName(a: Agg) []const u8 {
     return switch (a) {
@@ -42,6 +44,7 @@ pub fn aggName(a: Agg) []const u8 {
         .first => "first",
         .last => "last",
         .stddev => "stddev",
+        .count_distinct => "count_distinct",
     };
 }
 
@@ -96,6 +99,8 @@ pub const Stmt = struct {
     /// 第65轮：ORDER BY ts DESC（默认 false = ASC；目前只允许 SELECT * 行查询用 DESC）
     order_desc: bool = false,
     has_star: bool = false,
+    /// 第71轮：`SELECT DISTINCT <col>` 的列名（null = 不是 DISTINCT 查询；此时 projs 为空）
+    distinct_col: ?[]u8 = null,
     /// 第57轮（超级表）：tag 等值过滤（多个 AND 收窄）
     tag_filters: []TagCond = &.{},
     /// 第59轮（超级表）：`GROUP BY <tag>[, <tag>…]`（最多 max_tags 个）
@@ -108,6 +113,7 @@ pub const Stmt = struct {
             .star => {},
         };
         gpa.free(self.projs);
+        if (self.distinct_col) |dc| gpa.free(dc);
         for (self.tag_filters) |tf| {
             gpa.free(tf.name);
             for (tf.values) |v| gpa.free(v);
@@ -356,6 +362,7 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
     var table: ?[]u8 = null;
     var tag_filters: std.ArrayList(TagCond) = .empty;
     var group_bys: std.ArrayList([]u8) = .empty;
+    var distinct_col: ?[]u8 = null; // 第71轮：SELECT DISTINCT <col>
     var committed = false;
     defer if (!committed) {
         for (projs.items) |pj| switch (pj) {
@@ -363,6 +370,7 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
             .star => {},
         };
         projs.deinit(gpa);
+        if (distinct_col) |dc| gpa.free(dc);
         if (table) |t| gpa.free(t);
         for (tag_filters.items) |tf| {
             gpa.free(tf.name);
@@ -382,7 +390,41 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
     var has_star = false;
     var has_agg = false;
     var has_last_row = false; // 第70轮：SELECT LAST_ROW(*)
-    while (true) {
+    // 第71轮：SELECT DISTINCT <col> FROM <table> —— 没有聚合投影，投影循环直接跳过
+    var projs_done = false;
+    {
+        const first = sc.next();
+        if (first.kind == .ident and std.ascii.eqlIgnoreCase(first.text, "distinct")) {
+            const ck = sc.next();
+            if (ck.kind != .ident) return .{ .fail = try std.fmt.allocPrint(
+                gpa,
+                "DISTINCT 后面需要列名（如 SELECT DISTINCT v FROM t）（实际：{s}）",
+                .{tokText(ck)},
+            ) };
+            distinct_col = try gpa.dupe(u8, ck.text);
+            const fk = sc.next();
+            if (fk.kind != .ident or !std.ascii.eqlIgnoreCase(fk.text, "from")) {
+                gpa.free(distinct_col.?);
+                distinct_col = null;
+                return .{ .fail = try std.fmt.allocPrint(
+                    gpa,
+                    "SELECT DISTINCT 只支持单列（SELECT DISTINCT <col> FROM <table>）（实际：{s}）",
+                    .{tokText(fk)},
+                ) };
+            }
+            const tb = sc.next();
+            if (tb.kind != .ident) {
+                gpa.free(distinct_col.?);
+                distinct_col = null;
+                return .{ .fail = try std.fmt.allocPrint(gpa, "FROM 后面需要表名（实际：{s}）", .{tokText(tb)}) };
+            }
+            table = try gpa.dupe(u8, tb.text);
+            projs_done = true;
+        } else {
+            sc.unread(first);
+        }
+    }
+    while (!projs_done) {
         const t = sc.next();
         if (t.kind == .star) {
             has_star = true;
@@ -413,7 +455,23 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
             ) };
             const arg = sc.next();
             var col_name: ?[]u8 = null;
-            switch (arg.kind) {
+            var fn_sel: Agg = a;
+            if (arg.kind == .ident and std.ascii.eqlIgnoreCase(arg.text, "distinct")) {
+                // 第71轮：count(distinct <col>) —— 只有 COUNT 支持 DISTINCT
+                if (a != .count) return .{ .fail = try std.fmt.allocPrint(
+                    gpa,
+                    "只有 count 支持 DISTINCT（如 count(distinct v)）；{s}(distinct …) 不支持",
+                    .{t.text},
+                ) };
+                fn_sel = .count_distinct;
+                const carg = sc.next();
+                if (carg.kind != .ident) return .{ .fail = try std.fmt.allocPrint(
+                    gpa,
+                    "count(distinct …) 需要列名（不支持 *）（实际：{s}）",
+                    .{tokText(carg)},
+                ) };
+                col_name = try gpa.dupe(u8, carg.text);
+            } else switch (arg.kind) {
                 .star => {},
                 .ident => col_name = try gpa.dupe(u8, arg.text),
                 else => return .{ .fail = try std.fmt.allocPrint(
@@ -431,7 +489,7 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
                     .{ t.text, tokText(rp) },
                 ) };
             }
-            try projs.append(gpa, .{ .agg = .{ .fn_ = a, .col = col_name } });
+            try projs.append(gpa, .{ .agg = .{ .fn_ = fn_sel, .col = col_name } });
         } else {
             return .{ .fail = try std.fmt.allocPrint(
                 gpa,
@@ -447,12 +505,14 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
     if (has_star and (has_agg or projs.items.len > 1))
         return .{ .fail = try std.fmt.allocPrint(gpa, "SELECT * 不能与其它列/聚合写在一起（要么 SELECT *，要么只写聚合）", .{}) };
 
-    // --- FROM 表名 ---
-    const tbl = sc.next();
-    if (tbl.kind != .ident) return .{ .fail = try std.fmt.allocPrint(gpa, "FROM 后面需要表名（实际：{s}）", .{tokText(tbl)}) };
-    table = try gpa.dupe(u8, tbl.text);
+    // --- FROM 表名 ---（第71轮：SELECT DISTINCT 已在上面读过表名）
+    if (distinct_col == null) {
+        const tbl = sc.next();
+        if (tbl.kind != .ident) return .{ .fail = try std.fmt.allocPrint(gpa, "FROM 后面需要表名（实际：{s}）", .{tokText(tbl)}) };
+        table = try gpa.dupe(u8, tbl.text);
+    }
 
-    var stmt = Stmt{ .table = table.?, .projs = &.{}, .has_star = has_star };
+    var stmt = Stmt{ .table = table.?, .projs = &.{}, .has_star = has_star, .distinct_col = distinct_col };
 
     // --- 子句（WHERE / INTERVAL / LIMIT，可任意顺序） ---
     while (true) {
@@ -542,6 +602,7 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
     stmt.projs = try projs.toOwnedSlice(gpa);
     stmt.tag_filters = try tag_filters.toOwnedSlice(gpa);
     stmt.group_bys = try group_bys.toOwnedSlice(gpa);
+    distinct_col = null; // 所有权已交给 stmt
     if (has_last_row) { // 第70轮：LAST_ROW(*) = 最新一行
         stmt.order_desc = true;
         if (stmt.limit == null) stmt.limit = 1;
@@ -1080,6 +1141,41 @@ test "SQL 解析：SELECT * / 聚合 / WHERE / INTERVAL / LIMIT 正常解析" {
         }
     }
 
+    // 4a3) 第71轮：count(distinct <col>) 与 SELECT DISTINCT <col>
+    {
+        var r = try parseSelect(gpa, "SELECT count(distinct v) FROM s7 WHERE ts >= 1");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expectEqual(Agg.count_distinct, st.projs[0].agg.fn_);
+                try std.testing.expectEqualStrings("v", st.projs[0].agg.col.?);
+                try std.testing.expectEqual(@as(?i64, 1), st.since);
+            },
+        }
+        var r2 = try parseSelect(gpa, "select distinct v from s7 where ts between 0 and 100 limit 5 offset 1");
+        switch (r2) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expectEqualStrings("s7", st.table);
+                try std.testing.expectEqualStrings("v", st.distinct_col.?);
+                try std.testing.expect(!st.has_star);
+                try std.testing.expectEqual(@as(usize, 0), st.projs.len);
+                try std.testing.expectEqual(@as(?i64, 0), st.since);
+                try std.testing.expectEqual(@as(?i64, 100), st.until);
+                try std.testing.expectEqual(@as(?usize, 5), st.limit);
+                try std.testing.expectEqual(@as(usize, 1), st.offset);
+            },
+        }
+    }
+
     // 4a2) 第68轮：stddev 聚合函数
     {
         var r = try parseSelect(gpa, "SELECT stddev(v), count(*) FROM s7");
@@ -1189,6 +1285,12 @@ test "SQL 解析：错误输入给出明确中文报错" {
     try Bad.expectFail("SELECT * FROM t OFFSET -1", "OFFSET 不是合法非负整数");
     try Bad.expectFail("SELECT * FROM t SAMPLE 5", "不支持的子句");
     try Bad.expectFail("SELECT LAST_ROW(v) FROM t", "只支持 LAST_ROW(*)");
+    // 第71轮：DISTINCT 相关报错
+    try Bad.expectFail("SELECT sum(distinct v) FROM t", "只有 count 支持 DISTINCT");
+    try Bad.expectFail("SELECT count(distinct *) FROM t", "需要列名");
+    try Bad.expectFail("SELECT count(distinct) FROM t", "需要列名");
+    try Bad.expectFail("SELECT DISTINCT * FROM t", "DISTINCT 后面需要列名");
+    try Bad.expectFail("SELECT DISTINCT v, w FROM t", "只支持单列");
 }
 
 test "SQL 解析：INSERT INTO ... VALUES (ts, value)" {

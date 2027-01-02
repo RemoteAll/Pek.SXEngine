@@ -2527,6 +2527,12 @@ pub const Node = struct {
         aw: *std.Io.Writer.Allocating,
         mark: []const u8,
     ) ![]u8 {
+        // 第71轮：超级表暂不支持 DISTINCT 两类写法（请对子表查询）
+        if (stmt.distinct_col != null)
+            return std.fmt.allocPrint(self.gpa, "ERR 超级表暂不支持 SELECT DISTINCT（请对子表查询：表名 <stable>#<hash>，或用 GROUP BY tag）", .{});
+        if (projsNeedDistinct(stmt.projs))
+            return std.fmt.allocPrint(self.gpa, "ERR 超级表暂不支持 count(distinct …)（请对子表查询）", .{});
+
         // tag 过滤 → tag 下标（SELECT * 与聚合两条路径共用）
         var fidx: [engine_mod.max_tags]u8 = .{ 0, 0, 0, 0 };
         var fcnt: usize = 0;
@@ -2847,6 +2853,44 @@ pub const Node = struct {
                     return self.handleSqlSelectStable(&stmt, st, eng, since, until, &aw, mark);
                 }
 
+                // 第71轮：SELECT DISTINCT <col> —— 区间内该列的不重复值（升序去重）；LIMIT/OFFSET 作用在去重后的值上
+                if (stmt.distinct_col) |dc| {
+                    const tv = eng.getTable(stmt.table) orelse
+                        return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+                    const dcol: u8 = if (std.ascii.eqlIgnoreCase(dc, "v") or std.ascii.eqlIgnoreCase(dc, "val") or std.ascii.eqlIgnoreCase(dc, "value"))
+                        0
+                    else
+                        tv.colIndex(dc) orelse return std.fmt.allocPrint(
+                            self.gpa,
+                            "ERR unknown_column table={s} col={s}（表共有 {d} 列，第 1 列是 {s}）",
+                            .{ stmt.table, dc, tv.ncols, tv.colName(0) },
+                        );
+                    var dset = std.AutoHashMap(u64, void).init(self.gpa);
+                    defer dset.deinit();
+                    const dres = eng.distinctColSet(stmt.table, dcol, since, until, &dset) catch |e| {
+                        return std.fmt.allocPrint(self.gpa, "ERR SQL DISTINCT 失败 table={s} col={s}：{s}", .{ stmt.table, dc, @errorName(e) });
+                    };
+                    if (dres == null) return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+                    var dkeys: std.ArrayList(u64) = .empty;
+                    defer dkeys.deinit(self.gpa);
+                    try dkeys.ensureTotalCapacity(self.gpa, dset.count());
+                    var kit = dset.keyIterator();
+                    while (kit.next()) |kp| dkeys.appendAssumeCapacity(kp.*);
+                    std.mem.sort(u64, dkeys.items, {}, struct {
+                        fn lt(_: void, x: u64, y: u64) bool {
+                            return @as(f64, @bitCast(x)) < @as(f64, @bitCast(y));
+                        }
+                    }.lt);
+                    const dskip = @min(stmt.offset, dkeys.items.len);
+                    const davail = dkeys.items.len - dskip;
+                    const drows = if (stmt.limit) |lim| @min(lim, davail) else @min(@as(usize, 100), davail);
+                    try aw.writer.print("OK cols={s} rows={d}{s}", .{ tv.colName(dcol), drows, mark });
+                    for (dkeys.items[dskip .. dskip + drows]) |k| {
+                        try aw.writer.print("\n{d}", .{@as(f64, @bitCast(k))});
+                    }
+                    return aw.toOwnedSlice();
+                }
+
                 // 第70轮：ORDER BY ts DESC 也支持 INTERVAL（桶倒序）与单行聚合（无影响）；SELECT * 走下方尾部取行
                 if (stmt.has_star) {
                     // 第56轮（多列 schema）：SELECT * 输出全部列（列名取表 schema）
@@ -2917,6 +2961,8 @@ pub const Node = struct {
                 };
 
                 if (stmt.interval_ms) |w| {
+                    if (projsNeedDistinct(stmt.projs))
+                        return std.fmt.allocPrint(self.gpa, "ERR count(distinct …) 不支持 INTERVAL 分窗（请去掉 INTERVAL 再查）", .{});
                     var buckets: std.ArrayList(engine_mod.Bucket) = .empty;
                     defer buckets.deinit(self.gpa);
                     const res = eng.aggregateWindowedColBounds(stmt.table, pcol, since, until, w, projsNeedBounds(stmt.projs), &buckets) catch |e| {
@@ -2974,9 +3020,19 @@ pub const Node = struct {
                     }
                 }
 
-                const agg = eng.aggregateColBounds(stmt.table, pcol, since, until, projsNeedBounds(stmt.projs)) orelse {
+                var agg = eng.aggregateColBounds(stmt.table, pcol, since, until, projsNeedBounds(stmt.projs)) orelse {
                     return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
                 };
+                // 第71轮：count(distinct <col>) —— 单独走哈希去重（内存 ∝ 不重复值个数），既有聚合快路径不受影响
+                if (projsNeedDistinct(stmt.projs)) {
+                    var dset = std.AutoHashMap(u64, void).init(self.gpa);
+                    defer dset.deinit();
+                    const dres = eng.distinctColSet(stmt.table, pcol, since, until, &dset) catch |e| {
+                        return std.fmt.allocPrint(self.gpa, "ERR count(distinct) 失败 table={s}：{s}", .{ stmt.table, @errorName(e) });
+                    };
+                    if (dres == null) return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+                    agg.distinct_count = dset.count();
+                }
                 const one1: usize = @as(usize, 1) - @min(stmt.offset, @as(usize, 1)); // 第65轮：OFFSET
                 const rows: usize = if (stmt.limit) |lim| @min(lim, one1) else one1;
                 try aw.writer.print("OK cols=", .{});
@@ -3497,6 +3553,15 @@ fn projsNeedBounds(projs: []const sql_mod.Proj) bool {
     return false;
 }
 
+/// 第71轮：投影里是否有 `count(distinct <col>)`（要另做一次哈希去重）
+fn projsNeedDistinct(projs: []const sql_mod.Proj) bool {
+    for (projs) |pj| switch (pj) {
+        .agg => |ap| if (ap.fn_ == .count_distinct) return true,
+        .star => {},
+    };
+    return false;
+}
+
 fn sqlProjName(pj: sql_mod.Proj) []const u8 {
     return switch (pj) {
         .star => "ts,value",
@@ -3517,6 +3582,7 @@ fn sqlAggValue(agg: engine_mod.Aggregate, pj: sql_mod.Proj) f64 {
             .first => agg.first_val, // 第66轮：最早时间点处的值
             .last => agg.last_val,
             .stddev => agg.stddev, // 第68轮
+            .count_distinct => @floatFromInt(agg.distinct_count), // 第71轮
         },
     };
 }

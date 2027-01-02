@@ -1339,6 +1339,9 @@ pub const Aggregate = struct {
     /// 第68轮（`stddev` 聚合）：逐点平方和（只在 need_bounds = true 时累加）与总体标准差
     sumsq: f64 = 0,
     stddev: f64 = 0,
+    /// 第71轮（`count(distinct v)`）：区间内该列的不重复值个数。
+    /// 由 `distinctColSet` 单独算（哈希去重），既有聚合路径一字未改
+    distinct_count: usize = 0,
 };
 
 /// 第47轮（时间窗聚合 / INTERVAL）：一个桶（窗口）的聚合结果
@@ -3727,16 +3730,19 @@ pub const Engine = struct {
                                 bk.agg.last_ts = rows[b.len - 1].ts;
                                 bk.agg.last_val = b.valAt(col, b.len - 1); // 第66轮
                             } else {
-                                try out.append(self.gpa, .{ .start_ts = bo0.bs, .agg = .{
-                                    .count = bs.count,
-                                    .sum = bs.sum,
-                                    .min = bs.min,
-                                    .max = bs.max,
-                                    .first_ts = rows[0].ts,
-                                    .last_ts = rows[b.len - 1].ts,
-                                    .first_val = b.valAt(col, 0), // 第66轮
-                                    .last_val = b.valAt(col, b.len - 1),
-                                } });
+                                try out.append(self.gpa, .{
+                                    .start_ts = bo0.bs,
+                                    .agg = .{
+                                        .count = bs.count,
+                                        .sum = bs.sum,
+                                        .min = bs.min,
+                                        .max = bs.max,
+                                        .first_ts = rows[0].ts,
+                                        .last_ts = rows[b.len - 1].ts,
+                                        .first_val = b.valAt(col, 0), // 第66轮
+                                        .last_val = b.valAt(col, b.len - 1),
+                                    },
+                                });
                                 cur_bs = bo0.bs;
                                 cur_end = bo0.end;
                                 have_cur = true;
@@ -3755,15 +3761,18 @@ pub const Engine = struct {
                     cur_bs = bo.bs;
                     cur_end = bo.end;
                     have_cur = true;
-                    try out.append(self.gpa, .{ .start_ts = bo.bs, .agg = .{
-                        .count = 0,
-                        .min = v,
-                        .max = v,
-                        .first_ts = p.ts,
-                        .last_ts = p.ts,
-                        .first_val = v, // 第66轮
-                        .last_val = v,
-                    } });
+                    try out.append(self.gpa, .{
+                        .start_ts = bo.bs,
+                        .agg = .{
+                            .count = 0,
+                            .min = v,
+                            .max = v,
+                            .first_ts = p.ts,
+                            .last_ts = p.ts,
+                            .first_val = v, // 第66轮
+                            .last_val = v,
+                        },
+                    });
                 }
                 const bk = &out.items[out.items.len - 1];
                 if (v < bk.agg.min) bk.agg.min = v;
@@ -3852,17 +3861,20 @@ pub const Engine = struct {
                             if (v < mn) mn = v;
                             if (v > mx) mx = v;
                         }
-                        try out.append(self.gpa, .{ .start_ts = bo.bs, .agg = .{
-                            .count = j - i,
-                            .min = mn,
-                            .max = mx,
-                            .sum = sum,
-                            .sumsq = sq, // 第68轮
-                            .first_ts = ts0,
-                            .last_ts = fts[j - 1],
-                            .first_val = fv[i], // 第66轮
-                            .last_val = fv[j - 1],
-                        } });
+                        try out.append(self.gpa, .{
+                            .start_ts = bo.bs,
+                            .agg = .{
+                                .count = j - i,
+                                .min = mn,
+                                .max = mx,
+                                .sum = sum,
+                                .sumsq = sq, // 第68轮
+                                .first_ts = ts0,
+                                .last_ts = fts[j - 1],
+                                .first_val = fv[i], // 第66轮
+                                .last_val = fv[j - 1],
+                            },
+                        });
                         merged = true;
                         i = j;
                     }
@@ -4159,6 +4171,59 @@ pub const Engine = struct {
     }
 
     /// 把 [since, until] 内最多 limit 行按 ts 升序追加到 out；表不存在返回 null
+    /// 第71轮（DISTINCT）：把 f64 归一成去重键 —— `-0.0` 与 `0.0` 算同一个值，所有 NaN 算一个值
+    pub fn distinctKey(v: f64) u64 {
+        if (v != v) return 0x7ff8_0000_0000_0000; // NaN → 单键
+        const bits: u64 = @bitCast(v);
+        if (bits == 0x8000_0000_0000_0000) return 0; // -0.0 → 0.0
+        return bits;
+    }
+
+    /// 第71轮（`SELECT DISTINCT v` / `count(distinct v)`）：区间内某列的不重复值键集合。
+    /// - 内存 ∝ 不重复值个数（去重后才占内存，不是按行数）；
+    /// - 返回 null = 表不存在 / 列越界；**不改任何既有聚合路径**（新增函数，不在热路径上）；
+    /// - 段走列式读取器（只解 ts + 目标列），内存逐块扫（整块在区间内时直接读 `valAt`）。
+    pub fn distinctColSet(
+        self: *const Engine,
+        table: []const u8,
+        col: u8,
+        since: i64,
+        until: i64,
+        set: *std.AutoHashMap(u64, void),
+    ) !?void {
+        const t = self.tables.get(table) orelse return null;
+        if (col >= t.ncols) return null;
+        if (t.segments.items.len > 0) {
+            for (t.segments.items) |*sg| {
+                if (sg.max_ts < since or sg.min_ts > until) continue;
+                var rd = self.segmentReader(sg, @as(u16, 1) | (@as(u16, 1) << @intCast(col + 1))) orelse continue;
+                defer rd.deinit();
+                while (rd.next()) |fr| {
+                    const fv = fr.vals[col][0..fr.len];
+                    for (0..fr.len) |i| {
+                        const ts = fr.ts[i];
+                        if (ts < since or ts > until) continue;
+                        try set.put(distinctKey(fv[i]), {});
+                    }
+                }
+            }
+        }
+        if (t.n_blocks == 0) return {};
+        const start_bi = t.firstBlockWithMaxAtLeast(since);
+        var it = t.iterFrom(start_bi);
+        while (it.next()) |b| {
+            if (b.len == 0) continue;
+            if (b.firstTs() > until) break;
+            const rows = b.slice();
+            const s = lowerBound(rows, since);
+            const e = upperBound(rows, until);
+            if (s >= e) continue;
+            var k = s;
+            while (k < e) : (k += 1) try set.put(distinctKey(b.valAt(col, k)), {});
+        }
+        return {};
+    }
+
     pub fn appendRange(
         self: *const Engine,
         table: []const u8,
@@ -6698,4 +6763,99 @@ test "第58轮 列式 SST：段文件按列存 + 逐列压缩 + 只读所需列 
     try std.testing.expectEqual(@as(f64, 1500.0), back.items[0].vals[0]);
     try std.testing.expectEqual(mem[1500], back.items[0].vals[1]);
     try std.testing.expectEqual(disk[1500], back.items[0].vals[2]);
+}
+
+test "第71轮 DISTINCT：distinctColSet 去重（段/内存一致 + 区间 + 多列 + 键归一）" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sx-sd71";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    var set = std.AutoHashMap(u64, void).init(gpa);
+    defer set.deinit();
+
+    // 1000 点：value = i % 10 → 只有 10 个不重复值
+    for (0..1000) |i| try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i % 10) });
+    try encodeInsertBatch(gpa, &buf, "t71", pts.items);
+    try eng.applyCommand(buf.items);
+
+    _ = try eng.distinctColSet("t71", 0, 0, 100_000, &set);
+    try std.testing.expectEqual(@as(usize, 10), set.count());
+
+    // 区间 [0,4] → i%10 = 0..4 → 5 个
+    set.clearRetainingCapacity();
+    _ = try eng.distinctColSet("t71", 0, 0, 4, &set);
+    try std.testing.expectEqual(@as(usize, 5), set.count());
+
+    // 落盘一半（段 0..511 + 内存 512..999）→ 结果不变
+    _ = try eng.flushToSegment("t71", 512);
+    set.clearRetainingCapacity();
+    _ = try eng.distinctColSet("t71", 0, 0, 100_000, &set);
+    try std.testing.expectEqual(@as(usize, 10), set.count());
+
+    // 全落盘（只剩段）→ 结果不变
+    _ = try eng.flushToSegment("t71", 100_000);
+    set.clearRetainingCapacity();
+    _ = try eng.distinctColSet("t71", 0, 0, 100_000, &set);
+    try std.testing.expectEqual(@as(usize, 10), set.count());
+
+    // 区间只覆盖段内（[100,103]）：i%10 = 0,1,2,3 → 4 个
+    set.clearRetainingCapacity();
+    _ = try eng.distinctColSet("t71", 0, 100, 103, &set);
+    try std.testing.expectEqual(@as(usize, 4), set.count());
+
+    // 键归一：-0.0 与 0.0 算同一个值；所有 NaN 算一个值；不同数值不同键
+    try std.testing.expectEqual(Engine.distinctKey(0.0), Engine.distinctKey(-0.0));
+    try std.testing.expectEqual(Engine.distinctKey(std.math.nan(f64)), Engine.distinctKey(-std.math.nan(f64)));
+    try std.testing.expect(Engine.distinctKey(1.5) != Engine.distinctKey(1.25));
+    try std.testing.expectEqual(@as(u64, 0), Engine.distinctKey(-0.0));
+
+    // 表不存在 / 列越界 → null
+    const r_none = try eng.distinctColSet("nope", 0, 0, 10, &set);
+    try std.testing.expect(r_none == null);
+    const r_oob = try eng.distinctColSet("t71", 3, 0, 10, &set);
+    try std.testing.expect(r_oob == null);
+
+    // 多列表：第 1 列 700 点（10 个不同值），第 2 列 i（700 个）—— 按列去重各读各的
+    buf.clearRetainingCapacity();
+    try encodeCreateTable(gpa, &buf, "mt71", &.{ "a", "b" });
+    try eng.applyCommand(buf.items);
+    const n: usize = 700;
+    const wp = try gpa.alloc(Point, n);
+    defer gpa.free(wp);
+    const c1 = try gpa.alloc(f64, n);
+    defer gpa.free(c1);
+    for (0..n) |i| {
+        wp[i] = .{ .ts = @intCast(i), .value = @floatFromInt(i % 10) };
+        c1[i] = @floatFromInt(i); // 时间戳步长 1，b 列 = i（700 个不同值）
+    }
+    buf.clearRetainingCapacity();
+    try encodeInsertWide(gpa, &buf, "mt71", wp, &.{c1});
+    try eng.applyCommand(buf.items);
+    set.clearRetainingCapacity();
+    _ = try eng.distinctColSet("mt71", 1, 0, 100_000, &set);
+    try std.testing.expectEqual(@as(usize, 700), set.count());
+    set.clearRetainingCapacity();
+    _ = try eng.distinctColSet("mt71", 0, 0, 100_000, &set);
+    try std.testing.expectEqual(@as(usize, 10), set.count());
+    // 落盘后（多列段）按列去重仍一致
+    _ = try eng.flushToSegment("mt71", 100_000);
+    set.clearRetainingCapacity();
+    _ = try eng.distinctColSet("mt71", 1, 0, 100_000, &set);
+    try std.testing.expectEqual(@as(usize, 700), set.count());
+    set.clearRetainingCapacity();
+    _ = try eng.distinctColSet("mt71", 0, 0, 100_000, &set);
+    try std.testing.expectEqual(@as(usize, 10), set.count());
 }
