@@ -1886,6 +1886,9 @@ pub const Stable = struct {
     tag_names: [max_tags][max_tag_len]u8 = @splat(@splat(0)),
     tag_lens: [max_tags]u8 = .{ 0, 0, 0, 0 },
     children: std.ArrayList(Child) = .empty,
+    /// 第59轮：子表哈希索引 —— tag 值复合键（0x1f 连接，键内存归本 map） → children 下标。
+    /// 与 children 一一对应（只经 `ensureChild` 追加，`dropTable` 整体释放），查询 O(1) 定位子表。
+    child_index: std.StringHashMapUnmanaged(u32) = .{},
 
     pub fn colName(self: *const Stable, i: usize) []const u8 {
         if (i >= self.ncols) return "";
@@ -1918,7 +1921,35 @@ pub const Stable = struct {
         }
         return null;
     }
+
+    /// 第59轮（超级表）：按 tag 值复合键 O(1) 定位子表（返回 children 下标）；没有这个子表 → null
+    pub fn findChildIndex(self: *const Stable, vals: []const []const u8) ?usize {
+        if (vals.len != self.ntags) return null;
+        for (vals) |v| {
+            if (v.len > max_tag_len) return null;
+        }
+        var kbuf: [max_tags * (max_tag_len + 1)]u8 = undefined;
+        const key = childKeyBuf(&kbuf, vals);
+        const ci = self.child_index.get(key) orelse return null;
+        if (ci >= self.children.items.len) return null;
+        return ci;
+    }
 };
+
+/// 第59轮（超级表）：tag 值复合键（0x1f 分隔）写进 buf 并返回切片。
+/// 调用方保证 `buf.len >= max_tags * (max_tag_len + 1)`、每个值长度 <= max_tag_len。
+pub fn childKeyBuf(buf: []u8, vals: []const []const u8) []const u8 {
+    var n: usize = 0;
+    for (vals, 0..) |v, i| {
+        if (i > 0) {
+            buf[n] = 0x1f;
+            n += 1;
+        }
+        @memcpy(buf[n .. n + v.len], v);
+        n += v.len;
+    }
+    return buf[0..n];
+}
 
 pub const Engine = struct {
     gpa: std.mem.Allocator,
@@ -2002,6 +2033,12 @@ pub const Engine = struct {
                 const st = en.value_ptr.*;
                 for (st.children.items) |c| self.gpa.free(c.table);
                 st.children.deinit(self.gpa);
+                {
+                    // 第59轮：子表哈希索引的键内存归 map，先逐个释放再 deinit
+                    var kit = st.child_index.keyIterator();
+                    while (kit.next()) |k| self.gpa.free(k.*);
+                    st.child_index.deinit(self.gpa);
+                }
                 self.gpa.free(st.name);
                 self.gpa.destroy(st);
             }
@@ -2083,15 +2120,18 @@ pub const Engine = struct {
         for (vals) |v| {
             if (v.len > max_tag_len) return error.BadTagValue;
         }
-        const name = try childName(self.gpa, st.name, vals);
-        var name_owned = true;
-        defer if (name_owned) self.gpa.free(name);
-        // 已登记？直接拿它的表
-        for (st.children.items) |c| {
-            if (std.mem.eql(u8, c.table, name)) {
+        // 第59轮：先查子表哈希索引（O(1)）—— 命中直接拿已登记的子表（原来线性扫 children + 比表名）
+        var kbuf: [max_tags * (max_tag_len + 1)]u8 = undefined;
+        const key = childKeyBuf(&kbuf, vals);
+        if (st.child_index.get(key)) |ci| {
+            if (ci < st.children.items.len) {
+                const c = &st.children.items[ci];
                 return try self.findOrCreateTable(c.table);
             }
         }
+        const name = try childName(self.gpa, st.name, vals);
+        var name_owned = true;
+        defer if (name_owned) self.gpa.free(name);
         const t = try self.findOrCreateTable(name);
         if (!t.has_schema) {
             t.ncols = st.ncols;
@@ -2114,7 +2154,18 @@ pub const Engine = struct {
             @memcpy(ch.tags[k][0..vals[k].len], vals[k]);
             ch.tag_lens[k] = @intCast(vals[k].len);
         }
-        try st.children.append(self.gpa, ch);
+        // 第59轮：children 追加与索引登记必须成对（索引键内存归 map）
+        const idx: u32 = @intCast(st.children.items.len);
+        const key_owned = try self.gpa.dupe(u8, key);
+        st.children.append(self.gpa, ch) catch |e| {
+            self.gpa.free(key_owned);
+            return e;
+        };
+        st.child_index.put(self.gpa, key_owned, idx) catch |e| {
+            self.gpa.free(key_owned);
+            _ = st.children.pop();
+            return e;
+        };
         name_owned = false; // 所有权已交给 Child
         return t;
     }
@@ -2513,6 +2564,11 @@ pub const Engine = struct {
             }
             for (st.children.items) |c| self.gpa.free(c.table);
             st.children.deinit(self.gpa);
+            {
+                var kit = st.child_index.keyIterator();
+                while (kit.next()) |k| self.gpa.free(k.*);
+                st.child_index.deinit(self.gpa);
+            }
             self.gpa.free(st.name);
             self.gpa.destroy(st);
             log.info("引擎：删超级表 {s}（子表一并删除）", .{name});
@@ -5087,6 +5143,80 @@ test "第57轮 超级表：建 super table + 按 tag 写子表 + 子表各自聚
     try std.testing.expect(eng2.dropTable("st"));
     try std.testing.expect(eng2.getStable("st") == null);
     try std.testing.expect(eng2.tableCount() == 0);
+}
+
+test "第59轮 子表哈希索引：按 tag 值 O(1) 定位子表（幂等 / 未命中 null / 删表后索引干净）" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    try encodeCreateStable(gpa, &buf, "st", &.{ "cpu", "mem" }, &.{ "host", "idc" });
+    try eng.applyCommand(buf.items);
+    const st = eng.getStable("st").?;
+    try std.testing.expectEqual(@as(usize, 0), st.child_index.count());
+
+    const pts = [_]Point{.{ .ts = 1, .value = 1.0 }};
+    const mem = [_]f64{10.0};
+    const tag_sets = [_][2][]const u8{
+        .{ "h1", "i1" },
+        .{ "h2", "i1" },
+        .{ "h1", "i2" }, // 与第一组只差第 2 个 tag
+    };
+    for (tag_sets) |ts| {
+        buf.clearRetainingCapacity();
+        try encodeInsertChild(gpa, &buf, "st", &.{ ts[0], ts[1] }, &pts, &.{&mem});
+        try eng.applyCommand(buf.items);
+    }
+    try std.testing.expectEqual(@as(usize, 3), st.children.items.len);
+    try std.testing.expectEqual(@as(usize, 3), st.child_index.count());
+
+    // 命中：返回的正是那个子表的下标（表名与 children 一致）
+    const ix0 = st.findChildIndex(&.{ "h1", "i1" }).?;
+    const ix1 = st.findChildIndex(&.{ "h2", "i1" }).?;
+    const ix2 = st.findChildIndex(&.{ "h1", "i2" }).?;
+    try std.testing.expectEqual(@as(usize, 0), ix0);
+    try std.testing.expectEqual(@as(usize, 1), ix1);
+    try std.testing.expectEqual(@as(usize, 2), ix2);
+    try std.testing.expectEqualStrings("h1", st.children.items[ix0].tagValue(0));
+    try std.testing.expectEqualStrings("i2", st.children.items[ix2].tagValue(1));
+    // 未命中 / 非法参数
+    try std.testing.expect(st.findChildIndex(&.{ "h9", "i1" }) == null);
+    try std.testing.expect(st.findChildIndex(&.{ "h1", "i9" }) == null);
+    try std.testing.expect(st.findChildIndex(&.{"h1"}) == null); // tag 个数不对
+    const too_long: [max_tag_len + 1]u8 = @splat('x');
+    try std.testing.expect(st.findChildIndex(&.{ "h1", &too_long }) == null);
+
+    // 幂等：同一组 tag 再写不新增子表、索引条数不变、表名不变
+    const before = st.children.items.len;
+    buf.clearRetainingCapacity();
+    try encodeInsertChild(gpa, &buf, "st", &.{ "h1", "i1" }, &pts, &.{&mem});
+    try eng.applyCommand(buf.items);
+    try std.testing.expectEqual(before, st.children.items.len);
+    try std.testing.expectEqual(before, st.child_index.count());
+    try std.testing.expectEqual(@as(usize, 0), st.findChildIndex(&.{ "h1", "i1" }).?);
+    try std.testing.expectEqual(@as(usize, 2), eng.getTable(st.children.items[0].table).?.rowCount());
+
+    // 第 4 组 tag（表长大到需要扩容）后索引仍能命中
+    buf.clearRetainingCapacity();
+    try encodeInsertChild(gpa, &buf, "st", &.{ "h3", "i3" }, &pts, &.{&mem});
+    try eng.applyCommand(buf.items);
+    try std.testing.expectEqual(@as(usize, 4), st.children.items.len);
+    try std.testing.expectEqual(@as(usize, 4), st.child_index.count());
+    try std.testing.expectEqual(@as(usize, 3), st.findChildIndex(&.{ "h3", "i3" }).?);
+
+    // 删超级表 → 子表与索引一起没了；重建同名超级表后索引是空的
+    try std.testing.expect(eng.dropTable("st"));
+    try std.testing.expect(eng.getStable("st") == null);
+    try std.testing.expectEqual(@as(usize, 0), eng.tableCount());
+    buf.clearRetainingCapacity();
+    try encodeCreateStable(gpa, &buf, "st", &.{ "cpu", "mem" }, &.{ "host", "idc" });
+    try eng.applyCommand(buf.items);
+    const st2 = eng.getStable("st").?;
+    try std.testing.expectEqual(@as(usize, 0), st2.children.items.len);
+    try std.testing.expectEqual(@as(usize, 0), st2.child_index.count());
+    try std.testing.expect(st2.findChildIndex(&.{ "h1", "i1" }) == null);
 }
 
 test "第58轮 列式 SST：段文件按列存 + 逐列压缩 + 只读所需列 + 与内存对拍" {

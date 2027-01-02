@@ -73,8 +73,8 @@ pub const Stmt = struct {
     has_star: bool = false,
     /// 第57轮（超级表）：tag 等值过滤（多个 AND 收窄）
     tag_filters: []TagCond = &.{},
-    /// 第57轮（超级表）：`GROUP BY <tag>`
-    group_by: ?[]u8 = null,
+    /// 第59轮（超级表）：`GROUP BY <tag>[, <tag>…]`（最多 max_tags 个）
+    group_bys: [][]u8 = &.{},
 
     pub fn deinit(self: *Stmt, gpa: std.mem.Allocator) void {
         gpa.free(self.table);
@@ -88,7 +88,8 @@ pub const Stmt = struct {
             gpa.free(tf.value);
         }
         gpa.free(self.tag_filters);
-        if (self.group_by) |g| gpa.free(g);
+        for (self.group_bys) |g| gpa.free(g);
+        gpa.free(self.group_bys);
         self.* = undefined;
     }
 };
@@ -318,7 +319,7 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
     var projs: std.ArrayList(Proj) = .empty;
     var table: ?[]u8 = null;
     var tag_filters: std.ArrayList(TagCond) = .empty;
-    var group_by: ?[]u8 = null;
+    var group_bys: std.ArrayList([]u8) = .empty;
     var committed = false;
     defer if (!committed) {
         for (projs.items) |pj| switch (pj) {
@@ -332,7 +333,8 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
             gpa.free(tf.value);
         }
         tag_filters.deinit(gpa);
-        if (group_by) |gb| gpa.free(gb);
+        for (group_bys.items) |g| gpa.free(g);
+        group_bys.deinit(gpa);
     };
 
     const kw = sc.next();
@@ -413,16 +415,22 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
             continue;
         }
         if (std.ascii.eqlIgnoreCase(t.text, "group")) {
-            // 第57轮（超级表）：GROUP BY <tag>
+            // 第59轮（超级表）：GROUP BY <tag>[, <tag>…]（最多 max_tags 个）
             const by = sc.next();
             if (by.kind != .ident or !std.ascii.eqlIgnoreCase(by.text, "by"))
-                return .{ .fail = try std.fmt.allocPrint(gpa, "GROUP 后面需要 BY <tag>（实际：{s}）", .{tokText(by)}) };
-            const g = sc.next();
-            if (g.kind != .ident)
-                return .{ .fail = try std.fmt.allocPrint(gpa, "GROUP BY 后面需要 tag 名（实际：{s}）", .{tokText(g)}) };
-            if (group_by != null)
-                return .{ .fail = try std.fmt.allocPrint(gpa, "GROUP BY 一次只支持一个 tag 列", .{}) };
-            group_by = try gpa.dupe(u8, g.text);
+                return .{ .fail = try std.fmt.allocPrint(gpa, "GROUP 后面需要 BY <tag>[, <tag>…]（实际：{s}）", .{tokText(by)}) };
+            while (true) {
+                const g = sc.next();
+                if (g.kind != .ident)
+                    return .{ .fail = try std.fmt.allocPrint(gpa, "GROUP BY 后面需要 tag 名（实际：{s}）", .{tokText(g)}) };
+                if (group_bys.items.len >= max_tags)
+                    return .{ .fail = try std.fmt.allocPrint(gpa, "GROUP BY 里的 tag 太多（最多 {d} 个）", .{max_tags}) };
+                try group_bys.append(gpa, try gpa.dupe(u8, g.text));
+                const nxt = sc.next();
+                if (nxt.kind == .comma) continue;
+                sc.unread(nxt);
+                break;
+            }
             continue;
         }
         if (std.ascii.eqlIgnoreCase(t.text, "interval")) {
@@ -448,7 +456,7 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
 
     stmt.projs = try projs.toOwnedSlice(gpa);
     stmt.tag_filters = try tag_filters.toOwnedSlice(gpa);
-    stmt.group_by = group_by;
+    stmt.group_bys = try group_bys.toOwnedSlice(gpa);
     committed = true;
     return .{ .ok = stmt };
 }
@@ -1176,7 +1184,25 @@ test "第57轮 SQL 解析：CREATE STABLE / INSERT TAGS / tag 过滤 / GROUP BY"
                 try std.testing.expectEqualStrings("host", s.tag_filters[0].name);
                 try std.testing.expectEqualStrings("h1", s.tag_filters[0].value);
                 try std.testing.expectEqual(@as(?i64, 0), s.since);
-                try std.testing.expectEqualStrings("idc", s.group_by.?);
+                try std.testing.expectEqual(@as(usize, 1), s.group_bys.len);
+                try std.testing.expectEqualStrings("idc", s.group_bys[0]);
+            },
+        }
+    }
+
+    // 第59轮（超级表）：GROUP BY 多个 tag（逗号分隔）
+    {
+        var r = try parseSelect(gpa, "SELECT count(*) FROM st GROUP BY host, idc");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*s| {
+                defer s.deinit(gpa);
+                try std.testing.expectEqual(@as(usize, 2), s.group_bys.len);
+                try std.testing.expectEqualStrings("host", s.group_bys[0]);
+                try std.testing.expectEqualStrings("idc", s.group_bys[1]);
             },
         }
     }
@@ -1191,7 +1217,8 @@ test "第57轮 SQL 解析：CREATE STABLE / INSERT TAGS / tag 过滤 / GROUP BY"
         .{ .line = "SELECT avg(cpu) FROM st WHERE host = h1", .needle = "需要字符串字面量" },
         .{ .line = "SELECT avg(cpu) FROM st WHERE host = 3", .needle = "需要字符串字面量" },
         .{ .line = "SELECT avg(cpu) FROM st WHERE host", .needle = "tag 等值过滤" },
-        .{ .line = "SELECT avg(cpu) FROM st GROUP BY idc, host", .needle = "子句无法识别" },
+        .{ .line = "SELECT avg(cpu) FROM st GROUP BY", .needle = "GROUP BY 后面需要 tag 名" },
+        .{ .line = "SELECT avg(cpu) FROM st GROUP BY a, b, c, d, e", .needle = "tag 太多" },
     };
     for (cases) |c| {
         if (std.mem.startsWith(u8, c.line, "CREATE")) {

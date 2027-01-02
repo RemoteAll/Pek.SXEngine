@@ -1353,9 +1353,10 @@ test "第57轮 超级表：CREATE STABLE / INSERT TAGS / WHERE tag / GROUP BY ta
         try std.testing.expect(std.mem.startsWith(u8, r, "ERR unknown_tag"));
     }
     {
+        // 第59轮：SELECT * FROM <stable> 现在可用（合并输出 + 前置 tag 列）
         const r = try ctlRetry(io, addr, "SELECT * FROM st");
         defer gpa.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r, "ERR "));
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,idc,ts,cpu,mem rows=4"));
     }
     // SHOW_TABLES：超级表一行（stable cols=2 tags=2 subtables=3），子表不单独列出
     {
@@ -1365,6 +1366,191 @@ test "第57轮 超级表：CREATE STABLE / INSERT TAGS / WHERE tag / GROUP BY ta
         try std.testing.expect(std.mem.indexOf(u8, r, "#") == null);
     }
     std.debug.print("集成测试：超级表（CREATE STABLE / INSERT TAGS / WHERE tag / GROUP BY / 报错）全部符合预期\n", .{});
+}
+
+test "第59轮 超级表查询补全：多 tag GROUP BY + SELECT * FROM stable 合并输出 + 全 tag 过滤 O(1)（1 节点）" {
+    _ = @import("test_options").rerun_nonce;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var port: u16 = 0;
+    {
+        const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try any.listen(io, .{ .reuse_address = true });
+        port = srv.socket.address.getPort();
+        srv.deinit(io);
+    }
+    const addr = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{port});
+    defer gpa.free(addr);
+    const dir = "zig-test-tmp/sx-it-st59";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const peers = [_]node_mod.PeerAddr{.{ .id = 1, .addr = addr }};
+    const node: ?*node_mod.Node = try node_mod.Node.start(gpa, io, .{
+        .id = 1,
+        .listen = addr,
+        .peers = &peers,
+        .data_dir = dir,
+        .tick_ms = 20,
+        .wal_sync = .strict,
+    });
+    defer if (node) |n| n.stop();
+
+    const cc = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addr };
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "STATUS") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "role=leader") != null;
+        }
+    }.p);
+    {
+        const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
+        defer gpa.free(cmd);
+        const r = try ctlRetry(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    {
+        const r = try ctlRetry(io, addr, "CREATE_VGROUP 1 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const gi = groupInfo(x.io, x.addr, 1) catch return false;
+            return gi.role == .leader;
+        }
+    }.p);
+
+    {
+        const r = try ctlRetry(io, addr, "CREATE STABLE st (cpu, mem) TAGS (host, idc)");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+
+    // 3 个子表：h1/i1（ts 0、100）、h2/i1（ts 0）、h3/i2（ts 0）
+    const rows = [_]struct { tags: []const u8, ts: i64, cpu: i64, mem: i64 }{
+        .{ .tags = "'h1', 'i1'", .ts = 0, .cpu = 1, .mem = 10 },
+        .{ .tags = "'h1', 'i1'", .ts = 100, .cpu = 2, .mem = 20 },
+        .{ .tags = "'h2', 'i1'", .ts = 0, .cpu = 5, .mem = 50 },
+        .{ .tags = "'h3', 'i2'", .ts = 0, .cpu = 7, .mem = 70 },
+    };
+    for (rows) |r0| {
+        var buf: [200]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "INSERT INTO st TAGS ({s}) VALUES ({d}, {d}, {d})", .{ r0.tags, r0.ts, r0.cpu, r0.mem });
+        const r = try ctlRetry(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "SELECT count(*) FROM st") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "rows=1") != null and std.mem.indexOf(u8, r, "\n4") != null;
+        }
+    }.p);
+
+    // --- 多 tag GROUP BY：3 组（h1/i1、h2/i1、h3/i2）---
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*), sum(mem) FROM st GROUP BY host, idc");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,idc,count,sum rows=3"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh1 i1 2 30\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh2 i1 1 50\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh3 i2 1 70") != null);
+    }
+    // 多 tag GROUP BY + WHERE tag（收窄到一个 tag 的两个值 → 2 组）
+    {
+        const r = try ctlRetry(io, addr, "SELECT sum(cpu) FROM st WHERE idc = 'i1' GROUP BY host, idc");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,idc,sum rows=2"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh1 i1 3\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh2 i1 5") != null);
+    }
+    // 多 tag GROUP BY + 时间窗（INTERVAL）：h1/i1 两行分属 2 个桶
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM st WHERE host = 'h1' GROUP BY host, idc INTERVAL(50)");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,idc,start_ts,count rows=2"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh1 i1 0 1\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh1 i1 100 1") != null);
+    }
+    // GROUP BY 写未知 tag → 明确报错
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM st GROUP BY host, nope");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "ERR unknown_tag"));
+    }
+
+    // --- SELECT * FROM <stable>：各子表行合并 + 前置 tag 列，按 ts 升序 ---
+    {
+        const r = try ctlRetry(io, addr, "SELECT * FROM st");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r,
+            "OK cols=host,idc,ts,cpu,mem rows=4\n" ++
+                "h1 i1 0 1 10\n" ++
+                "h2 i1 0 5 50\n" ++
+                "h3 i2 0 7 70\n" ++
+                "h1 i1 100 2 20"));
+    }
+    // LIMIT 跨子表生效（取最前面的 2 行）
+    {
+        const r = try ctlRetry(io, addr, "SELECT * FROM st LIMIT 2");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r,
+            "OK cols=host,idc,ts,cpu,mem rows=2\n" ++
+                "h1 i1 0 1 10\n" ++
+                "h2 i1 0 5 50"));
+    }
+    // tag 过滤 + SELECT *
+    {
+        const r = try ctlRetry(io, addr, "SELECT * FROM st WHERE host = 'h1'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,idc,ts,cpu,mem rows=2\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh1 i1 0 1 10") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh1 i1 100 2 20") != null);
+    }
+    // 时间范围 + SELECT *（只要 ts >= 100 那行）
+    {
+        const r = try ctlRetry(io, addr, "SELECT * FROM st WHERE ts >= 50");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,idc,ts,cpu,mem rows=1\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh1 i1 100 2 20") != null);
+    }
+    // 没命中的 tag → 0 行
+    {
+        const r = try ctlRetry(io, addr, "SELECT * FROM st WHERE host = 'nope'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,idc,ts,cpu,mem rows=0"));
+    }
+    // SELECT * + GROUP BY → 明确报错
+    {
+        const r = try ctlRetry(io, addr, "SELECT * FROM st GROUP BY host");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "ERR 超级表 st 的 SELECT * 不能和 GROUP BY 一起用"));
+    }
+
+    // --- 全 tag 等值过滤：走子表哈希索引 O(1)（结果与线性扫一致）---
+    {
+        const r = try ctlRetry(io, addr, "SELECT sum(cpu), count(*) FROM st WHERE host = 'h1' AND idc = 'i1'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n3 2") != null);
+    }
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM st WHERE host = 'h9' AND idc = 'i1'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=count rows=0"));
+    }
+    {
+        // tag 顺序写反也要命中（按 tag 定义顺序建键）
+        const r = try ctlRetry(io, addr, "SELECT sum(mem) FROM st WHERE idc = 'i2' AND host = 'h3'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n70") != null);
+    }
+    std.debug.print("集成测试：超级表查询补全（多 tag GROUP BY / SELECT * 合并 / 全 tag 过滤 O(1)）全部符合预期\n", .{});
 }
 
 /// 带重试的 ctl（Windows 回环偶发 CONNECTION_ABORTED，测试里容几次重试）

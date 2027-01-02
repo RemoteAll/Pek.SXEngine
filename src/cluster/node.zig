@@ -2446,7 +2446,15 @@ pub const Node = struct {
         }
     }
 
-    /// 第57轮（超级表）：FROM 是超级表 —— 按 tag 过滤子表 → 逐子表聚合 → 合并（可 GROUP BY tag / INTERVAL）
+    /// 第59轮（超级表）：组键里用 0x1f 分隔多个 tag 值，输出时换成空格并在末尾留一个分隔空格
+    fn printStableKey(w: *std.Io.Writer, key: []const u8) !void {
+        for (key) |ch| try w.writeByte(if (ch == 0x1f) ' ' else ch);
+        try w.writeByte(' ');
+    }
+
+    /// 超级表查询：第57轮（tag 过滤 + GROUP BY tag + INTERVAL）
+    /// 第59轮：多 tag GROUP BY（`GROUP BY host, idc`）+ `SELECT * FROM <stable>` 合并输出（前置 tag 列）
+    ///        + tag 全被等值限定时走子表哈希索引 O(1) 定位（否则线性扫 children）
     fn handleSqlSelectStable(
         self: *Node,
         stmt: *const sql_mod.Stmt,
@@ -2457,8 +2465,93 @@ pub const Node = struct {
         aw: *std.Io.Writer.Allocating,
         mark: []const u8,
     ) ![]u8 {
-        if (stmt.has_star)
-            return std.fmt.allocPrint(self.gpa, "ERR 超级表 {s} 不支持 SELECT *（请用聚合 / GROUP BY，或直接查子表）", .{stmt.table});
+        // tag 过滤 → tag 下标（SELECT * 与聚合两条路径共用）
+        var fidx: [engine_mod.max_tags]u8 = .{ 0, 0, 0, 0 };
+        var fcnt: usize = 0;
+        for (stmt.tag_filters) |tf| {
+            const gi = st.tagIndex(tf.name) orelse return std.fmt.allocPrint(
+                self.gpa,
+                "ERR unknown_tag table={s} tag={s}（超级表的 tag 是：{s}）",
+                .{ stmt.table, tf.name, st.tagName(0) },
+            );
+            if (fcnt >= engine_mod.max_tags)
+                return std.fmt.allocPrint(self.gpa, "ERR tag 过滤条件太多（最多 {d} 个）", .{engine_mod.max_tags});
+            fidx[fcnt] = gi;
+            fcnt += 1;
+        }
+
+        // 候选子表下标：第59轮 —— 全部 tag 都被等值限定时走子表哈希索引 O(1)，否则线性扫 children
+        var cand: std.ArrayList(usize) = .empty;
+        defer cand.deinit(self.gpa);
+        {
+            var seen_mask: u8 = 0;
+            var dup = false;
+            for (fidx[0..fcnt]) |gi| {
+                const bit = @as(u8, 1) << @intCast(gi);
+                if (seen_mask & bit != 0) dup = true;
+                seen_mask |= bit;
+            }
+            if (!dup and st.ntags > 0 and fcnt == st.ntags) {
+                var vals: [engine_mod.max_tags][]const u8 = .{ "", "", "", "" };
+                for (fidx[0..fcnt], stmt.tag_filters) |gi, tf| vals[gi] = tf.value;
+                if (st.findChildIndex(vals[0..st.ntags])) |ci| try cand.append(self.gpa, ci);
+            } else {
+                for (st.children.items, 0..) |*c, ci| {
+                    var ok = true;
+                    for (fidx[0..fcnt], stmt.tag_filters) |gi, tf| {
+                        if (!std.mem.eql(u8, c.tagValue(gi), tf.value)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) try cand.append(self.gpa, ci);
+                }
+            }
+        }
+
+        // 第59轮：SELECT * FROM <stable> —— 各子表原始行合并 + 前置 tag 列（按 ts 升序，同 ts 按子表顺序）
+        if (stmt.has_star) {
+            if (stmt.group_bys.len > 0)
+                return std.fmt.allocPrint(self.gpa, "ERR 超级表 {s} 的 SELECT * 不能和 GROUP BY 一起用（请用聚合，或先按 tag 过滤到子表）", .{stmt.table});
+            const lim = stmt.limit orelse 100;
+            const StarRow = struct { ts: i64, ci: usize, v: engine_mod.WideRow };
+            var got: std.ArrayList(StarRow) = .empty;
+            defer got.deinit(self.gpa);
+            var tmp: std.ArrayList(engine_mod.WideRow) = .empty;
+            defer tmp.deinit(self.gpa);
+            for (cand.items) |ci| {
+                const c = &st.children.items[ci];
+                tmp.clearRetainingCapacity();
+                _ = (eng.appendRangeWide(c.table, since, until, lim, &tmp) catch |e| {
+                    return std.fmt.allocPrint(self.gpa, "ERR SQL 查询失败 table={s}（子表 {s}）：{s}", .{ stmt.table, c.table, @errorName(e) });
+                }) orelse continue;
+                for (tmp.items) |r| try got.append(self.gpa, .{ .ts = r.ts, .ci = ci, .v = r });
+            }
+            std.mem.sort(StarRow, got.items, {}, struct {
+                fn lt(_: void, a: StarRow, b: StarRow) bool {
+                    if (a.ts != b.ts) return a.ts < b.ts;
+                    return a.ci < b.ci;
+                }
+            }.lt);
+            const rows = @min(lim, got.items.len);
+            try aw.writer.print("OK cols=", .{});
+            var ti: usize = 0;
+            while (ti < st.ntags) : (ti += 1) try aw.writer.print("{s},", .{st.tagName(ti)});
+            try aw.writer.print("ts", .{});
+            var cj: usize = 0;
+            while (cj < st.ncols) : (cj += 1) try aw.writer.print(",{s}", .{st.colName(cj)});
+            try aw.writer.print(" rows={d}{s}", .{ rows, mark });
+            for (got.items[0..rows]) |r| {
+                const ch = &st.children.items[r.ci];
+                try aw.writer.print("\n", .{});
+                var q: usize = 0;
+                while (q < st.ntags) : (q += 1) try aw.writer.print("{s} ", .{ch.tagValue(q)});
+                try aw.writer.print("{d}", .{r.ts});
+                var k: usize = 0;
+                while (k < st.ncols) : (k += 1) try aw.writer.print(" {d}", .{r.v.vals[k]});
+            }
+            return aw.toOwnedSlice();
+        }
 
         // 列解析（与单表同一套口径）
         var pcol: u8 = 0;
@@ -2491,54 +2584,54 @@ pub const Node = struct {
             }
         }
 
-        // tag 过滤 → tag 下标
-        var fidx: [engine_mod.max_tags]u8 = .{ 0, 0, 0, 0 };
-        var fcnt: usize = 0;
-        for (stmt.tag_filters) |tf| {
-            const gi = st.tagIndex(tf.name) orelse return std.fmt.allocPrint(
-                self.gpa,
-                "ERR unknown_tag table={s} tag={s}（超级表的 tag 是：{s}）",
-                .{ stmt.table, tf.name, st.tagName(0) },
-            );
-            if (fcnt >= engine_mod.max_tags)
-                return std.fmt.allocPrint(self.gpa, "ERR tag 过滤条件太多（最多 {d} 个）", .{engine_mod.max_tags});
-            fidx[fcnt] = gi;
-            fcnt += 1;
-        }
-
-        var gidx: ?u8 = null;
-        if (stmt.group_by) |gb| {
-            gidx = st.tagIndex(gb) orelse return std.fmt.allocPrint(
+        // 第59轮：GROUP BY 多个 tag（最多 max_tags 个）
+        var gidx: [engine_mod.max_tags]u8 = .{ 0, 0, 0, 0 };
+        var ng: usize = 0;
+        for (stmt.group_bys) |gb| {
+            const gi = st.tagIndex(gb) orelse return std.fmt.allocPrint(
                 self.gpa,
                 "ERR unknown_tag table={s} tag={s}（GROUP BY 只支持 tag 列）",
                 .{ stmt.table, gb },
             );
+            if (ng >= engine_mod.max_tags)
+                return std.fmt.allocPrint(self.gpa, "ERR GROUP BY 里的 tag 太多（最多 {d} 个）", .{engine_mod.max_tags});
+            gidx[ng] = gi;
+            ng += 1;
         }
 
         const StGroup = struct {
-            key: []const u8,
+            key: []u8,
             agg: engine_mod.Aggregate = .{},
             buckets: std.ArrayList(engine_mod.Bucket) = .empty,
         };
         var groups: std.ArrayList(StGroup) = .empty;
         defer {
-            for (groups.items) |*grp| grp.buckets.deinit(self.gpa);
+            for (groups.items) |*grp| {
+                self.gpa.free(grp.key);
+                grp.buckets.deinit(self.gpa);
+            }
             groups.deinit(self.gpa);
         }
         var tmp_b: std.ArrayList(engine_mod.Bucket) = .empty;
         defer tmp_b.deinit(self.gpa);
 
-        // ★ 必须按引用遍历：按值拷贝时 `c.tagValue()` 是指向栈上拷贝的切片，会全部别名到同一地址
-        for (st.children.items) |*c| {
-            var ok = true;
-            for (fidx[0..fcnt], stmt.tag_filters) |gi, tf| {
-                if (!std.mem.eql(u8, c.tagValue(gi), tf.value)) {
-                    ok = false;
-                    break;
+        // ★ 取指针而不是按值拷贝：按值拷贝时 `c.tagValue()` 返回指向栈上拷贝的切片，会全部别名到同一地址
+        for (cand.items) |ci| {
+            const c = &st.children.items[ci];
+            // 第59轮：组键 = GROUP BY 各 tag 值用 0x1f 连接（单个 tag 时就是 tag 值本身）
+            var kbuf: [engine_mod.max_tags * (engine_mod.max_tag_len + 1)]u8 = undefined;
+            var klen: usize = 0;
+            var q: usize = 0;
+            while (q < ng) : (q += 1) {
+                if (q > 0) {
+                    kbuf[klen] = 0x1f;
+                    klen += 1;
                 }
+                const tv = c.tagValue(gidx[q]);
+                @memcpy(kbuf[klen .. klen + tv.len], tv);
+                klen += tv.len;
             }
-            if (!ok) continue;
-            const key: []const u8 = if (gidx) |g2| c.tagValue(g2) else "";
+            const key: []const u8 = kbuf[0..klen];
             var g: ?*StGroup = null;
             for (groups.items) |*it2| {
                 if (std.mem.eql(u8, it2.key, key)) {
@@ -2547,7 +2640,11 @@ pub const Node = struct {
                 }
             }
             if (g == null) {
-                try groups.append(self.gpa, .{ .key = key });
+                const owned = self.gpa.dupe(u8, key) catch |e| return e;
+                groups.append(self.gpa, .{ .key = owned }) catch |e| {
+                    self.gpa.free(owned);
+                    return e;
+                };
                 g = &groups.items[groups.items.len - 1];
             }
             if (stmt.interval_ms) |w| {
@@ -2562,16 +2659,7 @@ pub const Node = struct {
             }
         }
 
-        const has_group = gidx != null;
-        const proj_names = struct {
-            fn print(w: *std.Io.Writer, projs: []const sql_mod.Proj) !void {
-                for (projs, 0..) |pj, i| {
-                    if (i > 0) try w.print(",", .{});
-                    try w.print("{s}", .{sqlProjName(pj)});
-                }
-            }
-        };
-        _ = proj_names;
+        const has_group = ng > 0;
 
         if (stmt.interval_ms != null) {
             for (groups.items) |*grp| sortMergeBuckets(&grp.buckets);
@@ -2580,7 +2668,9 @@ pub const Node = struct {
             const lim = stmt.limit orelse total;
             const rows = @min(lim, total);
             try aw.writer.print("OK cols=", .{});
-            if (has_group) try aw.writer.print("{s},", .{stmt.group_by.?});
+            if (has_group) {
+                for (stmt.group_bys) |gb| try aw.writer.print("{s},", .{gb});
+            }
             try aw.writer.print("start_ts", .{});
             for (stmt.projs) |pj| try aw.writer.print(",{s}", .{sqlProjName(pj)});
             try aw.writer.print(" rows={d}{s}", .{ rows, mark });
@@ -2589,7 +2679,7 @@ pub const Node = struct {
                 for (grp.buckets.items) |bk| {
                     if (out_rows >= rows) break :outer;
                     try aw.writer.print("\n", .{});
-                    if (has_group) try aw.writer.print("{s} ", .{grp.key});
+                    if (has_group) try printStableKey(&aw.writer, grp.key);
                     try aw.writer.print("{d}", .{bk.start_ts});
                     for (stmt.projs) |pj| try aw.writer.print(" {d}", .{sqlAggValue(bk.agg, pj)});
                     out_rows += 1;
@@ -2601,7 +2691,9 @@ pub const Node = struct {
         const lim = stmt.limit orelse groups.items.len;
         const rows = @min(lim, groups.items.len);
         try aw.writer.print("OK cols=", .{});
-        if (has_group) try aw.writer.print("{s},", .{stmt.group_by.?});
+        if (has_group) {
+            for (stmt.group_bys) |gb| try aw.writer.print("{s},", .{gb});
+        }
         for (stmt.projs, 0..) |pj, i| {
             if (i > 0) try aw.writer.print(",", .{});
             try aw.writer.print("{s}", .{sqlProjName(pj)});
@@ -2609,7 +2701,7 @@ pub const Node = struct {
         try aw.writer.print(" rows={d}{s}", .{ rows, mark });
         for (groups.items[0..rows]) |grp| {
             try aw.writer.print("\n", .{});
-            if (has_group) try aw.writer.print("{s} ", .{grp.key});
+            if (has_group) try printStableKey(&aw.writer, grp.key);
             for (stmt.projs, 0..) |pj, i| {
                 if (i > 0) try aw.writer.print(" ", .{});
                 try aw.writer.print("{d}", .{sqlAggValue(grp.agg, pj)});
