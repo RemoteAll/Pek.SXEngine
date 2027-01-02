@@ -1285,6 +1285,18 @@ pub const Bucket = struct {
 /// 每个 frame 就是一条批量写入命令（op2/op3/op4），回放走同一套 decodeBatchFrame。
 pub const segment_magic = "SXSST001";
 
+/// 第58轮（列式 SST）：段文件 v2 —— **按列存 + 逐列选编码**，查询只解需要的列。
+/// 布局：`[8B "SXSST002"][u8 ncols][u8 rsv][u16 rsv][u32 nframes][u32 rsv]` +
+///       目录（每帧 固定 `12 + (1+ncols)*12` 字节：`i64 min_ts`、`u32 count`、(u64 off, u32 len) × (ts + 各列)）
+///       + 数据（每个 blob = `[u8 codec][payload]`）。
+pub const segment_magic_v2 = "SXSST002";
+/// 列式 blob 编码（时间列与值列各用前 3 个档位）
+pub const cenc_raw: u8 = 0; // ts: i64×n；值列: f64 位串×n
+pub const cenc_ts_delta: u8 = 1; // ts: 首值 i64 + 一阶差 zigzag varint
+pub const cenc_ts_dod: u8 = 2; // ts: 首值 i64 + 首差 + 二阶差 zigzag varint
+pub const cenc_xor: u8 = 1; // 值列: 与前值按位异或后 varint
+pub const cenc_int_delta: u8 = 2; // 值列: 精确整数差 zigzag varint
+
 /// 一个已落盘、已从内存移除的段：只存元数据，点数据在 `path` 里
 pub const Segment = struct {
     path: []u8, // owned
@@ -1330,12 +1342,387 @@ pub const Frame = struct {
     ncols: u8 = 1,
     ts: []const i64 = &.{},
     vals: [max_cols][]const f64 = .{ &.{}, &.{}, &.{}, &.{} },
+    /// 第58轮（列式 SST）：哪些列真的解出来了（bit0 = ts，bit(c+1) = 第 c 列）。
+    /// 没解的列读 `value()` 就是程序错（assert 拦住，不给静默 0）。
+    want: u16 = 0xffff,
 
     pub inline fn value(self: *const Frame, col: u8, i: usize) f64 {
         if (col >= self.ncols) return 0;
+        std.debug.assert((self.want & (@as(u16, 1) << @intCast(col + 1))) != 0);
         const v = self.vals[col];
         if (i >= v.len) return 0;
         return v[i];
+    }
+};
+
+// ------------------------- 第58轮：列式段（SST v2）编解码 -------------------------
+
+fn appendVarint(list: *std.ArrayList(u8), gpa: std.mem.Allocator, value: u64) !void {
+    var x = value;
+    while (true) {
+        const b: u8 = @intCast(x & 0x7f);
+        x >>= 7;
+        if (x == 0) {
+            try list.append(gpa, b);
+            return;
+        }
+        try list.append(gpa, b | 0x80);
+    }
+}
+
+/// 第58轮：时间列 blob 编码 —— raw / 一阶差 / 二阶差里选最小的（`[codec][payload]`）
+fn encodeTsBlob(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ts: []const i64) !void {
+    out.clearRetainingCapacity();
+    if (ts.len == 0) {
+        try out.append(gpa, cenc_raw);
+        return;
+    }
+    var best: std.ArrayList(u8) = .empty;
+    defer best.deinit(gpa);
+    var cur: std.ArrayList(u8) = .empty;
+    defer cur.deinit(gpa);
+    var best_codec: u8 = cenc_raw;
+    // 1) raw
+    try best.ensureTotalCapacity(gpa, ts.len * 8);
+    for (ts) |t| {
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(i64, &b8, t, .little);
+        try best.appendSlice(gpa, &b8);
+    }
+    // 2) 一阶差
+    {
+        cur.clearRetainingCapacity();
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(i64, &b8, ts[0], .little);
+        try cur.appendSlice(gpa, &b8);
+        var prev = ts[0];
+        var i: usize = 1;
+        while (i < ts.len) : (i += 1) {
+            try appendVarint(&cur, gpa, zigzagEncode(ts[i] -% prev));
+            prev = ts[i];
+        }
+        if (cur.items.len < best.items.len) {
+            std.mem.swap(std.ArrayList(u8), &best, &cur);
+            best_codec = cenc_ts_delta;
+        }
+    }
+    // 3) 二阶差
+    if (ts.len >= 2) {
+        cur.clearRetainingCapacity();
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(i64, &b8, ts[0], .little);
+        try cur.appendSlice(gpa, &b8);
+        var prev_d = ts[1] -% ts[0];
+        try appendVarint(&cur, gpa, zigzagEncode(prev_d));
+        var i: usize = 2;
+        while (i < ts.len) : (i += 1) {
+            const d = ts[i] -% ts[i - 1];
+            try appendVarint(&cur, gpa, zigzagEncode(d -% prev_d));
+            prev_d = d;
+        }
+        if (cur.items.len < best.items.len) {
+            std.mem.swap(std.ArrayList(u8), &best, &cur);
+            best_codec = cenc_ts_dod;
+        }
+    }
+    try out.append(gpa, best_codec);
+    try out.appendSlice(gpa, best.items);
+}
+
+fn decodeTsBlob(data: []const u8, count: usize, out: []i64) !void {
+    if (data.len < 1 or count > out.len) return error.BadSegment;
+    const codec = data[0];
+    const payload = data[1..];
+    switch (codec) {
+        cenc_raw => {
+            if (payload.len != count * 8) return error.BadSegment;
+            var i: usize = 0;
+            while (i < count) : (i += 1) out[i] = std.mem.readInt(i64, payload[i * 8 ..][0..8], .little);
+        },
+        cenc_ts_delta, cenc_ts_dod => {
+            if (count == 0) return;
+            if (payload.len < 8) return error.BadSegment;
+            var acc = std.mem.readInt(i64, payload[0..8], .little);
+            out[0] = acc;
+            var pos: usize = 8;
+            if (count >= 2) {
+                var d = zigzagDecode(try readVarint(payload, &pos));
+                acc = std.math.add(i64, acc, d) catch return error.BadSegment;
+                out[1] = acc;
+                var i: usize = 2;
+                while (i < count) : (i += 1) {
+                    if (codec == cenc_ts_dod) {
+                        const d2 = zigzagDecode(try readVarint(payload, &pos));
+                        d = std.math.add(i64, d, d2) catch return error.BadSegment;
+                    } else {
+                        d = zigzagDecode(try readVarint(payload, &pos));
+                    }
+                    acc = std.math.add(i64, acc, d) catch return error.BadSegment;
+                    out[i] = acc;
+                }
+            }
+            if (pos != payload.len) return error.BadSegment;
+        },
+        else => return error.BadSegment,
+    }
+}
+
+/// 第58轮：值列 blob 编码 —— raw / 整数差 / XOR varint 里选最小的（`[codec][payload]`）
+fn encodeValBlob(gpa: std.mem.Allocator, out: *std.ArrayList(u8), v: []const f64) !void {
+    out.clearRetainingCapacity();
+    if (v.len == 0) {
+        try out.append(gpa, cenc_raw);
+        return;
+    }
+    var best: std.ArrayList(u8) = .empty;
+    defer best.deinit(gpa);
+    var cur: std.ArrayList(u8) = .empty;
+    defer cur.deinit(gpa);
+    var best_codec: u8 = cenc_raw;
+    // 1) raw
+    try best.ensureTotalCapacity(gpa, v.len * 8);
+    for (v) |x| {
+        var b8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &b8, @bitCast(x), .little);
+        try best.appendSlice(gpa, &b8);
+    }
+    // 2) 整数差（全都能无损还原成 i64 才用）
+    {
+        cur.clearRetainingCapacity();
+        var ok = true;
+        var prev: i64 = 0;
+        for (v) |x| {
+            const iv = f64ExactInt(x) orelse {
+                ok = false;
+                break;
+            };
+            const d = std.math.sub(i64, iv, prev) catch {
+                ok = false;
+                break;
+            };
+            try appendVarint(&cur, gpa, zigzagEncode(d));
+            prev = iv;
+        }
+        if (ok and cur.items.len < best.items.len) {
+            std.mem.swap(std.ArrayList(u8), &best, &cur);
+            best_codec = cenc_int_delta;
+        }
+    }
+    // 3) XOR varint
+    {
+        cur.clearRetainingCapacity();
+        var ok = true;
+        var prev_bits: u64 = 0;
+        for (v) |x| {
+            if (!std.math.isFinite(x)) {
+                ok = false;
+                break;
+            }
+            const bits: u64 = @bitCast(x);
+            const xr = bits ^ prev_bits;
+            prev_bits = bits;
+            if (xr == 0) {
+                try cur.append(gpa, 0); // 与上一个值按位相同 → 1 字节
+                continue;
+            }
+            // Gorilla 风格：只写有意义的那段（去掉前导零与尾随零）
+            const lead: u8 = @intCast(@clz(xr));
+            const trail: u8 = @intCast(@ctz(xr));
+            const len: u8 = 64 - lead - trail; // 1..64
+            try cur.append(gpa, 0x80 | lead);
+            try cur.append(gpa, len - 1);
+            try appendVarint(&cur, gpa, xr >> @intCast(trail));
+        }
+        if (ok and cur.items.len < best.items.len) {
+            std.mem.swap(std.ArrayList(u8), &best, &cur);
+            best_codec = cenc_xor;
+        }
+    }
+    try out.append(gpa, best_codec);
+    try out.appendSlice(gpa, best.items);
+}
+
+fn decodeValBlob(data: []const u8, count: usize, out: []f64) !void {
+    if (data.len < 1 or count > out.len) return error.BadSegment;
+    const codec = data[0];
+    const payload = data[1..];
+    switch (codec) {
+        cenc_raw => {
+            if (payload.len != count * 8) return error.BadSegment;
+            var i: usize = 0;
+            while (i < count) : (i += 1) out[i] = @bitCast(std.mem.readInt(u64, payload[i * 8 ..][0..8], .little));
+        },
+        cenc_int_delta => {
+            var acc: i64 = 0;
+            var pos: usize = 0;
+            var i: usize = 0;
+            while (i < count) : (i += 1) {
+                acc = std.math.add(i64, acc, zigzagDecode(try readVarint(payload, &pos))) catch return error.BadSegment;
+                out[i] = @floatFromInt(acc);
+            }
+            if (pos != payload.len) return error.BadSegment;
+        },
+        cenc_xor => {
+            var prev: u64 = 0;
+            var pos: usize = 0;
+            var i: usize = 0;
+            while (i < count) : (i += 1) {
+                if (pos >= payload.len) return error.BadSegment;
+                const h = payload[pos];
+                pos += 1;
+                if (h == 0) { // 与上一个值相同
+                    out[i] = @bitCast(prev);
+                    continue;
+                }
+                if (h & 0x80 == 0) return error.BadSegment;
+                const lead: u16 = h & 0x3f;
+                if (pos >= payload.len) return error.BadSegment;
+                const len_m1 = payload[pos];
+                pos += 1;
+                if (len_m1 > 63) return error.BadSegment;
+                const len: u16 = @as(u16, len_m1) + 1;
+                if (lead + len > 64) return error.BadSegment;
+                const trail: u6 = @intCast(64 - lead - len);
+                const meaningful = try readVarint(payload, &pos);
+                if (len < 64 and meaningful >= (@as(u64, 1) << @intCast(len))) return error.BadSegment;
+                const bits = prev ^ (meaningful << trail);
+                prev = bits;
+                out[i] = @bitCast(bits);
+            }
+            if (pos != payload.len) return error.BadSegment;
+        },
+        else => return error.BadSegment,
+    }
+}
+
+/// 第58轮（列式 SST）：按列读 v2 段文件 —— 只读 `want` 里要的列（bit0 = ts，bit(c+1) = 第 c 列）。
+/// 目录整块读进内存（每帧 36~60 字节）；数据按 blob 偏移定位读（`readPositionalAll`，不依赖 seek）。
+const ColumnSegmentReader = struct {
+    eng: *const Engine,
+    io: std.Io,
+    file: std.Io.File,
+    path: []const u8,
+    ncols: u8 = 1,
+    nframes: u32 = 0,
+    frame_idx: u32 = 0,
+    want: u16 = 0xffff,
+    entry_size: usize = 0,
+    dir: std.ArrayList(u8) = .empty,
+    blob: std.ArrayList(u8) = .empty,
+    ts: std.ArrayList(i64) = .empty,
+    vals: [max_cols]std.ArrayList(f64) = .{ .empty, .empty, .empty, .empty },
+    broken: bool = false,
+
+    fn deinit(self: *ColumnSegmentReader) void {
+        self.file.close(self.io);
+        self.dir.deinit(self.eng.gpa);
+        self.blob.deinit(self.eng.gpa);
+        self.ts.deinit(self.eng.gpa);
+        for (&self.vals) |*v| v.deinit(self.eng.gpa);
+    }
+
+    fn intact(self: *const ColumnSegmentReader) bool {
+        return !self.broken and self.frame_idx >= self.nframes;
+    }
+
+    fn sliceVals(self: *const ColumnSegmentReader) [max_cols][]const f64 {
+        return .{ self.vals[0].items, self.vals[1].items, self.vals[2].items, self.vals[3].items };
+    }
+
+    fn next(self: *ColumnSegmentReader) ?Frame {
+        if (self.broken or self.frame_idx >= self.nframes) return null;
+        const fi = self.frame_idx;
+        self.frame_idx += 1;
+        const eoff: usize = @as(usize, fi) * self.entry_size;
+        if (eoff + self.entry_size > self.dir.items.len) {
+            log.warn("SST v2 目录截断：{s}（第 {d} 帧越界）", .{ self.path, fi });
+            self.broken = true;
+            return null;
+        }
+        const count = std.mem.readInt(u32, self.dir.items[eoff + 8 ..][0..4], .little);
+        if (count > max_batch_rows) {
+            log.warn("SST v2 帧行数非法：{s}（第 {d} 帧 count={d}）", .{ self.path, fi, count });
+            self.broken = true;
+            return null;
+        }
+        self.ts.clearRetainingCapacity();
+        for (&self.vals) |*v| v.clearRetainingCapacity();
+        const slots: usize = 1 + @as(usize, self.ncols);
+        var slot: usize = 0;
+        while (slot < slots) : (slot += 1) {
+            const so = eoff + 12 + slot * 12;
+            const off = std.mem.readInt(u64, self.dir.items[so..][0..8], .little);
+            const len = std.mem.readInt(u32, self.dir.items[so + 8 ..][0..4], .little);
+            const need_bit: u16 = @as(u16, 1) << @intCast(slot);
+            if ((self.want & need_bit) == 0) continue;
+            self.blob.resize(self.eng.gpa, len) catch |e| {
+                log.err("SST v2 读取失败：{s} 第 {d} 帧 blob 分配 {d} 字节出错：{s}", .{ self.path, fi, len, @errorName(e) });
+                self.broken = true;
+                return null;
+            };
+            const got = self.file.readPositionalAll(self.io, self.blob.items, off) catch |e| {
+                log.warn("SST v2 读取失败：{s} 第 {d} 帧偏移 {d} 读 {d} 字节出错：{s}", .{ self.path, fi, off, len, @errorName(e) });
+                self.broken = true;
+                return null;
+            };
+            if (got != len) {
+                log.warn("SST v2 段截断：{s}（第 {d} 帧要 {d} 字节只读到 {d}）", .{ self.path, fi, len, got });
+                self.broken = true;
+                return null;
+            }
+            if (slot == 0) {
+                self.ts.resize(self.eng.gpa, count) catch |e| {
+                    log.err("SST v2 读取失败：{s} 第 {d} 帧 ts 缓冲出错：{s}", .{ self.path, fi, @errorName(e) });
+                    self.broken = true;
+                    return null;
+                };
+                decodeTsBlob(self.blob.items, count, self.ts.items) catch |e| {
+                    log.warn("SST v2 ts 解码失败：{s} 第 {d} 帧：{s}", .{ self.path, fi, @errorName(e) });
+                    self.broken = true;
+                    return null;
+                };
+            } else {
+                const c: usize = slot - 1;
+                self.vals[c].resize(self.eng.gpa, count) catch |e| {
+                    log.err("SST v2 读取失败：{s} 第 {d} 帧列 {d} 缓冲出错：{s}", .{ self.path, fi, c, @errorName(e) });
+                    self.broken = true;
+                    return null;
+                };
+                decodeValBlob(self.blob.items, count, self.vals[c].items) catch |e| {
+                    log.warn("SST v2 列 {d} 解码失败：{s} 第 {d} 帧：{s}", .{ c, self.path, fi, @errorName(e) });
+                    self.broken = true;
+                    return null;
+                };
+            }
+        }
+        return .{ .len = count, .ncols = self.ncols, .ts = self.ts.items, .vals = self.sliceVals(), .want = self.want };
+    }
+};
+
+/// 段读取器：v1（老的逐帧格式）与 v2（列式）统一接口
+const SegReader = union(enum) {
+    v1: SegmentReader,
+    v2: ColumnSegmentReader,
+
+    fn deinit(self: *SegReader) void {
+        switch (self.*) {
+            .v1 => |*r| r.deinit(),
+            .v2 => |*r| r.deinit(),
+        }
+    }
+
+    fn intact(self: *const SegReader) bool {
+        return switch (self.*) {
+            .v1 => |*r| r.intact(),
+            .v2 => |*r| r.intact(),
+        };
+    }
+
+    fn next(self: *SegReader) ?Frame {
+        return switch (self.*) {
+            .v1 => |*r| r.next(),
+            .v2 => |*r| r.next(),
+        };
     }
 };
 
@@ -1798,7 +2185,7 @@ pub const Engine = struct {
                 if (sg.min_ts < cutoff) {
                     keep_pts.clearRetainingCapacity();
                     for (&keep_cols) |*kc| kc.clearRetainingCapacity();
-                    var rd = self.segmentReader(&sg) orelse {
+                    var rd = self.segmentReader(&sg, 0xffff) orelse {
                         // 打开失败（已 warn）：保留段元数据（数据不丢）
                         t.segments.items[keep] = sg;
                         keep += 1;
@@ -1873,74 +2260,86 @@ pub const Engine = struct {
 
     /// 第50轮：把表内最前面的 `nblocks` 个整块编码成一个段（**不动内存**）。并发的写入由 `gen` 守住。
     fn encodeSegmentBlocks(self: *Engine, table: []const u8, t: *Table, nblocks: usize) !PreparedSegment {
+        _ = table;
         var prep: PreparedSegment = .{ .gen = t.gen };
         errdefer prep.deinit(self.gpa);
         if (nblocks == 0) return prep;
-        try prep.buf.appendSlice(self.gpa, segment_magic);
-        var b4: [4]u8 = undefined;
-        std.mem.writeInt(u32, &b4, 0, .little); // 帧数占位（最后写回实际编码块数）
-        try prep.buf.appendSlice(self.gpa, &b4);
+        // 第58轮（列式 SST）：第一遍数非空块（写头里的 nframes / 目录长度要用）
+        var nframes: usize = 0;
+        {
+            var it0 = t.iterFrom(0);
+            var got0: usize = 0;
+            while (got0 < nblocks) : (got0 += 1) {
+                const b = it0.next() orelse break;
+                if (b.len == 0) continue;
+                nframes += 1;
+            }
+        }
+        if (nframes == 0) return prep;
+        const ncols: usize = t.ncols;
+        const slots: usize = 1 + ncols;
+        const entry_size: usize = 12 + slots * 12;
+        const hdr_size: usize = 20;
+        const data_start: usize = hdr_size + nframes * entry_size;
+        try prep.buf.resize(self.gpa, data_start);
+        @memset(prep.buf.items, 0);
+        @memcpy(prep.buf.items[0..8], segment_magic_v2);
+        prep.buf.items[8] = @intCast(ncols);
+        std.mem.writeInt(u32, prep.buf.items[12..16], @intCast(nframes), .little);
+
         var min_ts: i64 = std.math.maxInt(i64);
         var max_ts: i64 = std.math.minInt(i64);
         var points: usize = 0;
-        var got: usize = 0;
-        var frame: std.ArrayList(u8) = .empty;
-        defer frame.deinit(self.gpa);
-        var compacted: std.ArrayList(u8) = .empty;
-        defer compacted.deinit(self.gpa);
-        // 第56轮（多列）：宽表段的列缓冲（只有 ncols > 1 才会用到）
-        var wcols: [max_cols]std.ArrayList(f64) = .{ .empty, .empty, .empty, .empty };
-        defer for (&wcols) |*wc| wc.deinit(self.gpa);
+        var frame_i: usize = 0;
+        var ts_buf: std.ArrayList(i64) = .empty;
+        defer ts_buf.deinit(self.gpa);
+        var col_buf: std.ArrayList(f64) = .empty;
+        defer col_buf.deinit(self.gpa);
+        var blob: std.ArrayList(u8) = .empty;
+        defer blob.deinit(self.gpa);
         var it = t.iterFrom(0);
-        while (got < nblocks) {
+        var got: usize = 0;
+        while (got < nblocks) : (got += 1) {
             const b = it.next() orelse break;
             if (b.len == 0) continue;
-            frame.clearRetainingCapacity();
-            var use_compact = false;
-            if (t.ncols > 1) {
-                // 列主序宽帧：列 0 直接用块内的 ts+value，列 1..n 从 extra 抬出来
-                var c: usize = 0;
-                while (c < t.ncols) : (c += 1) {
-                    wcols[c].clearRetainingCapacity();
-                    try wcols[c].ensureTotalCapacity(self.gpa, b.len);
+            ts_buf.clearRetainingCapacity();
+            try ts_buf.ensureTotalCapacity(self.gpa, b.len);
+            for (b.pts[0..b.len]) |p| ts_buf.appendAssumeCapacity(p.ts);
+            const eoff = hdr_size + frame_i * entry_size;
+            std.mem.writeInt(i64, prep.buf.items[eoff..][0..8], b.firstTs(), .little);
+            std.mem.writeInt(u32, prep.buf.items[eoff + 8 ..][0..4], @intCast(b.len), .little);
+            var slot: usize = 0;
+            while (slot < slots) : (slot += 1) {
+                blob.clearRetainingCapacity();
+                if (slot == 0) {
+                    try encodeTsBlob(self.gpa, &blob, ts_buf.items);
+                } else {
+                    const c: usize = slot - 1;
+                    col_buf.clearRetainingCapacity();
+                    try col_buf.ensureTotalCapacity(self.gpa, b.len);
+                    var k: usize = 0;
+                    while (k < b.len) : (k += 1) col_buf.appendAssumeCapacity(b.valAt(@intCast(c), k));
+                    try encodeValBlob(self.gpa, &blob, col_buf.items);
                 }
-                var k: usize = 0;
-                while (k < b.len) : (k += 1) {
-                    wcols[0].appendAssumeCapacity(b.pts[k].value);
-                    var c2: usize = 1;
-                    while (c2 < t.ncols) : (c2 += 1) wcols[c2].appendAssumeCapacity(b.valAt(@intCast(c2), k));
-                }
-                var ex: [max_cols - 1][]const f64 = .{ &.{}, &.{}, &.{} };
-                var ci: usize = 1;
-                while (ci < t.ncols) : (ci += 1) ex[ci - 1] = wcols[ci].items;
-                const ex_slice: []const []const f64 = ex[0 .. t.ncols - 1];
-                try encodeInsertWide(self.gpa, &frame, table, b.slice(), ex_slice);
-            } else {
-                try encodeInsertBatch(self.gpa, &frame, table, b.slice());
-                use_compact = compactBatchCommand(self.gpa, &compacted, frame.items) catch |e| blk: {
-                    log.warn("SST 落盘：表 {s} 压缩帧失败（{s}），按原帧写", .{ table, @errorName(e) });
-                    break :blk false;
-                };
+                const off: u64 = prep.buf.items.len;
+                const so = eoff + 12 + slot * 12;
+                std.mem.writeInt(u64, prep.buf.items[so..][0..8], off, .little);
+                std.mem.writeInt(u32, prep.buf.items[so + 8 ..][0..4], @intCast(blob.items.len), .little);
+                try prep.buf.appendSlice(self.gpa, blob.items);
             }
-            const body = if (use_compact) compacted.items else frame.items;
-            std.mem.writeInt(u32, &b4, @intCast(body.len), .little);
-            try prep.buf.appendSlice(self.gpa, &b4);
-            try prep.buf.appendSlice(self.gpa, body);
             if (b.firstTs() < min_ts) min_ts = b.firstTs();
             if (b.lastTs() > max_ts) max_ts = b.lastTs();
             points += b.len;
-            got += 1;
+            frame_i += 1;
         }
-        if (got == 0) {
+        if (frame_i == 0) {
             prep.buf.clearRetainingCapacity();
             return prep;
         }
-        std.mem.writeInt(u32, &b4, @intCast(got), .little);
-        @memcpy(prep.buf.items[8..12], &b4);
         prep.min_ts = min_ts;
         prep.max_ts = max_ts;
         prep.points = points;
-        prep.blocks = got;
+        prep.blocks = frame_i;
         return prep;
     }
 
@@ -2041,7 +2440,7 @@ pub const Engine = struct {
     }
 
     /// 第50轮（段查询流式化）：打开一个段的流式读取器（失败只 warn 并返回 null —— 跳过该段）。
-    fn segmentReader(self: *const Engine, seg: *const Segment) ?SegmentReader {
+    fn segmentReader(self: *const Engine, seg: *const Segment, want: u16) ?SegReader {
         const io = self.io orelse {
             log.warn("SST 读取：引擎 IO 未初始化（段 {s}，{d} 点）—— 跳过该段", .{ seg.path, seg.points });
             return null;
@@ -2050,20 +2449,57 @@ pub const Engine = struct {
             log.warn("SST 读取失败：打开段 {s}（{d} 点，{d}..{d}）：{s}", .{ seg.path, seg.points, seg.min_ts, seg.max_ts, @errorName(e) });
             return null;
         };
-        var rd = SegmentReader{ .eng = self, .io = io, .file = file, .path = seg.path };
-        var hdr: [12]u8 = undefined;
+        var hdr: [20]u8 = undefined;
         if (readFileExact(io, file, &hdr, seg.path, "段头") != hdr.len) {
             log.warn("SST 段截断：{s}（头 {d} 字节没读满，{d} 点）", .{ seg.path, hdr.len, seg.points });
-            rd.deinit();
+            file.close(io);
             return null;
+        }
+        if (std.mem.eql(u8, hdr[0..8], segment_magic_v2)) {
+            // 第58轮（列式 SST）：按列区域 + 逐列编码
+            const ncols = hdr[8];
+            if (ncols == 0 or ncols > max_cols) {
+                log.warn("SST v2 段格式非法：{s}（ncols={d}，{d} 点）", .{ seg.path, ncols, seg.points });
+                file.close(io);
+                return null;
+            }
+            const nframes = std.mem.readInt(u32, hdr[12..16], .little);
+            var rd = ColumnSegmentReader{
+                .eng = self,
+                .io = io,
+                .file = file,
+                .path = seg.path,
+                .ncols = ncols,
+                .nframes = nframes,
+                .want = want,
+                .entry_size = 12 + (1 + @as(usize, ncols)) * 12,
+            };
+            const dir_len: usize = @as(usize, nframes) * rd.entry_size;
+            if (dir_len > (1 << 28)) {
+                log.warn("SST v2 目录过大：{s}（nframes={d}，{d} 字节）—— 拒绝读取", .{ seg.path, nframes, dir_len });
+                rd.deinit();
+                return null;
+            }
+            rd.dir.resize(self.gpa, dir_len) catch |e| {
+                log.err("SST v2 读取失败：{s} 目录分配 {d} 字节出错：{s}", .{ seg.path, dir_len, @errorName(e) });
+                rd.deinit();
+                return null;
+            };
+            if (dir_len > 0 and readFileExact(io, file, rd.dir.items, seg.path, "段目录") != dir_len) {
+                log.warn("SST v2 段截断：{s}（目录 {d} 字节没读满，{d} 点）", .{ seg.path, dir_len, seg.points });
+                rd.deinit();
+                return null;
+            }
+            return .{ .v2 = rd };
         }
         if (!std.mem.eql(u8, hdr[0..8], segment_magic)) {
             log.warn("SST 段格式非法：{s}（魔数不匹配，{d} 点）", .{ seg.path, seg.points });
-            rd.deinit();
+            file.close(io);
             return null;
         }
+        var rd = SegmentReader{ .eng = self, .io = io, .file = file, .path = seg.path };
         rd.frames_left = std.mem.readInt(u32, hdr[8..12], .little);
-        return rd;
+        return .{ .v1 = rd };
     }
 
     /// 第45轮：删整张表（表不存在返回 false）
@@ -2647,7 +3083,7 @@ pub const Engine = struct {
         if (t.segments.items.len > 0) {
             for (t.segments.items) |*sg| {
                 if (sg.max_ts < since or sg.min_ts > until) continue;
-                var rd = self.segmentReader(sg) orelse continue;
+                var rd = self.segmentReader(sg, @as(u16, 1) | (@as(u16, 1) << @intCast(col + 1))) orelse continue;
                 defer rd.deinit();
                 while (rd.next()) |fr| {
                     for (0..fr.len) |i| {
@@ -2742,7 +3178,7 @@ pub const Engine = struct {
             var merged = false;
             for (t.segments.items) |*sg| {
                 if (sg.max_ts < since or sg.min_ts > until) continue;
-                var rd = self.segmentReader(sg) orelse continue;
+                var rd = self.segmentReader(sg, @as(u16, 1) | (@as(u16, 1) << @intCast(col + 1))) orelse continue;
                 defer rd.deinit();
                 while (rd.next()) |fr| {
                     for (0..fr.len) |i| {
@@ -2836,7 +3272,7 @@ pub const Engine = struct {
         // 段：逐段归桶（段内点已有序）—— 第50轮流式读
         if (t.segments.items.len > 0) {
             for (t.segments.items) |*sg| {
-                var rd = self.segmentReader(sg) orelse continue;
+                var rd = self.segmentReader(sg, 1) orelse continue;
                 defer rd.deinit();
                 while (rd.next()) |fr| {
                     for (0..fr.len) |i| {
@@ -3059,7 +3495,7 @@ pub const Engine = struct {
             seg_loop: for (t.segments.items) |*sg| {
                 if (added >= limit) break;
                 if (sg.max_ts < since or sg.min_ts > until) continue;
-                var rd = self.segmentReader(sg) orelse continue;
+                var rd = self.segmentReader(sg, 1 | 2) orelse continue;
                 defer rd.deinit();
                 while (rd.next()) |fr| {
                     for (0..fr.len) |i| {
@@ -3109,7 +3545,7 @@ pub const Engine = struct {
             seg_loop: for (t.segments.items) |*sg| {
                 if (added >= limit) break;
                 if (sg.max_ts < since or sg.min_ts > until) continue;
-                var rd = self.segmentReader(sg) orelse continue;
+                var rd = self.segmentReader(sg, @as(u16, 1) | (@as(u16, 1) << @intCast(col + 1))) orelse continue;
                 defer rd.deinit();
                 while (rd.next()) |fr| {
                     for (0..fr.len) |i| {
@@ -3158,7 +3594,7 @@ pub const Engine = struct {
             seg_loop: for (t.segments.items) |*sg| {
                 if (added >= limit) break;
                 if (sg.max_ts < since or sg.min_ts > until) continue;
-                var rd = self.segmentReader(sg) orelse continue;
+                var rd = self.segmentReader(sg, 0xffff) orelse continue;
                 defer rd.deinit();
                 while (rd.next()) |fr| {
                     for (0..fr.len) |i| {
@@ -4651,4 +5087,143 @@ test "第57轮 超级表：建 super table + 按 tag 写子表 + 子表各自聚
     try std.testing.expect(eng2.dropTable("st"));
     try std.testing.expect(eng2.getStable("st") == null);
     try std.testing.expect(eng2.tableCount() == 0);
+}
+
+test "第58轮 列式 SST：段文件按列存 + 逐列压缩 + 只读所需列 + 与内存对拍" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sx-sst-col";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+
+    try eng.createTable("col_t", &.{ "cpu", "mem", "disk" });
+    const n: usize = 2000;
+    const pts = try gpa.alloc(Point, n);
+    defer gpa.free(pts);
+    const mem = try gpa.alloc(f64, n);
+    defer gpa.free(mem);
+    const disk = try gpa.alloc(f64, n);
+    defer gpa.free(disk);
+    for (0..n) |i| {
+        pts[i] = .{ .ts = @intCast(i * 1000), .value = @floatFromInt(i) };
+        mem[i] = 50.0 + @as(f64, @floatFromInt(i)) * 0.125; // 平滑递增（XOR 编码友好）
+        const r = (i * 7919 + 13) % 100003;
+        disk[i] = @as(f64, @floatFromInt(r)) / 100.0;
+    }
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertWide(gpa, &cmd, "col_t", pts, &.{ mem, disk });
+    try eng.applyCommand(cmd.items);
+
+    // 落盘前快照（内存全量）
+    const a0_mem = eng.aggregateCol("col_t", 0, 0, 99_999_999).?;
+    const a1_mem = eng.aggregateCol("col_t", 1, 0, 99_999_999).?;
+    const a2_mem = eng.aggregateCol("col_t", 2, 0, 99_999_999).?;
+    var wide_mem: std.ArrayList(WideRow) = .empty;
+    defer wide_mem.deinit(gpa);
+    _ = try eng.appendRangeWide("col_t", 0, 99_999_999, 5, &wide_mem);
+
+    // 全量落盘（4 块）
+    try std.testing.expectEqual(@as(usize, n), (try eng.flushToSegment("col_t", 99_999_999)).?);
+    const t = eng.getTable("col_t").?;
+    try std.testing.expectEqual(@as(usize, 0), t.rowCount());
+    try std.testing.expectEqual(@as(usize, 1), t.segments.items.len);
+    const sg = &t.segments.items[0];
+
+    // 段文件是 v2（列式）且比原始行式小
+    const data = try zzig.fsio.readFileAlloc(io, gpa, sg.path, 1 << 30);
+    defer gpa.free(data);
+    try std.testing.expectEqualStrings(segment_magic_v2, data[0..8]);
+    try std.testing.expectEqual(@as(u8, 3), data[8]); // ncols
+    const raw_bytes: usize = n * (8 + 3 * 8);
+    try std.testing.expect(data.len < raw_bytes * 3 / 4); // 逐列压缩生效（整体明显小于行式）
+    {
+        // 目录第一帧（头 20 字节 + 12 字节体）：看每列的 blob 长度 → ts / 整数列必须压到 ~1B/点
+        const eoff: usize = 20;
+        const count0 = std.mem.readInt(u32, data[eoff + 8 ..][0..4], .little);
+        try std.testing.expectEqual(@as(u32, 512), count0);
+        const len_ts = std.mem.readInt(u32, data[eoff + 12 + 8 ..][0..4], .little);
+        const len_cpu = std.mem.readInt(u32, data[eoff + 24 + 8 ..][0..4], .little);
+        try std.testing.expect(len_ts < count0 + 64); // 等步长 ts：每点 < 1 字节（含 1 字节 codec + 首值）
+        try std.testing.expect(len_cpu < count0 + 64); // 整数递增列：每点 1 字节
+    }
+
+    // 按列聚合（只读 ts + 该列）必须与内存一致
+    const a0 = eng.aggregateCol("col_t", 0, 0, 99_999_999).?;
+    const a1 = eng.aggregateCol("col_t", 1, 0, 99_999_999).?;
+    const a2 = eng.aggregateCol("col_t", 2, 0, 99_999_999).?;
+    try std.testing.expectEqual(a0_mem.count, a0.count);
+    try std.testing.expectEqual(a0_mem.sum, a0.sum);
+    try std.testing.expectEqual(a0_mem.max, a0.max);
+    try std.testing.expectEqual(a1_mem.sum, a1.sum);
+    try std.testing.expectEqual(a1_mem.min, a1.min);
+    try std.testing.expectEqual(a1_mem.max, a1.max);
+    try std.testing.expectEqual(a2_mem.sum, a2.sum);
+    try std.testing.expectEqual(a2_mem.max, a2.max);
+
+    // 整行（SELECT * 路径）与内存一致
+    var wide_seg: std.ArrayList(WideRow) = .empty;
+    defer wide_seg.deinit(gpa);
+    _ = try eng.appendRangeWide("col_t", 0, 99_999_999, 5, &wide_seg);
+    try std.testing.expectEqual(wide_mem.items.len, wide_seg.items.len);
+    for (wide_mem.items, wide_seg.items) |a, b| {
+        try std.testing.expectEqual(a.ts, b.ts);
+        try std.testing.expectEqual(a.vals[0], b.vals[0]);
+        try std.testing.expectEqual(a.vals[1], b.vals[1]);
+        try std.testing.expectEqual(a.vals[2], b.vals[2]);
+    }
+
+    // 窗口聚合（第 1 列）
+    var bk_mem: std.ArrayList(Bucket) = .empty;
+    defer bk_mem.deinit(gpa);
+    _ = try eng.aggregateWindowedCol("col_t", 1, 0, 99_999_999, 100_000, &bk_mem);
+
+    // 「只读所需列」：只要 ts + 第 2 列（disk），col0/col1 必须没解
+    {
+        var rd = eng.segmentReader(sg, 1 | (@as(u16, 1) << 3)).?;
+        defer rd.deinit();
+        var frames: usize = 0;
+        var first_disk: f64 = 0;
+        while (rd.next()) |fr| {
+            try std.testing.expectEqual(@as(usize, 0), fr.vals[0].len);
+            try std.testing.expectEqual(@as(usize, 0), fr.vals[1].len);
+            try std.testing.expectEqual(fr.len, fr.vals[2].len);
+            try std.testing.expectEqual(fr.len, fr.ts.len);
+            if (frames == 0) first_disk = fr.vals[2][0];
+            frames += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 4), frames); // 2000 行 = 4 块
+        try std.testing.expectEqual(disk[0], first_disk);
+        try std.testing.expect(rd.intact());
+    }
+
+    // 窗口聚合结果（落盘后，内存已空 → 全部来自段）与内存结果一致
+    var bk_seg2: std.ArrayList(Bucket) = .empty;
+    defer bk_seg2.deinit(gpa);
+    _ = try eng.aggregateWindowedCol("col_t", 1, 0, 99_999_999, 100_000, &bk_seg2);
+    try std.testing.expectEqual(bk_mem.items.len, bk_seg2.items.len);
+    for (bk_mem.items, bk_seg2.items) |a, b| {
+        try std.testing.expectEqual(a.start_ts, b.start_ts);
+        try std.testing.expectEqual(a.agg.count, b.agg.count);
+        try std.testing.expectEqual(a.agg.sum, b.agg.sum);
+    }
+
+    // TTL 从段读回（要全部列）→ 只剩 ts >= 1_500_000 的点，且三列值都对
+    const removed = eng.dropBefore("col_t", 1_500_000).?;
+    try std.testing.expectEqual(@as(usize, 1500), removed);
+    try std.testing.expectEqual(@as(usize, 500), t.rowCount());
+    var back: std.ArrayList(WideRow) = .empty;
+    defer back.deinit(gpa);
+    _ = try eng.appendRangeWide("col_t", 0, 99_999_999, 1, &back);
+    try std.testing.expectEqual(@as(i64, 1_500_000), back.items[0].ts);
+    try std.testing.expectEqual(@as(f64, 1500.0), back.items[0].vals[0]);
+    try std.testing.expectEqual(mem[1500], back.items[0].vals[1]);
+    try std.testing.expectEqual(disk[1500], back.items[0].vals[2]);
 }

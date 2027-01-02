@@ -13,7 +13,7 @@ Zig 0.17.1 实现的高性能时序数据库（架构对标 TDengine 3.0：内�
 - 快照 + WAL 截断、LZ 载荷压缩（等步长时间戳 + 值列 varint）、TTL 保留期删除 / 删表（`DROP_BEFORE` / `DROP_TABLE`）
 - 时序引擎：分块内存表（512 点/块）、时间窗聚合 INTERVAL、时间分区 + 分区级 TTL、SST 段落盘
   （手工 `FLUSH_SST` 或自动 `--sst-flush-rows`）、删表同步清段文件、段查询流式读
-- 一键回归 `tools/regression.ps1`：构建 + 74 个单元测试 + 10 个真实 TCP 集成测试 + bench 冒烟
+- 一键回归 `tools/regression.ps1`：构建 + 75 个单元测试 + 10 个真实 TCP 集成测试 + bench 冒烟
 
 ## 快速开始
 
@@ -84,7 +84,7 @@ SQL 子集（关键字大小写不敏感，与上面的数据命令走同一套�
 `--ttl-partition-ms=<w>`（> 0 时 cutoff 对齐分区起点，只删整分区）。
 
 SST 落盘（冷数据出内存）：`FLUSH_SST <table> <cutoff_ts>` 把 `ts < cutoff` 的整块压成段文件
-（`<group_dir>/sst/<table>.<min_ts>.sst`，帧与 WAL 同一套压缩编码）并从内存移除；
+（`<group_dir>/sst/<table>.<min_ts>.sst`，**v2 列式段**：段头 SXSST002 + 帧目录 + 每帧每列独立压缩（时间戳二阶差分 varint / 整数列差分 varint / 浮点列 Gorilla 风格 XOR），查询时按列掩码只解码所需列；老 v1 行式段仍可读）并从内存移除；
 聚合 / 区间查询 / 窗口聚合 / 分区视图 / 快照都会自动合并段内数据（**流式读**，不把整段读进内存），
 重启或主从切换不丢；`DROP_TABLE` 会把该表的段文件一并删掉。
 
