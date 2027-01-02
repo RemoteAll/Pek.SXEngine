@@ -1575,21 +1575,19 @@ test "第59轮 超级表查询补全：多 tag GROUP BY + SELECT * FROM stable �
     {
         const r = try ctlRetry(io, addr, "SELECT * FROM st");
         defer gpa.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r,
-            "OK cols=host,idc,ts,cpu,mem rows=4\n" ++
-                "h1 i1 0 1 10\n" ++
-                "h2 i1 0 5 50\n" ++
-                "h3 i2 0 7 70\n" ++
-                "h1 i1 100 2 20"));
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,idc,ts,cpu,mem rows=4\n" ++
+            "h1 i1 0 1 10\n" ++
+            "h2 i1 0 5 50\n" ++
+            "h3 i2 0 7 70\n" ++
+            "h1 i1 100 2 20"));
     }
     // LIMIT 跨子表生效（取最前面的 2 行）
     {
         const r = try ctlRetry(io, addr, "SELECT * FROM st LIMIT 2");
         defer gpa.free(r);
-        try std.testing.expect(std.mem.startsWith(u8, r,
-            "OK cols=host,idc,ts,cpu,mem rows=2\n" ++
-                "h1 i1 0 1 10\n" ++
-                "h2 i1 0 5 50"));
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,idc,ts,cpu,mem rows=2\n" ++
+            "h1 i1 0 1 10\n" ++
+            "h2 i1 0 5 50"));
     }
     // tag 过滤 + SELECT *
     {

@@ -253,6 +253,8 @@ pub const Node = struct {
     send_bufs: []std.ArrayList(u8) = &.{},
     /// 活动连接数：stop 时等它归零再释放内存（避免连接线程还在用 self）
     active_conns: std.atomic.Value(u32) = .init(0),
+    /// 第72轮：所有连接线程挂在这个 Io.Group 里 —— `stop()` 用 `conn_group.cancel(io)` 打断阻塞中的 net_read
+    conn_group: std.Io.Group = .init,
     /// 已接受的连接清单：stop 时主动 close 这些长连接，让连接线程的 readFrame 立刻返回（否则线程不退出）
     conn_mutex: std.Io.Mutex = .init,
     conn_streams: std.ArrayList(std.Io.net.Stream) = .empty,
@@ -474,19 +476,33 @@ pub const Node = struct {
         self.gpa.free(self.send_mutexes);
         self.gpa.free(self.send_conds);
         self.gpa.free(self.send_threads);
-        // 关掉所有已接受的长连接，让仍在 readFrame 的连接线程立刻返回（否则它们永运不退出）
+        // 第72轮（修偶发 BadPathName 崩溃）：连接线程都在 `conn_group` 里。
+        // **不要跨线程 `close`**（打断不了阻塞中的 net_read，连接线程还会拿 INVALID_HANDLE 继续跑），
+        // 也不要指望 `shutdown()`：实测 Windows 上 net_read 是 AFD overlapped + alertable wait，
+        // shutdown 返回成功但读线程照样卡着（stop 卡 18.8s）。
+        // 只有 Io 的取消机制能打断它：`conn_group.cancel(io)` 会让阻塞中的 net_read 返回 error.Canceled，
+        // 并且**返回时保证组内任务都已跑完** → 之后释放 group / node 才是安全的。
+        self.conn_group.cancel(self.io);
+        // 也唤醒在 proposeAndWait 里等提交的线程（它们会看到 running=false 立刻返回）
+        self.mutex.lockUncancelable(self.io);
+        self.apply_cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+        {
+            const left = self.active_conns.load(.acquire);
+            if (left > 0) {
+                // 组已取消却还有线程在跑 → **绝不能释放 group / node**（否则 use-after-free）
+                log.err("节点 {d} 停止失败：连接线程组已取消但仍有 {d} 个连接线程未退出，放弃本次释放（宁可泄漏也不 use-after-free），data_dir={s}", .{
+                    self.id, left, self.data_dir,
+                });
+                return;
+            }
+        }
+        // 连接线程都退了：清单里残留的句柄（理论上已被 unregisterConn 摘掉）再兜底关一遍
         {
             self.conn_mutex.lockUncancelable(self.io);
             for (self.conn_streams.items) |s| s.close(self.io);
             self.conn_streams.clearRetainingCapacity();
             self.conn_mutex.unlock(self.io);
-        }
-        var waited: u32 = 0;
-        while (self.active_conns.load(.acquire) > 0 and waited < 400) : (waited += 1) {
-            std.Io.sleep(self.io, .{ .nanoseconds = 5 * std.time.ns_per_ms }, .awake) catch {};
-        }
-        if (self.active_conns.load(.acquire) > 0) {
-            log.warn("节点 {d} 停止时仍有 {d} 个连接线程未退出（等待超时）", .{ self.id, self.active_conns.load(.acquire) });
         }
         self.conn_streams.deinit(self.gpa);
         self.listener.deinit(self.io);
@@ -992,21 +1008,22 @@ pub const Node = struct {
                 };
                 self.conn_mutex.unlock(self.io);
             }
-            const t = std.Thread.spawn(.{}, connThread, .{ self, stream }) catch |e| {
+            // 第72轮：挂到 conn_group（stop 时 cancel 才能打断阻塞中的读；见 stop 里的说明）
+            self.conn_group.concurrent(self.io, connThread, .{ self, stream }) catch |e| {
                 _ = self.active_conns.fetchSub(1, .acq_rel);
                 log.err("节点 {d} 创建连接线程失败：{s}（关闭该连接）", .{ self.id, @errorName(e) });
                 self.unregisterConn(stream);
                 continue;
             };
-            t.detach();
         }
     }
 
-    fn connThread(self: *Node, stream: std.Io.net.Stream) void {
+    fn connThread(self: *Node, stream: std.Io.net.Stream) std.Io.Cancelable!void {
         // 先注销（顺带把 socket 关掉，若 stop 已关则不再重关），再减计数
         defer _ = self.active_conns.fetchSub(1, .acq_rel);
         defer self.unregisterConn(stream);
         self.handleConn(stream) catch |e| {
+            if (e == error.Canceled) return error.Canceled; // 第72轮：stop() 取消，正常路径，不刷 warn
             log.warn("节点 {d} 处理连接出错：{s}", .{ self.id, @errorName(e) });
         };
     }
@@ -1707,6 +1724,9 @@ pub const Node = struct {
         const deadline = nowMs(self.io) + timeout_ms;
         while (true) {
             if (try self.pumpOnce(g, idx)) break;
+            // 第72轮：节点正在停止（tick 线程已 join，没人再推进提交）→ 立刻返回，别干等 timeout（最长 30s）
+            if (!self.running.load(.acquire))
+                return std.fmt.allocPrint(self.gpa, "ERR shutting_down 节点 {d} 正在停止，提案未等待提交：group={d} index={d}", .{ self.id, g.id, idx });
             const now = nowMs(self.io);
             if (now >= deadline) {
                 return std.fmt.allocPrint(self.gpa, "ERR timeout 等待提交超时：group={d} index={d}", .{ g.id, idx });
@@ -3687,4 +3707,58 @@ test "自动 SST 落盘默认关闭（§50：不传 --sst-flush-rows 就不会�
 test "follower read 默认关闭（§54：不传 --follower-read 时读也只走 leader）" {
     const cfg: Config = .{ .id = 1, .listen = "127.0.0.1:7301", .peers = &.{}, .data_dir = "tmp" };
     try std.testing.expectEqual(FollowerRead.off, cfg.follower_read);
+}
+
+test "第72轮 Node.stop：长连接阻塞在 readFrame 也能立刻退出（shutdown 唤醒，不再跨线程 close）" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var port: u16 = 0;
+    {
+        const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try any.listen(io, .{ .reuse_address = true });
+        port = srv.socket.address.getPort();
+        srv.deinit(io);
+    }
+    const addr = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{port});
+    defer gpa.free(addr);
+    const dir = "zig-test-tmp/sx-nd72";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const peers = [_]PeerAddr{.{ .id = 1, .addr = addr }};
+    const node = try Node.start(gpa, io, .{
+        .id = 1,
+        .listen = addr,
+        .peers = &peers,
+        .data_dir = dir,
+        .tick_ms = 20,
+        .wal_sync = .window,
+    });
+
+    // 建一条长连接：发一条 STATUS 拿回包，确认连接线程已起来；**然后不关**（线程会阻塞在 readFrame 上）
+    const stream = try zzig.connect.tcpWithTimeout(io, gpa, "127.0.0.1", port, 3000, 5);
+    {
+        const conn = try gpa.create(net.Conn);
+        defer gpa.destroy(conn);
+        conn.init(gpa, io, stream);
+        try conn.writeFrame(.client_request, "STATUS");
+        var frame = (try conn.readFrame()) orelse return error.ConnectionClosed;
+        defer frame.deinit();
+        try std.testing.expectEqual(net.Kind.client_reply, frame.kind);
+    }
+
+    // stop 必须很快返回：靠 shutdown 唤醒阻塞的 readFrame。
+    // 修之前是「跨线程 close + 干等 400×5ms（Windows 上 ~6s）」，这里会远超 1500ms（撤掉修复 → 用例必挂）
+    const t0 = std.Io.Clock.real.now(io).nanoseconds;
+    node.stop();
+    const ms = @as(f64, @floatFromInt(std.Io.Clock.real.now(io).nanoseconds - t0)) / 1e6;
+    if (ms > 1500) {
+        std.debug.print("第72轮：node.stop() 用了 {d:.1}ms（应当 < 1500ms；说明连接线程没被 shutdown 唤醒）\n", .{ms});
+        return error.TestUnexpectedResult;
+    }
+    std.debug.print("第72轮：带长连接的 node.stop() 用时 {d:.1}ms\n", .{ms});
+    stream.close(io);
 }
