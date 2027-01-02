@@ -3,9 +3,11 @@
 //! 用法：
 //!   zig-out\bin\sxq.exe --rows=10000000 --batch=5000 \
 //!       [--sst-pct=0] [--reps=5] [--data-dir=zig-qbench-tmp] [--table=qb] [--ts-step=10]
+//!       [--value-pattern=cycle|ramp|sine|rand|const]（第67轮：压缩率对比用的值分布）
 //!
 //! 流程：起 1 节点 → 建 vgroup → 单连接按批写入 rows 点（ts = i*ts_step，value = i%1000）
-//!       → --sst-pct>0 时把前 pct% 的点 FLUSH_SST 落盘 → 跑查询场景（各 warmup 1 次 + reps 次取中位）
+//!       → --sst-pct>0 时把前 pct% 的点 FLUSH_SST 落盘（并打印 SST 段文件总字节 = 字节/点）
+//!       → 跑查询场景（各 warmup 1 次 + reps 次取中位）
 //!
 //! 场景（每行输出 `Q <name> median_ms=… min_ms=… max_ms=… points=… Mp/s=…`）：
 //!   agg_full  全表 count/sum/avg/min/max（AGG）
@@ -23,6 +25,36 @@ const client_mod = sxengine.net.client;
 const parent_gpa = std.heap.smp_allocator;
 var big_cache: sxengine.big_alloc.BigCache = undefined;
 var gpa: std.mem.Allocator = parent_gpa;
+
+/// 第67轮（存储占用 / 压缩率对比）：写入值分布
+const VPat = enum { cycle, ramp, sine, rand, const_, sensor };
+
+/// 生成第 gi 个点的值（`rand` 用 xorshift64* —— 最不利压缩，对齐 taosBenchmark 的随机浮点）
+fn genValue(vpat: VPat, gi: u64, rnd: *u64) f64 {
+    return switch (vpat) {
+        .cycle => @floatFromInt(gi % 1000),
+        .ramp => @floatFromInt(gi),
+        .const_ => 42.5,
+        .sine => @sin(@as(f64, @floatFromInt(gi % 1000)) * (std.math.pi / 500.0)) * 100.0,
+        .rand => blk: {
+            rnd.* ^= rnd.* >> 12;
+            rnd.* ^= rnd.* << 25;
+            rnd.* ^= rnd.* >> 27;
+            const x = rnd.* *% 0x2545F4914F6CDD1D;
+            break :blk @as(f64, @floatFromInt(x >> 11)) / 9007199254740992.0; // [0,1)
+        },
+        // 第67轮：真实传感器数据的样子 —— 平滑曲线 + 小噪声，两位小数（20.35 这种）
+        .sensor => blk: {
+            rnd.* ^= rnd.* >> 12;
+            rnd.* ^= rnd.* << 25;
+            rnd.* ^= rnd.* >> 27;
+            const x = rnd.* *% 0x2545F4914F6CDD1D;
+            const u = @as(f64, @floatFromInt(x >> 11)) / 9007199254740992.0;
+            const base = 20.0 + 5.0 * @sin(@as(f64, @floatFromInt(gi % 1000)) / 50.0);
+            break :blk @round((base + (u - 0.5) * 0.1) * 100.0) / 100.0;
+        },
+    };
+}
 
 fn sleepMs(io: std.Io, ms: u64) void {
     std.Io.sleep(io, .{ .nanoseconds = ms * std.time.ns_per_ms }, .awake) catch {};
@@ -55,6 +87,7 @@ pub fn main(init: std.process.Init) !void {
     var ts_step: i64 = 10;
     var data_dir: []const u8 = "zig-qbench-tmp";
     var table: []const u8 = "qb";
+    var vpat: VPat = .cycle;
 
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
     defer args.deinit();
@@ -76,8 +109,24 @@ pub fn main(init: std.process.Init) !void {
             data_dir = v;
         } else if (optValue(arg, "table")) |v| {
             table = v;
+        } else if (optValue(arg, "value-pattern")) |v| {
+            if (std.mem.eql(u8, v, "cycle")) {
+                vpat = .cycle;
+            } else if (std.mem.eql(u8, v, "ramp")) {
+                vpat = .ramp;
+            } else if (std.mem.eql(u8, v, "sine")) {
+                vpat = .sine;
+            } else if (std.mem.eql(u8, v, "rand")) {
+                vpat = .rand;
+            } else if (std.mem.eql(u8, v, "const")) {
+                vpat = .const_;
+            } else if (std.mem.eql(u8, v, "sensor")) {
+                vpat = .sensor;
+            } else {
+                return fail("--value-pattern 只能是 cycle / ramp / sine / rand / const / sensor（实际：{s}）", .{v});
+            }
         } else {
-            return fail("未知参数：{s}（可用 --rows --batch --sst-pct --reps --win-ms --ts-step --data-dir --table）", .{arg});
+            return fail("未知参数：{s}（可用 --rows --batch --sst-pct --reps --win-ms --ts-step --data-dir --table --value-pattern）", .{arg});
         }
     }
     if (batch == 0) return fail("--batch 必须 > 0", .{});
@@ -165,6 +214,7 @@ pub fn main(init: std.process.Init) !void {
     defer cli.close();
     var cmd: std.ArrayList(u8) = .empty;
     defer cmd.deinit(gpa);
+    var rnd_state: u64 = 0x9E3779B97F4A7C15;
     {
         const t0 = std.Io.Clock.real.now(io).nanoseconds;
         var bno: u64 = 0;
@@ -186,7 +236,7 @@ pub fn main(init: std.process.Init) !void {
             for (0..n) |i| {
                 const gi = from + i;
                 const ts: i64 = @as(i64, @intCast(gi)) * ts_step;
-                const val: f64 = @floatFromInt(gi % 1000);
+                const val: f64 = genValue(vpat, gi, &rnd_state); // 第67轮：可切换值分布
                 std.mem.writeInt(i64, cmd.items[p..][0..8], ts, .little);
                 std.mem.writeInt(u64, cmd.items[p + 8 ..][0..8], @bitCast(val), .little);
                 p += 16;
@@ -214,6 +264,30 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(r);
         if (!std.mem.startsWith(u8, r, "OK")) return fail("FLUSH_SST 失败：{s}", .{r[0..@min(r.len, 200)]});
         std.debug.print("sxq：已落盘 ts < {d}（{d}%）的数据\n", .{ cutoff, sst_pct });
+        // 第67轮：打印落盘后的实际存储占用（SST 段文件总字节 → 字节/点），值分布 = vpat
+        const sst_dir_p = try std.fmt.allocPrint(gpa, "{s}/group-1/sst", .{dir});
+        defer gpa.free(sst_dir_p);
+        var nfiles: usize = 0;
+        var bytes: u64 = 0;
+        if (zzig.fsio.openDirIterable(io, sst_dir_p)) |d0| {
+            var d = d0;
+            defer d.close(io);
+            var it = d.iterate();
+            while (it.next(io) catch null) |e| {
+                if (!std.mem.endsWith(u8, e.name, ".sst")) continue;
+                const fp = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ sst_dir_p, e.name });
+                defer gpa.free(fp);
+                const st = zzig.fsio.statFile(io, fp) catch continue;
+                bytes += st.size;
+                nfiles += 1;
+            }
+        } else |_| {}
+        const flushed: u64 = rows * sst_pct / 100;
+        if (flushed > 0) {
+            std.debug.print("sxq 存储：SST {d} 个段文件共 {d} 字节 = {d:.2} 字节/点（落盘 {d} 点，值模式 {s}）\n", .{
+                nfiles, bytes, @as(f64, @floatFromInt(bytes)) / @as(f64, @floatFromInt(flushed)), flushed, @tagName(vpat),
+            });
+        }
     }
 
     // 6) 查询场景

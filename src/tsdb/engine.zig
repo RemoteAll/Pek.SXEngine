@@ -1378,6 +1378,11 @@ pub const cenc_ts_delta: u8 = 1; // ts: 首值 i64 + 一阶差 zigzag varint
 pub const cenc_ts_dod: u8 = 2; // ts: 首值 i64 + 首差 + 二阶差 zigzag varint
 pub const cenc_xor: u8 = 1; // 值列: 与前值按位异或后 varint
 pub const cenc_int_delta: u8 = 2; // 值列: 精确整数差 zigzag varint
+/// 第67轮（压缩）：值列是「十进制量化」的数（如 20.35、12.5）→ k = v*10^e 的整数差 zigzag varint。
+/// 无损前提：每个值都满足 `round(v*10^e)/10^e == v`（位级相等），否则不选这个编码
+pub const cenc_scaled: u8 = 3;
+/// cenc_scaled 的量化档位：10^e（e = 0..6）
+const scaled_pow10 = [_]f64{ 1, 10, 100, 1000, 10000, 100000, 1000000 };
 
 /// 一个已落盘、已从内存移除的段：只存元数据，点数据在 `path` 里
 pub const Segment = struct {
@@ -1625,6 +1630,43 @@ fn encodeValBlob(gpa: std.mem.Allocator, out: *std.ArrayList(u8), v: []const f64
             best_codec = cenc_xor;
         }
     }
+    // 4) 十进制量化差（第67轮）：传感器式的两位小数（20.35）之类 —— 无损往返验证通过才用
+    //    （整数列在 2) 里 int_delta 已是最优，不必再试 7 个档位 —— 省 flush 的 CPU）
+    if (best_codec != cenc_int_delta) {
+        for (scaled_pow10, 0..) |fs, exp| {
+            cur.clearRetainingCapacity();
+            var ok = true;
+            var prev: i64 = 0;
+            try cur.append(gpa, @intCast(exp)); // 第 0 字节 = 量化档位
+            for (v) |x| {
+                if (!std.math.isFinite(x)) {
+                    ok = false;
+                    break;
+                }
+                const sx = x * fs;
+                if (!(@abs(sx) < 4503599627370496.0)) { // 2^52：超出整数可精确表示的范围
+                    ok = false;
+                    break;
+                }
+                const k: i64 = @intFromFloat(@round(sx));
+                const back: f64 = @as(f64, @floatFromInt(k)) / fs;
+                if (back != x) { // 位级不等 → 这个档位会丢精度，换下一个
+                    ok = false;
+                    break;
+                }
+                const d = std.math.sub(i64, k, prev) catch {
+                    ok = false;
+                    break;
+                };
+                try appendVarint(&cur, gpa, zigzagEncode(d));
+                prev = k;
+            }
+            if (ok and cur.items.len < best.items.len) {
+                std.mem.swap(std.ArrayList(u8), &best, &cur);
+                best_codec = cenc_scaled;
+            }
+        }
+    }
     try out.append(gpa, best_codec);
     try out.appendSlice(gpa, best.items);
 }
@@ -1675,6 +1717,21 @@ fn decodeValBlob(data: []const u8, count: usize, out: []f64) !void {
                 const bits = prev ^ (meaningful << trail);
                 prev = bits;
                 out[i] = @bitCast(bits);
+            }
+            if (pos != payload.len) return error.BadSegment;
+        },
+        cenc_scaled => {
+            // 第67轮：量化档位 + 整数差 zigzag varint
+            if (payload.len < 1) return error.BadSegment;
+            const exp = payload[0];
+            if (exp >= scaled_pow10.len) return error.BadSegment;
+            const fs = scaled_pow10[exp];
+            var acc: i64 = 0;
+            var pos: usize = 1;
+            var i: usize = 0;
+            while (i < count) : (i += 1) {
+                acc = std.math.add(i64, acc, zigzagDecode(try readVarint(payload, &pos))) catch return error.BadSegment;
+                out[i] = @as(f64, @floatFromInt(acc)) / fs;
             }
             if (pos != payload.len) return error.BadSegment;
         },
@@ -6315,6 +6372,63 @@ test "第63轮 v3 段：段头带列级摘要（重启后首查直接读摘要�
     try std.testing.expectEqual(@as(usize, 101), a2.count);
     try std.testing.expectEqual(@as(i64, 100), a2.first_ts);
     try std.testing.expectEqual(@as(i64, 200), a2.last_ts);
+}
+
+test "第67轮 值列 cenc_scaled（十进制量化差）：两位小数无损往返 + 比 raw 小得多 + 坏数据拒绝" {
+    const gpa = std.testing.allocator;
+    const n: usize = 500;
+    var vals: [n]f64 = undefined;
+    var rnd: u64 = 0x9E3779B97F4A7C15;
+    for (0..n) |i| {
+        rnd ^= rnd >> 12;
+        rnd ^= rnd << 25;
+        rnd ^= rnd >> 27;
+        const x = rnd *% 0x2545F4914F6CDD1D;
+        const u = @as(f64, @floatFromInt(x >> 11)) / 9007199254740992.0;
+        const base = 20.0 + 5.0 * @sin(@as(f64, @floatFromInt(i % 1000)) / 50.0);
+        vals[i] = @round((base + (u - 0.5) * 0.1) * 100.0) / 100.0; // 两位小数
+    }
+
+    var blob: std.ArrayList(u8) = .empty;
+    defer blob.deinit(gpa);
+    try encodeValBlob(gpa, &blob, &vals);
+    try std.testing.expectEqual(cenc_scaled, blob.items[0]); // 量化档位编码被选中
+    try std.testing.expect(blob.items.len < n * 8 / 2); // 至少比 raw 小一半（raw = 8B/点）
+    try std.testing.expectEqual(@as(u8, 2), blob.items[1]); // 档位 = 10^2（两位小数）
+
+    var out: [n]f64 = undefined;
+    try decodeValBlob(blob.items, n, &out);
+    for (0..n) |i| try std.testing.expectEqual(vals[i], out[i]); // 位级相等（无损）
+
+    // 不可量化（无理数）→ 不选 cenc_scaled，解码仍无损
+    for (0..n) |i| vals[i] = @sin(@as(f64, @floatFromInt(i)) / 7.0) * 1.0e-3 + 0.1;
+    blob.clearRetainingCapacity();
+    try encodeValBlob(gpa, &blob, &vals);
+    try std.testing.expect(blob.items[0] != cenc_scaled);
+    try decodeValBlob(blob.items, n, &out);
+    for (0..n) |i| try std.testing.expectEqual(vals[i], out[i]);
+
+    // 整数列（int_delta 应胜过 scaled）
+    for (0..n) |i| vals[i] = @floatFromInt(i);
+    blob.clearRetainingCapacity();
+    try encodeValBlob(gpa, &blob, &vals);
+    try std.testing.expectEqual(cenc_int_delta, blob.items[0]);
+    try decodeValBlob(blob.items, n, &out);
+    for (0..n) |i| try std.testing.expectEqual(vals[i], out[i]);
+
+    // 坏数据：档位越界 / 截断 → decodeValBlob 报错
+    {
+        var bad = [_]u8{ cenc_scaled, 200 };
+        var o2: [4]f64 = undefined;
+        try std.testing.expectError(error.BadSegment, decodeValBlob(&bad, 4, &o2));
+    }
+    {
+        const cut = blob.items[0..1];
+        var o2: [4]f64 = undefined;
+        if (decodeValBlob(cut, 4, &o2)) |_| {
+            return error.TestUnexpectedResult; // 截断的载荷必须报错
+        } else |_| {}
+    }
 }
 
 test "第58轮 列式 SST：段文件按列存 + 逐列压缩 + 只读所需列 + 与内存对拍" {
