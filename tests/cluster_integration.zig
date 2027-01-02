@@ -1054,6 +1054,18 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=ts,value rows=2\n100 1\n200 2"));
     }
+    // 第68轮：stddev 聚合（values 0..9 → 总体标准差 sqrt(8.25)）
+    {
+        const r = try ctlRetry(io, addr, "SELECT stddev(v) FROM sql_t");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=stddev rows=1\n"));
+        const nl = std.mem.indexOfScalar(u8, r, '\n') orelse return error.TestUnexpectedResult;
+        const rest = r[nl + 1 ..];
+        var end: usize = 0;
+        while (end < rest.len and rest[end] != '\n') end += 1;
+        const got = try std.fmt.parseFloat(f64, rest[0..end]);
+        try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 8.25)), got, 1e-9);
+    }
     // 第66轮：first / last 聚合（最早 / 最晚时间点处的值）
     {
         const r = try ctlRetry(io, addr, "SELECT first(v), last(v) FROM sql_t");

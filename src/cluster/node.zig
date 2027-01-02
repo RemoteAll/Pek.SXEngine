@@ -2406,6 +2406,7 @@ pub const Node = struct {
         if (src.min < dst.min) dst.min = src.min;
         if (src.max > dst.max) dst.max = src.max;
         dst.sum += src.sum;
+        dst.sumsq += src.sumsq; // 第68轮
         dst.count += src.count;
         if (src.first_ts < dst.first_ts) {
             dst.first_ts = src.first_ts;
@@ -2416,6 +2417,10 @@ pub const Node = struct {
             dst.last_val = src.last_val;
         }
         dst.avg = dst.sum / @as(f64, @floatFromInt(dst.count));
+        { // 第68轮：合并后重算标准差
+            const n: f64 = @floatFromInt(dst.count);
+            dst.stddev = @sqrt(@max(@as(f64, 0), dst.sumsq / n - dst.avg * dst.avg));
+        }
     }
 
     /// 第57轮（超级表）：窗口桶排序 + 合并同 start_ts
@@ -2437,6 +2442,7 @@ pub const Node = struct {
                     if (b.agg.min < dst.agg.min) dst.agg.min = b.agg.min;
                     if (b.agg.max > dst.agg.max) dst.agg.max = b.agg.max;
                     dst.agg.sum += b.agg.sum;
+                    dst.agg.sumsq += b.agg.sumsq; // 第68轮
                     dst.agg.count += b.agg.count;
                     if (b.agg.first_ts < dst.agg.first_ts) {
                         dst.agg.first_ts = b.agg.first_ts;
@@ -2454,7 +2460,11 @@ pub const Node = struct {
         }
         list.shrinkRetainingCapacity(w);
         for (list.items) |*b| {
-            if (b.agg.count > 0) b.agg.avg = b.agg.sum / @as(f64, @floatFromInt(b.agg.count));
+            if (b.agg.count > 0) {
+                b.agg.avg = b.agg.sum / @as(f64, @floatFromInt(b.agg.count));
+                const n: f64 = @floatFromInt(b.agg.count); // 第68轮：合并后重算标准差
+                b.agg.stddev = @sqrt(@max(@as(f64, 0), b.agg.sumsq / n - b.agg.avg * b.agg.avg));
+            }
         }
     }
 
@@ -3479,7 +3489,7 @@ fn replyField(reply: []const u8, comptime key: []const u8) ?[]const u8 {
 /// 第66轮：投影里是否要 first/last 的**值** —— 有则聚合必须带首末值（段级/帧级摘要快路径要跳过）
 fn projsNeedBounds(projs: []const sql_mod.Proj) bool {
     for (projs) |pj| switch (pj) {
-        .agg => |ap| if (ap.fn_ == .first or ap.fn_ == .last) return true,
+        .agg => |ap| if (ap.fn_ == .first or ap.fn_ == .last or ap.fn_ == .stddev) return true, // 第66/68轮
         .star => {},
     };
     return false;
@@ -3504,6 +3514,7 @@ fn sqlAggValue(agg: engine_mod.Aggregate, pj: sql_mod.Proj) f64 {
             .max => agg.max,
             .first => agg.first_val, // 第66轮：最早时间点处的值
             .last => agg.last_val,
+            .stddev => agg.stddev, // 第68轮
         },
     };
 }

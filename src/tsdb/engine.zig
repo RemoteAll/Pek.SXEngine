@@ -1336,6 +1336,9 @@ pub const Aggregate = struct {
     /// 段级 / 帧级摘要里**没有首末值** → 要这两个值时调用方须传 `need_bounds = true`（跳过摘要走解码）
     first_val: f64 = 0,
     last_val: f64 = 0,
+    /// 第68轮（`stddev` 聚合）：逐点平方和（只在 need_bounds = true 时累加）与总体标准差
+    sumsq: f64 = 0,
+    stddev: f64 = 0,
 };
 
 /// 第47轮（时间窗聚合 / INTERVAL）：一个桶（窗口）的聚合结果
@@ -3489,7 +3492,8 @@ pub const Engine = struct {
             const rows = b.slice();
             // 第62轮（查询性能）：整块都在 [since, until] 内（首点 >= since 且末点 <= until）→
             // 直接用块级摘要 O(1) 合并，**不做二分也不逐点扫**（全表聚合 = O(块数)）
-            if (rows[0].ts >= since and rows[b.len - 1].ts <= until) {
+            // 第68轮：需要逐点细节（stddev 平方和 / first·last 值）时不能走块级摘要
+            if (!need_bounds and rows[0].ts >= since and rows[b.len - 1].ts <= until) {
                 const bs = b.blockStat(col);
                 if (bs.count > 0) {
                     if (agg.count == 0) {
@@ -3540,6 +3544,15 @@ pub const Engine = struct {
                 agg.sum = sum;
                 agg.min = mn;
                 agg.max = mx;
+            }
+            if (need_bounds) { // 第68轮：stddev 的平方和（只在需要时多扫一遍 → 普通聚合零成本）
+                var sq: f64 = agg.sumsq;
+                if (col == 0) {
+                    for (rows[s..e]) |p| sq += p.value * p.value;
+                } else {
+                    for (b.extra.?.v[col - 1][s..e]) |v| sq += v * v;
+                }
+                agg.sumsq = sq;
             }
             agg.count += e - s;
             agg.last_ts = rows[e - 1].ts;
@@ -3623,11 +3636,22 @@ pub const Engine = struct {
                     agg.sum = sum;
                     agg.min = mn;
                     agg.max = mx;
+                    if (need_bounds) { // 第68轮
+                        var sq: f64 = agg.sumsq;
+                        for (vs) |v| sq += v * v;
+                        agg.sumsq = sq;
+                    }
                     agg.count += vs.len;
                 }
             }
         }
-        if (agg.count > 0) agg.avg = agg.sum / @as(f64, @floatFromInt(agg.count));
+        if (agg.count > 0) {
+            agg.avg = agg.sum / @as(f64, @floatFromInt(agg.count));
+            if (need_bounds) { // 第68轮：总体标准差 stddev = sqrt(E[x²] - E[x]²)（负零截断）
+                const n: f64 = @floatFromInt(agg.count);
+                agg.stddev = @sqrt(@max(@as(f64, 0), agg.sumsq / n - agg.avg * agg.avg));
+            }
+        }
         return agg;
     }
 
@@ -3689,7 +3713,7 @@ pub const Engine = struct {
             if (s >= e) continue;
             // 第64轮（查询性能）：整块落在 [since, until] 内、且首末点同属一个桶 →
             // 直接用块级摘要 O(1) 合并（不逐点、不做除法）—— 窗口聚合从 O(点数) 降到 O(块数)
-            if (s == 0 and e == b.len) {
+            if (!need_bounds and s == 0 and e == b.len) { // 第68轮：要逐点细节时走逐点
                 if (bucketOf(rows[0].ts, since, window_ms)) |bo0| {
                     if (rows[b.len - 1].ts < bo0.end) {
                         const bs = b.blockStat(col);
@@ -3745,6 +3769,7 @@ pub const Engine = struct {
                 if (v < bk.agg.min) bk.agg.min = v;
                 if (v > bk.agg.max) bk.agg.max = v;
                 bk.agg.sum += v;
+                if (need_bounds) bk.agg.sumsq += v * v; // 第68轮
                 bk.agg.count += 1;
                 bk.agg.last_ts = p.ts;
                 bk.agg.last_val = v; // 第66轮
@@ -3815,6 +3840,7 @@ pub const Engine = struct {
                         };
                         var j = i;
                         var sum: f64 = 0;
+                        var sq: f64 = 0; // 第68轮
                         var mn: f64 = fv[i];
                         var mx: f64 = mn;
                         while (j < fr.len) : (j += 1) {
@@ -3822,6 +3848,7 @@ pub const Engine = struct {
                             if (ts > until or ts >= bo.end) break;
                             const v = fv[j];
                             sum += v;
+                            if (need_bounds) sq += v * v;
                             if (v < mn) mn = v;
                             if (v > mx) mx = v;
                         }
@@ -3830,6 +3857,7 @@ pub const Engine = struct {
                             .min = mn,
                             .max = mx,
                             .sum = sum,
+                            .sumsq = sq, // 第68轮
                             .first_ts = ts0,
                             .last_ts = fts[j - 1],
                             .first_val = fv[i], // 第66轮
@@ -3859,6 +3887,7 @@ pub const Engine = struct {
                         if (bk.agg.min < dst.agg.min) dst.agg.min = bk.agg.min;
                         if (bk.agg.max > dst.agg.max) dst.agg.max = bk.agg.max;
                         dst.agg.sum += bk.agg.sum;
+                        dst.agg.sumsq += bk.agg.sumsq; // 第68轮
                         dst.agg.count += bk.agg.count;
                         if (bk.agg.first_ts < dst.agg.first_ts) {
                             dst.agg.first_ts = bk.agg.first_ts;
@@ -3877,7 +3906,13 @@ pub const Engine = struct {
             }
         }
         for (out.items) |*bk| {
-            if (bk.agg.count > 0) bk.agg.avg = bk.agg.sum / @as(f64, @floatFromInt(bk.agg.count));
+            if (bk.agg.count > 0) {
+                bk.agg.avg = bk.agg.sum / @as(f64, @floatFromInt(bk.agg.count));
+                if (need_bounds) { // 第68轮：每桶总体标准差
+                    const n: f64 = @floatFromInt(bk.agg.count);
+                    bk.agg.stddev = @sqrt(@max(@as(f64, 0), bk.agg.sumsq / n - bk.agg.avg * bk.agg.avg));
+                }
+            }
         }
         return {};
     }
@@ -6372,6 +6407,92 @@ test "第63轮 v3 段：段头带列级摘要（重启后首查直接读摘要�
     try std.testing.expectEqual(@as(usize, 101), a2.count);
     try std.testing.expectEqual(@as(i64, 100), a2.first_ts);
     try std.testing.expectEqual(@as(i64, 200), a2.last_ts);
+}
+
+test "第68轮 stddev 聚合：内存 / 段（need_bounds 跳摘要）/ 区间 / 窗口桶 / 常量" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sx-sd68";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    var buckets: std.ArrayList(Bucket) = .empty;
+    defer buckets.deinit(gpa);
+
+    // 1000 点：ts = i，value = i（0..999）→ 总体标准差 sqrt((n^2-1)/12) = sqrt(83333.25)
+    for (0..1000) |i| try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i) });
+    try encodeInsertBatch(gpa, &buf, "t68", pts.items);
+    try eng.applyCommand(buf.items);
+
+    const want_sd: f64 = @sqrt(83333.25);
+    const a0 = eng.aggregateColBounds("t68", 0, 0, 100_000, true).?;
+    try std.testing.expectEqual(@as(usize, 1000), a0.count);
+    try std.testing.expectApproxEqAbs(want_sd, a0.stddev, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 499.5), a0.avg, 1e-12);
+
+    // need_bounds=false（普通聚合）：不算 stddev，其它量照旧（走摘要快路径）
+    const a0b = eng.aggregate("t68", 0, 100_000).?;
+    try std.testing.expectEqual(@as(f64, 0.0), a0b.stddev);
+    try std.testing.expectEqual(@as(usize, 1000), a0b.count);
+
+    // 区间 [100,199]：100 个连续整数（起点无关）→ sd = sqrt((100^2-1)/12) = sqrt(833.25)
+    const a2 = eng.aggregateColBounds("t68", 0, 100, 199, true).?;
+    try std.testing.expectEqual(@as(usize, 100), a2.count);
+    try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 833.25)), a2.stddev, 1e-9);
+
+    // 落盘一半（段 0..511 + 内存 512..999）：need_bounds 跳过段摘要（stat_mask 仍 0）且 stddev 正确
+    _ = try eng.flushToSegment("t68", 512);
+    const a1 = eng.aggregateColBounds("t68", 0, 0, 100_000, true).?;
+    try std.testing.expectEqual(@as(usize, 1000), a1.count);
+    try std.testing.expectApproxEqAbs(want_sd, a1.stddev, 1e-9);
+    {
+        const t0 = eng.getTable("t68").?;
+        try std.testing.expectEqual(@as(u8, 0), t0.segments.items[0].stat_mask);
+    }
+
+    // 窗口聚合（need_bounds）：window=250 → 4 桶 × 250 个连续整数 → sd = sqrt((250^2-1)/12) = sqrt(5208.25)
+    _ = try eng.aggregateWindowedColBounds("t68", 0, 0, 100_000, 250, true, &buckets);
+    try std.testing.expectEqual(@as(usize, 4), buckets.items.len);
+    for (buckets.items) |bk| {
+        try std.testing.expectEqual(@as(usize, 250), bk.agg.count);
+        try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 5208.25)), bk.agg.stddev, 1e-9);
+    }
+
+    // 全落盘（只剩段）后仍正确
+    buckets.clearRetainingCapacity();
+    _ = try eng.flushToSegment("t68", 100_000);
+    const t1 = eng.getTable("t68").?;
+    try std.testing.expectEqual(@as(usize, 0), t1.rowCount());
+    const a3 = eng.aggregateColBounds("t68", 0, 0, 100_000, true).?;
+    try std.testing.expectApproxEqAbs(want_sd, a3.stddev, 1e-9);
+    _ = try eng.aggregateWindowedColBounds("t68", 0, 0, 100_000, 250, true, &buckets);
+    try std.testing.expectEqual(@as(usize, 4), buckets.items.len);
+    try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 5208.25)), buckets.items[3].agg.stddev, 1e-9);
+
+    // 常量列：stddev = 0
+    points_reset: {
+        pts.clearRetainingCapacity();
+        try pts.append(gpa, .{ .ts = 0, .value = 7.0 });
+        try pts.append(gpa, .{ .ts = 1, .value = 7.0 });
+        buf.clearRetainingCapacity();
+        try encodeInsertBatch(gpa, &buf, "t68c", pts.items);
+        try eng.applyCommand(buf.items);
+        const c0 = eng.aggregateColBounds("t68c", 0, 0, 100, true).?;
+        try std.testing.expectEqual(@as(usize, 2), c0.count);
+        try std.testing.expectEqual(@as(f64, 0.0), c0.stddev);
+        break :points_reset;
+    }
 }
 
 test "第67轮 值列 cenc_scaled（十进制量化差）：两位小数无损往返 + 比 raw 小得多 + 坏数据拒绝" {
