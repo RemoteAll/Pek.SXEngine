@@ -13,7 +13,7 @@ Zig 0.17.1 实现的高性能时序数据库（架构对标 TDengine 3.0：内�
 - 快照 + WAL 截断、LZ 载荷压缩（等步长时间戳 + 值列 varint）、TTL 保留期删除 / 删表（`DROP_BEFORE` / `DROP_TABLE`）
 - 时序引擎：分块内存表（512 点/块）、时间窗聚合 INTERVAL、时间分区 + 分区级 TTL、SST 段落盘
   （手工 `FLUSH_SST` 或自动 `--sst-flush-rows`）、删表同步清段文件、段查询流式读
-- 一键回归 `tools/regression.ps1`：构建 + 76 个单元测试 + 11 个真实 TCP 集成测试 + bench 冒烟
+- 一键回归 `tools/regression.ps1`：构建 + 77 个单元测试 + 12 个真实 TCP 集成测试 + bench 冒烟
 
 ## 快速开始
 
@@ -76,6 +76,9 @@ SQL 子集（关键字大小写不敏感，与上面的数据命令走同一套�
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "INSERT INTO st TAGS ('h1', 'i1') VALUES (1700000000000, 12.5, 40.1)"
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT sum(cpu) FROM st WHERE host = 'h1'"
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT count(*), sum(mem) FROM st GROUP BY host"
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT count(*) FROM st WHERE host != 'h1'"       # tag 不等
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT count(*) FROM st WHERE host LIKE 'h%'"      # tag 通配（% 任意长、_ 单字符）
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT count(*) FROM st WHERE host IN ('h1','h3')"  # tag 集合
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT count(*) FROM st GROUP BY host, idc"      # 多 tag 分组（最多 4 个）
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT * FROM st LIMIT 10"                        # 合并各子表行 + 前置 tag 列
 ```
@@ -139,5 +142,5 @@ docs/决策记录.md                 决策记录（含用户原话）
 
 - SST 落盘 / 内存上限：冷块列式落盘（当前段内仍是行式压缩帧）、重启不重放全 WAL、段文件 GC
 - 列式 SST（当前段内仍是行式宽帧）、列式内存压缩
-- 超级表限制：tag 只支持等值过滤（`WHERE host = 'h1'`）、`GROUP BY` 最多 4 个 tag、`SELECT *` 的行数上限默认 100（可用 `LIMIT` 指定，跨子表生效）
+- 超级表限制：tag 过滤支持 `=` / `!=` / `LIKE`（`%` `_`）/ `IN`（仅等值类条件可走子表哈希索引 O(1)）、`GROUP BY` 最多 4 个 tag、`SELECT *` 的行数上限默认 100（可用 `LIMIT` 指定，跨子表生效）
 - 真机 Linux 复核（WSL2 是虚拟机）、快照序列化挪出节点锁、WAL pending 无界增长

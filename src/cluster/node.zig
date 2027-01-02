@@ -2446,6 +2446,46 @@ pub const Node = struct {
         }
     }
 
+    /// 第60轮（超级表）：tag 条件求值（`=` / `!=` / `LIKE` / `IN`）
+    fn tagCondMatch(c: *const engine_mod.Child, gi: u8, tf: sql_mod.TagCond) bool {
+        const tv = c.tagValue(gi);
+        switch (tf.op) {
+            .eq => return tf.values.len > 0 and std.mem.eql(u8, tv, tf.values[0]),
+            .ne => return !(tf.values.len > 0 and std.mem.eql(u8, tv, tf.values[0])),
+            .like => return tf.values.len > 0 and likeMatch(tv, tf.values[0]),
+            .in_set => {
+                for (tf.values) |v| {
+                    if (std.mem.eql(u8, tv, v)) return true;
+                }
+                return false;
+            },
+        }
+    }
+
+    /// 第60轮：`LIKE` 匹配（`%` = 任意长度、`_` = 单字符，其余按字节精确）
+    fn likeMatch(text: []const u8, pat: []const u8) bool {
+        var ti: usize = 0;
+        var pi: usize = 0;
+        var star: ?usize = null;
+        var mark: usize = 0;
+        while (ti < text.len) {
+            if (pi < pat.len and (pat[pi] == '_' or pat[pi] == text[ti])) {
+                ti += 1;
+                pi += 1;
+            } else if (pi < pat.len and pat[pi] == '%') {
+                star = pi;
+                pi += 1;
+                mark = ti;
+            } else if (star) |sp| {
+                pi = sp + 1;
+                mark += 1;
+                ti = mark;
+            } else return false;
+        }
+        while (pi < pat.len and pat[pi] == '%') pi += 1;
+        return pi == pat.len;
+    }
+
     /// 第59轮（超级表）：组键里用 0x1f 分隔多个 tag 值，输出时换成空格并在末尾留一个分隔空格
     fn printStableKey(w: *std.Io.Writer, key: []const u8) !void {
         for (key) |ch| try w.writeByte(if (ch == 0x1f) ' ' else ch);
@@ -2491,15 +2531,20 @@ pub const Node = struct {
                 if (seen_mask & bit != 0) dup = true;
                 seen_mask |= bit;
             }
-            if (!dup and st.ntags > 0 and fcnt == st.ntags) {
+            // 第60轮：只有「全部 tag 都是 = 等值、且每个 tag 恰好一个条件」时才走哈希索引 O(1)
+            var all_eq = true;
+            for (stmt.tag_filters) |tf| {
+                if (tf.op != .eq) all_eq = false;
+            }
+            if (all_eq and !dup and st.ntags > 0 and fcnt == st.ntags) {
                 var vals: [engine_mod.max_tags][]const u8 = .{ "", "", "", "" };
-                for (fidx[0..fcnt], stmt.tag_filters) |gi, tf| vals[gi] = tf.value;
+                for (fidx[0..fcnt], stmt.tag_filters) |gi, tf| vals[gi] = if (tf.values.len > 0) tf.values[0] else "";
                 if (st.findChildIndex(vals[0..st.ntags])) |ci| try cand.append(self.gpa, ci);
             } else {
                 for (st.children.items, 0..) |*c, ci| {
                     var ok = true;
                     for (fidx[0..fcnt], stmt.tag_filters) |gi, tf| {
-                        if (!std.mem.eql(u8, c.tagValue(gi), tf.value)) {
+                        if (!tagCondMatch(c, gi, tf)) {
                             ok = false;
                             break;
                         }
@@ -3399,6 +3444,35 @@ pub fn clientCall(gpa: std.mem.Allocator, io: std.Io, addr_text: []const u8, cmd
     defer frame.deinit();
     if (frame.kind != .client_reply) return error.UnexpectedFrame;
     return gpa.dupe(u8, frame.payload());
+}
+
+test "第60轮 tag LIKE 匹配：% 任意长度、_ 单字符、其余精确（含空串/多通配）" {
+    // 前缀 / 后缀 / 包含
+    try std.testing.expect(Node.likeMatch("h1", "h%"));
+    try std.testing.expect(Node.likeMatch("h1", "%1"));
+    try std.testing.expect(Node.likeMatch("h1", "%h%"));
+    try std.testing.expect(Node.likeMatch("h1", "%"));
+    try std.testing.expect(!Node.likeMatch("h1", "i%"));
+    try std.testing.expect(!Node.likeMatch("h1", "%2"));
+    // 精确（无通配符）
+    try std.testing.expect(Node.likeMatch("h1", "h1"));
+    try std.testing.expect(!Node.likeMatch("h1", "h"));
+    try std.testing.expect(!Node.likeMatch("h1", "h11"));
+    // 单字符 _
+    try std.testing.expect(Node.likeMatch("h1", "_1"));
+    try std.testing.expect(Node.likeMatch("h1", "h_"));
+    try std.testing.expect(Node.likeMatch("h1", "__"));
+    try std.testing.expect(!Node.likeMatch("h1", "___"));
+    // 中间通配
+    try std.testing.expect(Node.likeMatch("abc", "a%c"));
+    try std.testing.expect(Node.likeMatch("abc", "a_c"));
+    try std.testing.expect(!Node.likeMatch("abc", "a%d"));
+    try std.testing.expect(Node.likeMatch("host-01", "host%-%1"));
+    // 空串边界
+    try std.testing.expect(Node.likeMatch("", "%"));
+    try std.testing.expect(Node.likeMatch("", ""));
+    try std.testing.expect(!Node.likeMatch("", "h%"));
+    try std.testing.expect(!Node.likeMatch("h1", ""));
 }
 
 test "parseListenAddr：IPv4 / IPv6 / 非法输入" {

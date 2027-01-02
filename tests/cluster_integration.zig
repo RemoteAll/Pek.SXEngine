@@ -91,7 +91,7 @@ const GroupInfo = struct {
 
 /// 从 `GROUPS` 输出里取指定组那一行
 fn groupInfo(io: std.Io, addr: []const u8, gid: u32) !GroupInfo {
-    const reply = try ctl(io, addr, "GROUPS");
+    const reply = try ctlRetry(io, addr, "GROUPS");
     defer gpa.free(reply);
     var want_buf: [24]u8 = undefined;
     const want = try std.fmt.bufPrint(&want_buf, "group={d} ", .{gid});
@@ -212,7 +212,7 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
     for (0..3) |i| {
         var buf: [128]u8 = undefined;
         const cmd = try std.fmt.bufPrint(&buf, "ADD_NODE {d} {s}", .{ i + 1, addrs[i] });
-        const reply = try ctl(io, addrs[li], cmd);
+        const reply = try ctlRetry(io, addrs[li], cmd);
         defer gpa.free(reply);
         if (!std.mem.startsWith(u8, reply, "OK")) {
             std.debug.print("ADD_NODE 回复异常：{s}\n", .{reply});
@@ -232,7 +232,7 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
 
     // 4) CREATE_VGROUP
     {
-        const reply = try ctl(io, addrs[li], "CREATE_VGROUP 1 1,2,3");
+        const reply = try ctlRetry(io, addrs[li], "CREATE_VGROUP 1 1,2,3");
         defer gpa.free(reply);
         if (!std.mem.startsWith(u8, reply, "OK")) return error.UnexpectedReply;
     }
@@ -279,7 +279,7 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
             "INSERT sensor_1 300 3.5",
         };
         for (cmds) |cmd| {
-            const reply = try ctl(io, addrs[via], cmd);
+            const reply = try ctlRetry(io, addrs[via], cmd);
             defer gpa.free(reply);
             if (!std.mem.startsWith(u8, reply, "OK")) {
                 std.debug.print("INSERT 回应异常：{s}\n", .{reply});
@@ -302,19 +302,19 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
         }.p);
     }
     {
-        const reply = try ctl(io, addrs[0], "AGG sensor_1 0 250");
+        const reply = try ctlRetry(io, addrs[0], "AGG sensor_1 0 250");
         defer gpa.free(reply);
         try std.testing.expect(std.mem.indexOf(u8, reply, "count=2") != null);
         try std.testing.expect(std.mem.indexOf(u8, reply, "sum=4") != null);
     }
     {
-        const reply = try ctl(io, addrs[0], "QUERY sensor_1 0 1000 10");
+        const reply = try ctlRetry(io, addrs[0], "QUERY sensor_1 0 1000 10");
         defer gpa.free(reply);
         try std.testing.expect(std.mem.indexOf(u8, reply, "OK n=3") != null);
     }
     // 第47轮（INTERVAL）：窗口聚合 —— window=200 → 桶 0（ts=100）与桶 200（ts=200,300）
     {
-        const reply = try ctl(io, addrs[0], "AGG sensor_1 0 1000 200");
+        const reply = try ctlRetry(io, addrs[0], "AGG sensor_1 0 1000 200");
         defer gpa.free(reply);
         try std.testing.expect(std.mem.indexOf(u8, reply, "buckets=2") != null);
         try std.testing.expect(std.mem.indexOf(u8, reply, "start=0 count=1") != null);
@@ -322,7 +322,7 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
     }
     // 第48轮（时间分区视图）：partition_ms=200 → 分区 [0,200) 1 点、[200,400) 2 点
     {
-        const reply = try ctl(io, addrs[0], "SHOW_PARTITIONS sensor_1 200");
+        const reply = try ctlRetry(io, addrs[0], "SHOW_PARTITIONS sensor_1 200");
         defer gpa.free(reply);
         try std.testing.expect(std.mem.indexOf(u8, reply, "partitions=2") != null);
         try std.testing.expect(std.mem.indexOf(u8, reply, "points=1") != null);
@@ -332,16 +332,16 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
 
     // 第45轮（TTL / 保留期）：DROP_BEFORE 删掉 ts < cutoff 的点（经 Raft 复制），随后写回保持后续 rows=4 口径
     {
-        const reply = try ctl(io, addrs[0], "DROP_BEFORE sensor_1 250");
+        const reply = try ctlRetry(io, addrs[0], "DROP_BEFORE sensor_1 250");
         defer gpa.free(reply);
         try std.testing.expect(std.mem.startsWith(u8, reply, "OK"));
-        const r2 = try ctl(io, addrs[0], "AGG sensor_1 0 1000");
+        const r2 = try ctlRetry(io, addrs[0], "AGG sensor_1 0 1000");
         defer gpa.free(r2);
         try std.testing.expect(std.mem.indexOf(u8, r2, "count=1") != null);
         try std.testing.expect(std.mem.indexOf(u8, r2, "first_ts=300") != null);
         const back = [_][]const u8{ "INSERT sensor_1 100 1.5", "INSERT sensor_1 200 2.5" };
         for (back) |cmd| {
-            const rr = try ctl(io, addrs[0], cmd);
+            const rr = try ctlRetry(io, addrs[0], cmd);
             defer gpa.free(rr);
             try std.testing.expect(std.mem.startsWith(u8, rr, "OK"));
         }
@@ -363,7 +363,7 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
         try std.testing.expect(new_vg_leader.? != killed);
 
         const survivor = (killed + 1) % 3;
-        const reply = try ctl(io, addrs[survivor], "INSERT sensor_1 400 4.5");
+        const reply = try ctlRetry(io, addrs[survivor], "INSERT sensor_1 400 4.5");
         defer gpa.free(reply);
         try std.testing.expect(std.mem.startsWith(u8, reply, "OK"));
 
@@ -399,7 +399,7 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
                 break;
             }
         }
-        const reply = try ctl(io, follower_addr, "ADD_NODE 9 127.0.0.1:7399");
+        const reply = try ctlRetry(io, follower_addr, "ADD_NODE 9 127.0.0.1:7399");
         defer gpa.free(reply);
         var buf: [64]u8 = undefined;
         const want = try std.fmt.bufPrint(&buf, "ERR not_leader leader={d}", .{li + 1});
@@ -421,7 +421,7 @@ test "3 节点集群：选主 / 元数据复制 / 非 leader 拒绝 / leader 宕
 
     // 新 leader 上继续写（ADD_NODE 4），活着两个节点都能看到 4 个节点
     {
-        const reply = try ctl(io, addrs[new_li], "ADD_NODE 4 127.0.0.1:7399");
+        const reply = try ctlRetry(io, addrs[new_li], "ADD_NODE 4 127.0.0.1:7399");
         defer gpa.free(reply);
         try std.testing.expect(std.mem.startsWith(u8, reply, "OK"));
     }
@@ -507,12 +507,12 @@ test "数据组快照 + WAL 截断后重启恢复（1 节点）" {
     {
         const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
         defer gpa.free(cmd);
-        const r = try ctl(io, addr, cmd);
+        const r = try ctlRetry(io, addr, cmd);
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
     {
-        const r = try ctl(io, addr, "CREATE_VGROUP 1 1");
+        const r = try ctlRetry(io, addr, "CREATE_VGROUP 1 1");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -529,7 +529,7 @@ test "数据组快照 + WAL 截断后重启恢复（1 节点）" {
     for (0..12) |k| {
         var buf: [96]u8 = undefined;
         const cmd = try std.fmt.bufPrint(&buf, "INSERT snap_t {d} {d}", .{ (k + 1) * 100, k + 1 });
-        const r = try ctl(io, addr, cmd);
+        const r = try ctlRetry(io, addr, cmd);
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -543,11 +543,11 @@ test "数据组快照 + WAL 截断后重启恢复（1 节点）" {
 
     // 4b) 第49轮（SST 落盘）：FLUSH_SST 命令可用（不足一块时 flushed=0，数据不受影响）
     {
-        const r = try ctl(io, addr, "FLUSH_SST snap_t 500");
+        const r = try ctlRetry(io, addr, "FLUSH_SST snap_t 500");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
         try std.testing.expect(std.mem.indexOf(u8, r, "flushed=0") != null);
-        const r2 = try ctl(io, addr, "AGG snap_t 0 100000");
+        const r2 = try ctlRetry(io, addr, "AGG snap_t 0 100000");
         defer gpa.free(r2);
         try std.testing.expect(std.mem.indexOf(u8, r2, "count=12") != null);
     }
@@ -626,12 +626,12 @@ test "自动 TTL：开启 ttl_ms 后 leader 周期提议 drop_before（1 节点�
     {
         const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
         defer gpa.free(cmd);
-        const r = try ctl(io, addr, cmd);
+        const r = try ctlRetry(io, addr, cmd);
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
     {
-        const r = try ctl(io, addr, "CREATE_VGROUP 1 1");
+        const r = try ctlRetry(io, addr, "CREATE_VGROUP 1 1");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -646,7 +646,7 @@ test "自动 TTL：开启 ttl_ms 后 leader 周期提议 drop_before（1 节点�
     for (0..3) |k| {
         var buf: [96]u8 = undefined;
         const cmd = try std.fmt.bufPrint(&buf, "INSERT ttl_auto {d} {d}", .{ 100 + k * 100, k + 1 });
-        const r = try ctl(io, addr, cmd);
+        const r = try ctlRetry(io, addr, cmd);
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -663,7 +663,7 @@ test "自动 TTL：开启 ttl_ms 后 leader 周期提议 drop_before（1 节点�
     {
         var buf: [96]u8 = undefined;
         const cmd = try std.fmt.bufPrint(&buf, "INSERT ttl_auto 9999999999999 42", .{});
-        const r = try ctl(io, addr, cmd);
+        const r = try ctlRetry(io, addr, cmd);
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -676,7 +676,7 @@ test "自动 TTL：开启 ttl_ms 后 leader 周期提议 drop_before（1 节点�
     }.p);
     sleepMs(io, 400); // 再过两个巡检周期，确认新数据没被误删
     {
-        const r = try ctl(io, addr, "AGG ttl_auto 0 99999999999999");
+        const r = try ctlRetry(io, addr, "AGG ttl_auto 0 99999999999999");
         defer gpa.free(r);
         try std.testing.expect(std.mem.indexOf(u8, r, "count=1") != null);
     }
@@ -728,12 +728,12 @@ test "自动 SST 落盘：内存点数超阈值后落段（查询不变），DRO
     {
         const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
         defer gpa.free(cmd);
-        const r = try ctl(io, addr, cmd);
+        const r = try ctlRetry(io, addr, cmd);
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
     {
-        const r = try ctl(io, addr, "CREATE_VGROUP 1 1");
+        const r = try ctlRetry(io, addr, "CREATE_VGROUP 1 1");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -754,7 +754,7 @@ test "自动 SST 落盘：内存点数超阈值后落段（查询不变），DRO
             const part = try std.fmt.bufPrint(&buf, " {d} 1", .{k * 10});
             try cmd.appendSlice(gpa, part);
         }
-        const r = try ctl(io, addr, cmd.items);
+        const r = try ctlRetry(io, addr, cmd.items);
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -771,13 +771,13 @@ test "自动 SST 落盘：内存点数超阈值后落段（查询不变），DRO
         }
     }.p);
     {
-        const r = try ctl(io, addr, "SHOW_TABLES 1");
+        const r = try ctlRetry(io, addr, "SHOW_TABLES 1");
         defer gpa.free(r);
         std.debug.print("集成测试：自动 SST 落盘 → {s}\n", .{r});
     }
     // 落盘后查询仍一致（段 + 内存）
     {
-        const r = try ctl(io, addr, "AGG sst_auto 0 100000");
+        const r = try ctlRetry(io, addr, "AGG sst_auto 0 100000");
         defer gpa.free(r);
         try std.testing.expect(std.mem.indexOf(u8, r, "count=3000") != null);
         try std.testing.expect(std.mem.indexOf(u8, r, "sum=3000") != null);
@@ -785,7 +785,7 @@ test "自动 SST 落盘：内存点数超阈值后落段（查询不变），DRO
 
     // DROP_TABLE：段文件也要一起删掉（sst 目录清空）
     {
-        const r = try ctl(io, addr, "DROP_TABLE sst_auto");
+        const r = try ctlRetry(io, addr, "DROP_TABLE sst_auto");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -848,12 +848,12 @@ test "自动 SST 落盘 + 重启：快照只带段清单，段仍在、内存不
     {
         const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
         defer gpa.free(cmd);
-        const r = try ctl(io, addr, cmd);
+        const r = try ctlRetry(io, addr, cmd);
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
     {
-        const r = try ctl(io, addr, "CREATE_VGROUP 1 1");
+        const r = try ctlRetry(io, addr, "CREATE_VGROUP 1 1");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -875,7 +875,7 @@ test "自动 SST 落盘 + 重启：快照只带段清单，段仍在、内存不
             const part = try std.fmt.bufPrint(&buf, " {d} 1", .{bi * 1000 + k});
             try cmd.appendSlice(gpa, part);
         }
-        const r = try ctl(io, addr, cmd.items);
+        const r = try ctlRetry(io, addr, cmd.items);
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -906,7 +906,7 @@ test "自动 SST 落盘 + 重启：快照只带段清单，段仍在、内存不
             const part = try std.fmt.bufPrint(&buf, " {d} 1", .{bi * 1000 + k});
             try cmd.appendSlice(gpa, part);
         }
-        const r = try ctl(io, addr, cmd.items);
+        const r = try ctlRetry(io, addr, cmd.items);
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -934,7 +934,7 @@ test "自动 SST 落盘 + 重启：快照只带段清单，段仍在、内存不
         }
     }.p);
     {
-        const r = try ctl(io, addr, "SHOW_TABLES 1");
+        const r = try ctlRetry(io, addr, "SHOW_TABLES 1");
         defer gpa.free(r);
         std.debug.print("集成测试：重启后 SHOW_TABLES → {s}\n", .{r});
         try std.testing.expect(std.mem.indexOf(u8, r, "rows=8000") != null);
@@ -954,7 +954,7 @@ test "自动 SST 落盘 + 重启：快照只带段清单，段仍在、内存不
     } else |_| {}
     try std.testing.expect(sst_files >= 1);
     {
-        const r = try ctl(io, addr, "SHOW_TABLES 1");
+        const r = try ctlRetry(io, addr, "SHOW_TABLES 1");
         defer gpa.free(r);
         const at = std.mem.indexOf(u8, r, "segs=") orelse return error.TestUnexpectedResult;
         var end = at + 5;
@@ -1006,12 +1006,12 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
     {
         const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
         defer gpa.free(cmd);
-        const r = try ctl(io, addr, cmd);
+        const r = try ctlRetry(io, addr, cmd);
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
     {
-        const r = try ctl(io, addr, "CREATE_VGROUP 1 1");
+        const r = try ctlRetry(io, addr, "CREATE_VGROUP 1 1");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -1026,7 +1026,7 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
     for (0..10) |k| {
         var buf: [128]u8 = undefined;
         const cmd = try std.fmt.bufPrint(&buf, "INSERT INTO sql_t VALUES ({d}, {d})", .{ k * 100, k });
-        const r = try ctl(io, addr, cmd);
+        const r = try ctlRetry(io, addr, cmd);
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
     }
@@ -1040,20 +1040,20 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
 
     // 聚合 + WHERE
     {
-        const r = try ctl(io, addr, "SELECT count(*), sum(v), avg(v), min(v), max(v) FROM sql_t WHERE ts >= 0 AND ts <= 900");
+        const r = try ctlRetry(io, addr, "SELECT count(*), sum(v), avg(v), min(v), max(v) FROM sql_t WHERE ts >= 0 AND ts <= 900");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=count,sum,avg,min,max rows=1\n"));
         try std.testing.expect(std.mem.indexOf(u8, r, "\n10 45 4.5 0 9") != null);
     }
     // SELECT * + BETWEEN + LIMIT
     {
-        const r = try ctl(io, addr, "select * from sql_t where ts BETWEEN 100 AND 300 limit 2");
+        const r = try ctlRetry(io, addr, "select * from sql_t where ts BETWEEN 100 AND 300 limit 2");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=ts,value rows=2\n100 1\n200 2"));
     }
     // INTERVAL 分桶（200ms → 5 个桶，每桶 2 点；sum = 1,5,9,13,17）
     {
-        const r = try ctl(io, addr, "SELECT count(*), sum(value) FROM sql_t WHERE ts >= 0 AND ts <= 1000 INTERVAL(200ms)");
+        const r = try ctlRetry(io, addr, "SELECT count(*), sum(value) FROM sql_t WHERE ts >= 0 AND ts <= 1000 INTERVAL(200ms)");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=start_ts,count,sum rows=5"));
         try std.testing.expect(std.mem.indexOf(u8, r, "\n0 2 1\n") != null);
@@ -1061,20 +1061,20 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
     }
     // 严格不等号：ts > 100 AND ts < 900 → ts 200..800 共 7 点
     {
-        const r = try ctl(io, addr, "SELECT count(*) FROM sql_t WHERE ts > 100 AND ts < 900");
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t WHERE ts > 100 AND ts < 900");
         defer gpa.free(r);
         try std.testing.expect(std.mem.indexOf(u8, r, "\n7") != null);
     }
     // 语法错误 → 明确中文报错（不是崩/不是静默）
     {
-        const r = try ctl(io, addr, "SELECT count(*) FROM sql_t WHERE v > 1");
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t WHERE v > 1");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "ERR SQL 解析失败："));
         try std.testing.expect(std.mem.indexOf(u8, r, "ts") != null);
     }
     // SQL 写入后旧接口也查得到
     {
-        const r = try ctl(io, addr, "AGG sql_t 0 1000");
+        const r = try ctlRetry(io, addr, "AGG sql_t 0 1000");
         defer gpa.free(r);
         try std.testing.expect(std.mem.indexOf(u8, r, "count=10") != null);
     }
@@ -1551,6 +1551,185 @@ test "第59轮 超级表查询补全：多 tag GROUP BY + SELECT * FROM stable �
         try std.testing.expect(std.mem.indexOf(u8, r, "\n70") != null);
     }
     std.debug.print("集成测试：超级表查询补全（多 tag GROUP BY / SELECT * 合并 / 全 tag 过滤 O(1)）全部符合预期\n", .{});
+}
+
+test "第60轮 超级表 tag 过滤增强：!= / LIKE / IN（1 节点）" {
+    _ = @import("test_options").rerun_nonce;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var port: u16 = 0;
+    {
+        const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try any.listen(io, .{ .reuse_address = true });
+        port = srv.socket.address.getPort();
+        srv.deinit(io);
+    }
+    const addr = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{port});
+    defer gpa.free(addr);
+    const dir = "zig-test-tmp/sx-it-st60";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const peers = [_]node_mod.PeerAddr{.{ .id = 1, .addr = addr }};
+    const node: ?*node_mod.Node = try node_mod.Node.start(gpa, io, .{
+        .id = 1,
+        .listen = addr,
+        .peers = &peers,
+        .data_dir = dir,
+        .tick_ms = 20,
+        .wal_sync = .strict,
+    });
+    defer if (node) |n| n.stop();
+
+    const cc = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addr };
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "STATUS") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "role=leader") != null;
+        }
+    }.p);
+    {
+        const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
+        defer gpa.free(cmd);
+        const r = try ctlRetry(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    {
+        const r = try ctlRetry(io, addr, "CREATE_VGROUP 1 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const gi = groupInfo(x.io, x.addr, 1) catch return false;
+            return gi.role == .leader;
+        }
+    }.p);
+    {
+        const r = try ctlRetry(io, addr, "CREATE STABLE st (cpu, mem) TAGS (host, idc)");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+
+    // h1/i1（ts 0、100，cpu 1+2）、h2/i1（cpu 5）、h3/i2（cpu 7）
+    const rows = [_]struct { tags: []const u8, ts: i64, cpu: i64, mem: i64 }{
+        .{ .tags = "'h1', 'i1'", .ts = 0, .cpu = 1, .mem = 10 },
+        .{ .tags = "'h1', 'i1'", .ts = 100, .cpu = 2, .mem = 20 },
+        .{ .tags = "'h2', 'i1'", .ts = 0, .cpu = 5, .mem = 50 },
+        .{ .tags = "'h3', 'i2'", .ts = 0, .cpu = 7, .mem = 70 },
+    };
+    for (rows) |r0| {
+        var buf: [200]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "INSERT INTO st TAGS ({s}) VALUES ({d}, {d}, {d})", .{ r0.tags, r0.ts, r0.cpu, r0.mem });
+        const r = try ctlRetry(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "SELECT count(*) FROM st") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "rows=1") != null and std.mem.indexOf(u8, r, "\n4") != null;
+        }
+    }.p);
+
+    // `!=`：host != 'h1' → h2/i1 + h3/i2（2 行，cpu = 5+7 = 12）
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*), sum(cpu) FROM st WHERE host != 'h1'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=count,sum rows=1\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n2 12") != null);
+    }
+    // `!=` + 等值混合：host != 'h1' AND idc = 'i1' → 只剩 h2/i1（cpu 5）
+    {
+        const r = try ctlRetry(io, addr, "SELECT sum(cpu) FROM st WHERE host != 'h1' AND idc = 'i1'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n5") != null);
+    }
+    // LIKE 前缀：'h%' → 全部 4 行；'h_' → 也都是（host 都是 2 字符）
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM st WHERE host LIKE 'h%'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n4") != null);
+    }
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM st WHERE host LIKE 'h_'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n4") != null);
+    }
+    // LIKE 不匹配：'h_' 遇到 3 字符 host 就不过（用 idc 试：'i%' 命中、'x%' 不命中）
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM st WHERE idc LIKE 'i%'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n4") != null);
+    }
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM st WHERE idc LIKE 'x%'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=count rows=0"));
+    }
+    // LIKE + 等值：host LIKE 'h_' AND idc = 'i2' → h3/i2（mem 70）
+    {
+        const r = try ctlRetry(io, addr, "SELECT sum(mem) FROM st WHERE host LIKE 'h_' AND idc = 'i2'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n70") != null);
+    }
+    // IN：('h1','h3') → 3 行（h1 两行 + h3 一行）；单值 ('h3') → mem 70
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*), sum(cpu) FROM st WHERE host IN ('h1','h3')");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=count,sum rows=1\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n3 10") != null);
+    }
+    {
+        const r = try ctlRetry(io, addr, "SELECT sum(mem) FROM st WHERE host IN ('h3')");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n70") != null);
+    }
+    // IN 不存在的值 → 0 行
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM st WHERE host IN ('h9','h8')");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=count rows=0"));
+    }
+    // tag 过滤 + GROUP BY：host IN ('h1','h3') GROUP BY host → h1 2 行 / h3 1 行
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM st WHERE host IN ('h1','h3') GROUP BY host");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,count rows=2"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh1 2\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh3 1") != null);
+    }
+    // SELECT * + `!=`：只剩 h2/i1 与 h3/i2 两行
+    {
+        const r = try ctlRetry(io, addr, "SELECT * FROM st WHERE host != 'h1'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,idc,ts,cpu,mem rows=2\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh2 i1 0 5 50") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh3 i2 0 7 70") != null);
+    }
+    // 全 tag 等值过滤仍走哈希索引 O(1)（回归确认）
+    {
+        const r = try ctlRetry(io, addr, "SELECT sum(cpu) FROM st WHERE host = 'h1' AND idc = 'i1'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n3") != null);
+    }
+    // 语法错误要明确：IN 缺右括号 / LIKE 缺字符串字面量
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM st WHERE host IN ('h1'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "ERR SQL 解析失败"));
+    }
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM st WHERE host LIKE h1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "ERR SQL 解析失败"));
+    }
+    std.debug.print("集成测试：tag 过滤增强（!= / LIKE / IN + 混合条件）全部符合预期\n", .{});
 }
 
 /// 带重试的 ctl（Windows 回环偶发 CONNECTION_ABORTED，测试里容几次重试）

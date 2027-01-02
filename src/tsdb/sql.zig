@@ -46,10 +46,24 @@ pub const Proj = union(enum) {
     agg: AggProj,
 };
 
-/// 第57轮（超级表）：tag 等值过滤 `WHERE host = 'h1'`
+/// 第60轮（超级表）：tag 条件的比较方式
+pub const TagOp = enum {
+    /// `host = 'h1'`
+    eq,
+    /// `host != 'h1'`
+    ne,
+    /// `host LIKE 'h%'`（`%` 任意长度、`_` 单字符）
+    like,
+    /// `host IN ('h1','h2')`
+    in_set,
+};
+
+/// 第57轮（超级表）：tag 条件 `WHERE host = 'h1'`；第60轮扩展到 `!=` / `LIKE` / `IN`
 pub const TagCond = struct {
     name: []u8,
-    value: []u8,
+    op: TagOp = .eq,
+    /// eq / ne / like：恰好 1 个；in_set：1..N 个
+    values: [][]u8,
 };
 
 /// 第56轮（多列 schema）：一个聚合投影 —— 函数 + 列名（`col = null` = `*`/未指定）
@@ -85,7 +99,8 @@ pub const Stmt = struct {
         gpa.free(self.projs);
         for (self.tag_filters) |tf| {
             gpa.free(tf.name);
-            gpa.free(tf.value);
+            for (tf.values) |v| gpa.free(v);
+            gpa.free(tf.values);
         }
         gpa.free(self.tag_filters);
         for (self.group_bys) |g| gpa.free(g);
@@ -150,7 +165,7 @@ pub const CreateStableResult = union(enum) { ok: CreateStableStmt, fail: []u8 };
 
 // ------------------------- 词法 -------------------------
 
-const TokKind = enum { ident, number, string, star, comma, lparen, rparen, op_ge, op_le, op_gt, op_lt, op_eq, bad, end };
+const TokKind = enum { ident, number, string, star, comma, lparen, rparen, op_ge, op_le, op_gt, op_lt, op_eq, op_ne, bad, end };
 
 const Tok = struct {
     kind: TokKind,
@@ -214,6 +229,13 @@ const Scanner = struct {
                 self.pos += 1;
                 self.last_end = self.pos;
                 return .{ .kind = .op_eq, .text = self.line[start..self.pos] };
+            },
+            '!' => {
+                // 第60轮（超级表）：`!=`（单独的 `!` 不合法）
+                if (self.pos + 1 < self.line.len and self.line[self.pos + 1] == '=') self.pos += 2 else self.pos += 1;
+                self.last_end = self.pos;
+                if (self.pos - start == 2) return .{ .kind = .op_ne, .text = self.line[start..self.pos] };
+                return .{ .kind = .bad, .text = self.line[start..self.pos] };
             },
             else => {},
         }
@@ -330,7 +352,8 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
         if (table) |t| gpa.free(t);
         for (tag_filters.items) |tf| {
             gpa.free(tf.name);
-            gpa.free(tf.value);
+            for (tf.values) |v| gpa.free(v);
+            gpa.free(tf.values);
         }
         tag_filters.deinit(gpa);
         for (group_bys.items) |g| gpa.free(g);
@@ -469,6 +492,37 @@ fn narrowUntil(stmt: *Stmt, v: i64) void {
     stmt.until = if (stmt.until) |u| @min(u, v) else v;
 }
 
+/// 第60轮（超级表）：解析 tag 条件右侧的值 —— `= / != / LIKE` 取 1 个字符串，
+/// `IN` 取 `('a', 'b', …)`。返回非 null = 错误信息（gpa 分配）。
+fn parseTagValues(
+    gpa: std.mem.Allocator,
+    sc: *Scanner,
+    tag_name: []const u8,
+    opk: TagOp,
+    out: *std.ArrayList([]u8),
+) error{OutOfMemory}!?[]u8 {
+    if (opk == .in_set) {
+        const lp = sc.next();
+        if (lp.kind != .lparen)
+            return try std.fmt.allocPrint(gpa, "tag {s} 的 IN 后面需要括号，如 IN ('h1','h2')（实际：{s}）", .{ tag_name, tokText(lp) });
+        while (true) {
+            const v = sc.next();
+            if (v.kind != .string)
+                return try std.fmt.allocPrint(gpa, "IN 列表里需要字符串字面量，如 IN ('h1','h2')（实际：{s}）", .{tokText(v)});
+            try out.append(gpa, try gpa.dupe(u8, v.text));
+            const sep = sc.next();
+            if (sep.kind == .comma) continue;
+            if (sep.kind == .rparen) return null;
+            return try std.fmt.allocPrint(gpa, "IN 列表里需要逗号或右括号（实际：{s}）", .{tokText(sep)});
+        }
+    }
+    const val = sc.next();
+    if (val.kind != .string)
+        return try std.fmt.allocPrint(gpa, "tag {s} 的值需要字符串字面量，如 {s} = 'h1'（实际：{s}）", .{ tag_name, tag_name, tokText(val) });
+    try out.append(gpa, try gpa.dupe(u8, val.text));
+    return null;
+}
+
 /// 解析 WHERE 里的条件（可多个 AND）：`ts` 的比较/BETWEEN，或 `tag = '值'`
 /// 返回非 null = 错误信息（gpa 分配）。
 fn parseWhere(gpa: std.mem.Allocator, sc: *Scanner, stmt: *Stmt, tfs: *std.ArrayList(TagCond)) error{OutOfMemory}!?[]u8 {
@@ -478,16 +532,38 @@ fn parseWhere(gpa: std.mem.Allocator, sc: *Scanner, stmt: *Stmt, tfs: *std.Array
             return try std.fmt.allocPrint(gpa, "WHERE 需要列名（ts 或 tag 名，实际：{s}）", .{tokText(col)});
         if (!std.ascii.eqlIgnoreCase(col.text, "ts")) {
             // 第57轮（超级表）：tag 等值条件 `WHERE host = 'h1'`
+            // 第60轮：扩展 `!=` / `LIKE 'h%'` / `IN ('h1','h2')`
             const op = sc.next();
-            if (op.kind != .op_eq)
-                return try std.fmt.allocPrint(gpa, "非 ts 列只支持 tag 等值过滤：{s} = '值'（实际：{s}）", .{ col.text, tokText(op) });
-            const val = sc.next();
-            if (val.kind != .string)
-                return try std.fmt.allocPrint(gpa, "tag {s} 的值需要字符串字面量，如 {s} = 'h1'（实际：{s}）", .{ col.text, col.text, tokText(val) });
+            var opk: TagOp = .eq;
+            if (op.kind == .op_eq) {
+                opk = .eq;
+            } else if (op.kind == .op_ne) {
+                opk = .ne;
+            } else if (op.kind == .ident and std.ascii.eqlIgnoreCase(op.text, "like")) {
+                opk = .like;
+            } else if (op.kind == .ident and std.ascii.eqlIgnoreCase(op.text, "in")) {
+                opk = .in_set;
+            } else {
+                return try std.fmt.allocPrint(gpa, "非 ts 列（tag {s}）只支持 = / != / LIKE '值' / IN ('值',…)，实际运算符：{s}", .{ col.text, tokText(op) });
+            }
+            var vals: std.ArrayList([]u8) = .empty;
+            errdefer {
+                for (vals.items) |v| gpa.free(v);
+                vals.deinit(gpa);
+            }
+            if (try parseTagValues(gpa, sc, col.text, opk, &vals)) |msg| {
+                for (vals.items) |v| gpa.free(v);
+                vals.deinit(gpa);
+                return msg;
+            }
             const nm = try gpa.dupe(u8, col.text);
-            errdefer gpa.free(nm);
-            const vv = try gpa.dupe(u8, val.text);
-            try tfs.append(gpa, .{ .name = nm, .value = vv });
+            const owned_vals = try vals.toOwnedSlice(gpa);
+            tfs.append(gpa, .{ .name = nm, .op = opk, .values = owned_vals }) catch |e| {
+                gpa.free(nm);
+                for (owned_vals) |v| gpa.free(v);
+                gpa.free(owned_vals);
+                return e;
+            };
         } else {
             const op = sc.next();
             if (op.kind == .ident and std.ascii.eqlIgnoreCase(op.text, "between")) {
@@ -928,7 +1004,7 @@ test "SQL 解析：错误输入给出明确中文报错" {
     try Bad.expectFail("SELECT count(*) FROM", "表名");
     try Bad.expectFail("SELECT * FROM t INTERVAL(10s)", "只能和聚合函数");
     try Bad.expectFail("SELECT count(*), * FROM t", "不能与其它列");
-    try Bad.expectFail("SELECT * FROM t WHERE v > 1", "tag 等值过滤");
+    try Bad.expectFail("SELECT * FROM t WHERE v > 1", "只支持 = / != / LIKE");
     try Bad.expectFail("SELECT * FROM t WHERE ts BETWEEN 20 AND 10", "范围倒挂");
     try Bad.expectFail("SELECT count(*) FROM t INTERVAL(0s)", "必须大于 0");
     try Bad.expectFail("SELECT count(*) FROM t INTERVAL(abc)", "INTERVAL 值非法");
@@ -1182,10 +1258,51 @@ test "第57轮 SQL 解析：CREATE STABLE / INSERT TAGS / tag 过滤 / GROUP BY"
                 defer s.deinit(gpa);
                 try std.testing.expectEqual(@as(usize, 1), s.tag_filters.len);
                 try std.testing.expectEqualStrings("host", s.tag_filters[0].name);
-                try std.testing.expectEqualStrings("h1", s.tag_filters[0].value);
+                try std.testing.expectEqualStrings("h1", s.tag_filters[0].values[0]);
+                try std.testing.expectEqual(TagOp.eq, s.tag_filters[0].op);
                 try std.testing.expectEqual(@as(?i64, 0), s.since);
                 try std.testing.expectEqual(@as(usize, 1), s.group_bys.len);
                 try std.testing.expectEqualStrings("idc", s.group_bys[0]);
+            },
+        }
+    }
+
+    // 第60轮（超级表）：tag 的 `!=` / `LIKE` / `IN` 条件
+    {
+        var r = try parseSelect(gpa, "SELECT count(*) FROM st WHERE host != 'h1' AND idc LIKE 'i%' AND host IN ('h2', 'h3', 'h4')");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*s| {
+                defer s.deinit(gpa);
+                try std.testing.expectEqual(@as(usize, 3), s.tag_filters.len);
+                try std.testing.expectEqual(TagOp.ne, s.tag_filters[0].op);
+                try std.testing.expectEqualStrings("h1", s.tag_filters[0].values[0]);
+                try std.testing.expectEqual(TagOp.like, s.tag_filters[1].op);
+                try std.testing.expectEqualStrings("i%", s.tag_filters[1].values[0]);
+                try std.testing.expectEqual(TagOp.in_set, s.tag_filters[2].op);
+                try std.testing.expectEqual(@as(usize, 3), s.tag_filters[2].values.len);
+                try std.testing.expectEqualStrings("h2", s.tag_filters[2].values[0]);
+                try std.testing.expectEqualStrings("h4", s.tag_filters[2].values[2]);
+            },
+        }
+    }
+    // IN 单个值也能用；LIKE 不带通配符就是精确匹配
+    {
+        var r = try parseSelect(gpa, "SELECT count(*) FROM st WHERE host IN ('h1') AND idc LIKE 'i1'");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*s| {
+                defer s.deinit(gpa);
+                try std.testing.expectEqual(@as(usize, 1), s.tag_filters[0].values.len);
+                try std.testing.expectEqual(TagOp.in_set, s.tag_filters[0].op);
+                try std.testing.expectEqual(TagOp.like, s.tag_filters[1].op);
+                try std.testing.expectEqualStrings("i1", s.tag_filters[1].values[0]);
             },
         }
     }
@@ -1216,7 +1333,12 @@ test "第57轮 SQL 解析：CREATE STABLE / INSERT TAGS / tag 过滤 / GROUP BY"
         .{ .line = "INSERT INTO st TAGS ('a' 'b') VALUES (1, 2)", .needle = "逗号或右括号" },
         .{ .line = "SELECT avg(cpu) FROM st WHERE host = h1", .needle = "需要字符串字面量" },
         .{ .line = "SELECT avg(cpu) FROM st WHERE host = 3", .needle = "需要字符串字面量" },
-        .{ .line = "SELECT avg(cpu) FROM st WHERE host", .needle = "tag 等值过滤" },
+        .{ .line = "SELECT avg(cpu) FROM st WHERE host", .needle = "只支持 = / != / LIKE" },
+        .{ .line = "SELECT avg(cpu) FROM st WHERE host LIKE h1", .needle = "需要字符串字面量" },
+        .{ .line = "SELECT avg(cpu) FROM st WHERE host IN 'h1'", .needle = "IN 后面需要括号" },
+        .{ .line = "SELECT avg(cpu) FROM st WHERE host IN (h1)", .needle = "IN 列表里需要字符串字面量" },
+        .{ .line = "SELECT avg(cpu) FROM st WHERE host IN ('h1' 'h2')", .needle = "IN 列表里需要逗号或右括号" },
+        .{ .line = "SELECT avg(cpu) FROM st WHERE host ! 'h1'", .needle = "只支持 = / != / LIKE" },
         .{ .line = "SELECT avg(cpu) FROM st GROUP BY", .needle = "GROUP BY 后面需要 tag 名" },
         .{ .line = "SELECT avg(cpu) FROM st GROUP BY a, b, c, d, e", .needle = "tag 太多" },
     };
