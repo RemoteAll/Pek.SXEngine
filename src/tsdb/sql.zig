@@ -18,6 +18,8 @@
 //!   `<col>` 是列名（`*` 或省略 → 第 0 列；`v`/`value`/`val` 也指第 0 列）
 //! - 一个查询里的聚合只能针对同一列（多列请分开查）
 //! - `<cond>`：`ts >= A`、`ts > A`、`ts <= B`、`ts < B`、`ts = X`，可用 `AND` 连接；也支持 `ts BETWEEN A AND B`（闭区间）
+//! - 第74轮：`<数值列> <比较符> <数字>` 值列过滤（`WHERE v > 100 AND v < 200`）——
+//!   同一个数值列最多 4 条 AND；右边是数字才算值列条件（字符串仍是 tag 条件）
 //! - `<dur>`：`1000`（毫秒）、`500ms`、`10s`、`5m`、`1h`、`1d`
 //!
 //! 列名 → 列下标的解析在 `cluster/node.zig`（那里能看到表 schema）；本文件只做词法/语法。
@@ -68,6 +70,13 @@ pub const TagOp = enum {
     in_set,
 };
 
+/// 第74轮（值列过滤）：`WHERE v > 100` / `mem <= 50` —— 数值列的比较条件（同一个列可多条 AND）
+pub const ValCond = struct {
+    name: []u8,
+    op: engine_mod.Engine.ValOp,
+    rhs: f64,
+};
+
 /// 第57轮（超级表）：tag 条件 `WHERE host = 'h1'`；第60轮扩展到 `!=` / `LIKE` / `IN`
 pub const TagCond = struct {
     name: []u8,
@@ -103,6 +112,8 @@ pub const Stmt = struct {
     distinct_col: ?[]u8 = null,
     /// 第57轮（超级表）：tag 等值过滤（多个 AND 收窄）
     tag_filters: []TagCond = &.{},
+    /// 第74轮（值列过滤）：`WHERE v > 100` 这类数值列条件（同一个数值列、最多 4 条 AND）
+    val_filters: []ValCond = &.{},
     /// 第59轮（超级表）：`GROUP BY <tag>[, <tag>…]`（最多 max_tags 个）
     group_bys: [][]u8 = &.{},
 
@@ -120,6 +131,8 @@ pub const Stmt = struct {
             gpa.free(tf.values);
         }
         gpa.free(self.tag_filters);
+        for (self.val_filters) |vf| gpa.free(vf.name);
+        gpa.free(self.val_filters);
         for (self.group_bys) |g| gpa.free(g);
         gpa.free(self.group_bys);
         self.* = undefined;
@@ -361,6 +374,7 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
     var projs: std.ArrayList(Proj) = .empty;
     var table: ?[]u8 = null;
     var tag_filters: std.ArrayList(TagCond) = .empty;
+    var val_filters: std.ArrayList(ValCond) = .empty; // 第74轮：值列过滤
     var group_bys: std.ArrayList([]u8) = .empty;
     var distinct_col: ?[]u8 = null; // 第71轮：SELECT DISTINCT <col>
     var committed = false;
@@ -378,6 +392,8 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
             gpa.free(tf.values);
         }
         tag_filters.deinit(gpa);
+        for (val_filters.items) |vf| gpa.free(vf.name);
+        val_filters.deinit(gpa);
         for (group_bys.items) |g| gpa.free(g);
         group_bys.deinit(gpa);
     };
@@ -520,7 +536,7 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
         if (t.kind == .end) break;
         if (t.kind != .ident) return .{ .fail = try std.fmt.allocPrint(gpa, "子句无法识别：{s}（支持 WHERE / INTERVAL(...) / LIMIT / OFFSET / ORDER BY ts）", .{tokText(t)}) };
         if (std.ascii.eqlIgnoreCase(t.text, "where")) {
-            if (try parseWhere(gpa, &sc, &stmt, &tag_filters)) |msg| return .{ .fail = msg };
+            if (try parseWhere(gpa, &sc, &stmt, &tag_filters, &val_filters)) |msg| return .{ .fail = msg };
             continue;
         }
         if (std.ascii.eqlIgnoreCase(t.text, "group")) {
@@ -601,6 +617,7 @@ pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!
 
     stmt.projs = try projs.toOwnedSlice(gpa);
     stmt.tag_filters = try tag_filters.toOwnedSlice(gpa);
+    stmt.val_filters = try val_filters.toOwnedSlice(gpa);
     stmt.group_bys = try group_bys.toOwnedSlice(gpa);
     distinct_col = null; // 所有权已交给 stmt
     if (has_last_row) { // 第70轮：LAST_ROW(*) = 最新一行
@@ -652,7 +669,13 @@ fn parseTagValues(
 
 /// 解析 WHERE 里的条件（可多个 AND）：`ts` 的比较/BETWEEN，或 `tag = '值'`
 /// 返回非 null = 错误信息（gpa 分配）。
-fn parseWhere(gpa: std.mem.Allocator, sc: *Scanner, stmt: *Stmt, tfs: *std.ArrayList(TagCond)) error{OutOfMemory}!?[]u8 {
+fn parseWhere(
+    gpa: std.mem.Allocator,
+    sc: *Scanner,
+    stmt: *Stmt,
+    tfs: *std.ArrayList(TagCond),
+    vfs: *std.ArrayList(ValCond),
+) error{OutOfMemory}!?[]u8 {
     while (true) {
         const col = sc.next();
         if (col.kind != .ident)
@@ -660,7 +683,71 @@ fn parseWhere(gpa: std.mem.Allocator, sc: *Scanner, stmt: *Stmt, tfs: *std.Array
         if (!std.ascii.eqlIgnoreCase(col.text, "ts")) {
             // 第57轮（超级表）：tag 等值条件 `WHERE host = 'h1'`
             // 第60轮：扩展 `!=` / `LIKE 'h%'` / `IN ('h1','h2')`
+            // 第74轮（值列过滤）：`WHERE v > 100` / `mem <= 50` —— 比较符右边是**数字**就是值列条件，
+            // 是字符串就还是 tag 条件（`host = 'h1'`）
             const op = sc.next();
+            const vop: ?engine_mod.Engine.ValOp = switch (op.kind) {
+                .op_eq => .eq,
+                .op_ne => .ne,
+                .op_lt => .lt,
+                .op_le => .le,
+                .op_gt => .gt,
+                .op_ge => .ge,
+                else => null,
+            };
+            var cond_done = false;
+            if (vop) |vo| {
+                const rhs = sc.next();
+                if (rhs.kind == .number) {
+                    const rv = std.fmt.parseFloat(f64, rhs.text) catch |e| return try std.fmt.allocPrint(
+                        gpa,
+                        "值列过滤的数值非法：{s}（{s}）",
+                        .{ rhs.text, @errorName(e) },
+                    );
+                    if (!std.math.isFinite(rv)) return try std.fmt.allocPrint(gpa, "值列过滤的数值必须是有限数（实际：{s}）", .{rhs.text});
+                    if (vfs.items.len >= engine_mod.Engine.max_val_cmps) return try std.fmt.allocPrint(
+                        gpa,
+                        "值列过滤条件太多（最多 {d} 个）",
+                        .{engine_mod.Engine.max_val_cmps},
+                    );
+                    const nm = try gpa.dupe(u8, col.text);
+                    vfs.append(gpa, .{ .name = nm, .op = vo, .rhs = rv }) catch |e| {
+                        gpa.free(nm);
+                        return e;
+                    };
+                    cond_done = true;
+                } else if (rhs.kind == .string and (op.kind == .op_eq or op.kind == .op_ne)) {
+                    // `host = 'h1'` / `host != 'h1'`（tag 条件）：值已读出来 → 直接建 TagCond。
+                    // **不能 sc.unread(rhs)**：unread 用 `last_end - text.len` 回退，
+                    // 而字符串 token 的 text 不带引号 → 位置会落进引号里（实测解析失败）
+                    const nm = try gpa.dupe(u8, col.text);
+                    const vals = try gpa.alloc([]u8, 1);
+                    errdefer {
+                        gpa.free(nm);
+                        gpa.free(vals);
+                    }
+                    vals[0] = try gpa.dupe(u8, rhs.text);
+                    tfs.append(gpa, .{ .name = nm, .op = if (op.kind == .op_eq) .eq else .ne, .values = vals }) catch |e| {
+                        gpa.free(vals[0]);
+                        gpa.free(vals);
+                        gpa.free(nm);
+                        return e;
+                    };
+                    cond_done = true;
+                } else {
+                    return try std.fmt.allocPrint(
+                        gpa,
+                        "值列过滤 `{s} {s} <数字>` 右边需要数字（实际：{s}）；tag 条件的值需要字符串字面量（如 {s} = 'h1'），或 LIKE / IN",
+                        .{ col.text, op.text, tokText(rhs), col.text },
+                    );
+                }
+            }
+            if (cond_done) {
+                const nx0 = sc.next();
+                if (nx0.kind == .ident and std.ascii.eqlIgnoreCase(nx0.text, "and")) continue;
+                sc.unread(nx0);
+                break;
+            }
             var opk: TagOp = .eq;
             if (op.kind == .op_eq) {
                 opk = .eq;
@@ -1192,6 +1279,39 @@ test "SQL 解析：SELECT * / 聚合 / WHERE / INTERVAL / LIMIT 正常解析" {
         }
     }
 
+    // 4a4) 第74轮：值列过滤 `WHERE v > 2.5 AND v <= 100`
+    {
+        var r = try parseSelect(gpa, "SELECT count(*) FROM s7 WHERE ts >= 1 AND v > 2.5 AND v <= 100");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expectEqual(@as(usize, 2), st.val_filters.len);
+                try std.testing.expectEqualStrings("v", st.val_filters[0].name);
+                try std.testing.expectEqual(@as(f64, 2.5), st.val_filters[0].rhs);
+                try std.testing.expectEqual(@as(f64, 100.0), st.val_filters[1].rhs);
+                try std.testing.expectEqual(@as(?i64, 1), st.since);
+            },
+        }
+        // tag 条件（字符串）与值列条件（数字）可同时出现
+        var r2 = try parseSelect(gpa, "SELECT count(*) FROM st WHERE host = 'h1' AND cpu >= 50");
+        switch (r2) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expectEqual(@as(usize, 1), st.tag_filters.len);
+                try std.testing.expectEqual(@as(usize, 1), st.val_filters.len);
+                try std.testing.expectEqualStrings("cpu", st.val_filters[0].name);
+            },
+        }
+    }
+
     // 4b) 第65轮：ORDER BY ts [ASC|DESC] + OFFSET
     {
         var r = try parseSelect(gpa, "SELECT * FROM s5 WHERE ts >= 1 ORDER BY ts DESC LIMIT 3 OFFSET 2");
@@ -1273,7 +1393,11 @@ test "SQL 解析：错误输入给出明确中文报错" {
     try Bad.expectFail("SELECT count(*) FROM", "表名");
     try Bad.expectFail("SELECT * FROM t INTERVAL(10s)", "只能和聚合函数");
     try Bad.expectFail("SELECT count(*), * FROM t", "不能与其它列");
-    try Bad.expectFail("SELECT * FROM t WHERE v > 1", "只支持 = / != / LIKE");
+    // 第74轮：值列过滤（`v > 1` 现在是合法条件；右边是字符串才走 tag，tag 不支持 > <）
+    try Bad.expectFail("SELECT * FROM t WHERE v >", "右边需要数字");
+    try Bad.expectFail("SELECT * FROM t WHERE v > abc", "右边需要数字");
+    try Bad.expectFail("SELECT * FROM st WHERE host > 'h1'", "右边需要数字");
+    try Bad.expectFail("SELECT * FROM t WHERE v > 1 AND v > 2 AND v > 3 AND v > 4 AND v > 5", "值列过滤条件太多");
     try Bad.expectFail("SELECT * FROM t WHERE ts BETWEEN 20 AND 10", "范围倒挂");
     try Bad.expectFail("SELECT count(*) FROM t INTERVAL(0s)", "必须大于 0");
     try Bad.expectFail("SELECT count(*) FROM t INTERVAL(abc)", "INTERVAL 值非法");
@@ -1613,7 +1737,8 @@ test "第57轮 SQL 解析：CREATE STABLE / INSERT TAGS / tag 过滤 / GROUP BY"
         .{ .line = "INSERT INTO st TAGS (h1) VALUES (1, 2)", .needle = "字符串字面量" },
         .{ .line = "INSERT INTO st TAGS ('a' 'b') VALUES (1, 2)", .needle = "逗号或右括号" },
         .{ .line = "SELECT avg(cpu) FROM st WHERE host = h1", .needle = "需要字符串字面量" },
-        .{ .line = "SELECT avg(cpu) FROM st WHERE host = 3", .needle = "需要字符串字面量" },
+        // 第74轮：`host = 3` 现在是**值列过滤**（数字 → 数值比较），不再报「需要字符串字面量」；
+        // 超级表上的值列过滤在 node 侧拒绝（`ERR 超级表暂不支持值列过滤`）
         .{ .line = "SELECT avg(cpu) FROM st WHERE host", .needle = "只支持 = / != / LIKE" },
         .{ .line = "SELECT avg(cpu) FROM st WHERE host LIKE h1", .needle = "需要字符串字面量" },
         .{ .line = "SELECT avg(cpu) FROM st WHERE host IN 'h1'", .needle = "IN 后面需要括号" },

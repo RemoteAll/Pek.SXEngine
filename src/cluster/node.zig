@@ -2547,6 +2547,10 @@ pub const Node = struct {
         aw: *std.Io.Writer.Allocating,
         mark: []const u8,
     ) ![]u8 {
+        // 第74轮：值列过滤暂只做单表（超级表要跨子表展开，留给以后）
+        if (stmt.val_filters.len > 0)
+            return std.fmt.allocPrint(self.gpa, "ERR 超级表暂不支持值列过滤（WHERE <数值列> ...），请对子表查询（表名 <stable>#<hash>）", .{});
+
         // 第71轮：超级表暂不支持 DISTINCT 两类写法（请对子表查询）
         if (stmt.distinct_col != null)
             return std.fmt.allocPrint(self.gpa, "ERR 超级表暂不支持 SELECT DISTINCT（请对子表查询：表名 <stable>#<hash>，或用 GROUP BY tag）", .{});
@@ -2873,8 +2877,36 @@ pub const Node = struct {
                     return self.handleSqlSelectStable(&stmt, st, eng, since, until, &aw, mark);
                 }
 
+                // 第74轮（值列过滤）：把 `WHERE v > 100` 这类条件解成引擎谓词（同一个数值列、最多 4 条 AND）
+                var vpred: ?engine_mod.Engine.ValPred = null;
+                if (stmt.val_filters.len > 0) {
+                    const tv = eng.getTable(stmt.table) orelse
+                        return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+                    var vp: engine_mod.Engine.ValPred = .{};
+                    for (stmt.val_filters, 0..) |vf, vi| {
+                        const vcol: u8 = if (std.ascii.eqlIgnoreCase(vf.name, "v") or std.ascii.eqlIgnoreCase(vf.name, "val") or std.ascii.eqlIgnoreCase(vf.name, "value"))
+                            0
+                        else
+                            tv.colIndex(vf.name) orelse return std.fmt.allocPrint(
+                                self.gpa,
+                                "ERR unknown_column table={s} col={s}（表共有 {d} 列，第 1 列是 {s}）",
+                                .{ stmt.table, vf.name, tv.ncols, tv.colName(0) },
+                            );
+                        if (vi == 0) {
+                            vp.col = vcol;
+                        } else if (vcol != vp.col) {
+                            return std.fmt.allocPrint(self.gpa, "ERR 值列过滤暂只支持同一列上的多个条件（第 {d} 个条件在第 {d} 列，与前面的第 {d} 列不同）", .{ vi + 1, vcol, vp.col });
+                        }
+                        vp.cmp[vp.n] = .{ .op = vf.op, .rhs = vf.rhs };
+                        vp.n += 1;
+                    }
+                    vpred = vp;
+                }
+
                 // 第71轮：SELECT DISTINCT <col> —— 区间内该列的不重复值（升序去重）；LIMIT/OFFSET 作用在去重后的值上
                 if (stmt.distinct_col) |dc| {
+                    if (vpred != null)
+                        return std.fmt.allocPrint(self.gpa, "ERR SELECT DISTINCT 暂不支持值列过滤（请去掉 WHERE 里的数值列条件）", .{});
                     const tv = eng.getTable(stmt.table) orelse
                         return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
                     const dcol: u8 = if (std.ascii.eqlIgnoreCase(dc, "v") or std.ascii.eqlIgnoreCase(dc, "val") or std.ascii.eqlIgnoreCase(dc, "value"))
@@ -2921,10 +2953,13 @@ pub const Node = struct {
                     const limit = stmt.limit orelse 100;
                     // 第65轮：OFFSET（先跳过 N 行）+ ORDER BY ts DESC（改从尾部取）
                     const want = limit +| stmt.offset;
+                    // 第74轮：值列过滤（谓词为空时 appendRangeWideFiltered 直接走 appendRangeWide，行为不变）
+                    if (stmt.order_desc and vpred != null)
+                        return std.fmt.allocPrint(self.gpa, "ERR 值列过滤暂不支持 ORDER BY ts DESC（请去掉 DESC 或去掉数值列条件）", .{});
                     const got_n = (if (stmt.order_desc)
                         eng.appendRangeWideTail(stmt.table, since, until, want, &got)
                     else
-                        eng.appendRangeWide(stmt.table, since, until, want, &got)) catch |e| {
+                        eng.appendRangeWideFiltered(stmt.table, since, until, if (vpred) |*p| p else null, want, &got)) catch |e| {
                         return std.fmt.allocPrint(self.gpa, "ERR SQL 查询失败 table={s}：{s}", .{ stmt.table, @errorName(e) });
                     } orelse {
                         return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
@@ -2985,7 +3020,7 @@ pub const Node = struct {
                         return std.fmt.allocPrint(self.gpa, "ERR count(distinct …) 不支持 INTERVAL 分窗（请去掉 INTERVAL 再查）", .{});
                     var buckets: std.ArrayList(engine_mod.Bucket) = .empty;
                     defer buckets.deinit(self.gpa);
-                    const res = eng.aggregateWindowedColBounds(stmt.table, pcol, since, until, w, projsNeedBounds(stmt.projs), &buckets) catch |e| {
+                    const res = eng.aggregateWindowedColFiltered(stmt.table, pcol, since, until, w, if (vpred) |*p| p else null, projsNeedBounds(stmt.projs), &buckets) catch |e| {
                         return std.fmt.allocPrint(self.gpa, "ERR SQL 时间窗聚合失败 table={s} window={d}：{s}", .{ stmt.table, w, @errorName(e) });
                     };
                     if (res == null) return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
@@ -3006,7 +3041,7 @@ pub const Node = struct {
 
                 // 第61轮（查询性能）：`SELECT count(*) FROM t`（不带时间范围）直接用表计数（内存点 + 段点）—— O(1)
                 // 不再扫全部点（1000 万点全表 count 原来 12.8ms，快路径 ~0.05ms）
-                if (stmt.since == null and stmt.until == null and stmt.projs.len > 0) {
+                if (stmt.since == null and stmt.until == null and stmt.projs.len > 0 and vpred == null) {
                     var all_count = true;
                     for (stmt.projs) |pj| switch (pj) {
                         .agg => |ap| if (ap.fn_ != .count) {
@@ -3040,11 +3075,13 @@ pub const Node = struct {
                     }
                 }
 
-                var agg = eng.aggregateColBounds(stmt.table, pcol, since, until, projsNeedBounds(stmt.projs)) orelse {
+                var agg = eng.aggregateColFiltered(stmt.table, pcol, since, until, if (vpred) |*p| p else null, projsNeedBounds(stmt.projs)) orelse {
                     return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
                 };
                 // 第71轮：count(distinct <col>) —— 单独走哈希去重（内存 ∝ 不重复值个数），既有聚合快路径不受影响
                 if (projsNeedDistinct(stmt.projs)) {
+                    if (vpred != null)
+                        return std.fmt.allocPrint(self.gpa, "ERR count(distinct …) 暂不支持值列过滤（请去掉 WHERE 里的数值列条件）", .{});
                     var dset = std.AutoHashMap(u64, void).init(self.gpa);
                     defer dset.deinit();
                     const dres = eng.distinctColSet(stmt.table, pcol, since, until, &dset) catch |e| {

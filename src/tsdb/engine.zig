@@ -3706,6 +3706,9 @@ pub const Engine = struct {
         return self.aggregateColBounds(table, col, since, until, false);
     }
 
+    /// 第74轮（值列过滤）：数值列比较符
+    pub const ValOp = enum { eq, ne, lt, le, gt, ge };
+
     /// 第66轮（first/last 聚合）：`need_bounds = true` 时保证 `first_val / last_val` 正确
     /// —— 段级摘要里没有首末值，这块要走解码路径（其余路径本就有值，不额外付费）
     pub fn aggregateColBounds(self: *const Engine, table: []const u8, col: u8, since: i64, until: i64, need_bounds: bool) ?Aggregate {
@@ -3885,6 +3888,204 @@ pub const Engine = struct {
             }
         }
         return agg;
+    }
+
+    /// 第74轮（值列过滤）：`WHERE <数值列> <比较符> <数字>` —— 单列上的若干 AND 条件（最多 4 条）
+    pub const max_val_cmps: usize = 4;
+    pub const ValCmp = struct { op: ValOp, rhs: f64 };
+    pub const ValPred = struct {
+        col: u8 = 0,
+        n: u8 = 0,
+        cmp: [max_val_cmps]ValCmp = undefined,
+
+        pub fn match(self: *const ValPred, v: f64) bool {
+            var i: u8 = 0;
+            while (i < self.n) : (i += 1) {
+                const c = self.cmp[i];
+                const ok = switch (c.op) {
+                    .eq => v == c.rhs,
+                    .ne => v != c.rhs,
+                    .lt => v < c.rhs,
+                    .le => v <= c.rhs,
+                    .gt => v > c.rhs,
+                    .ge => v >= c.rhs,
+                };
+                if (!ok) return false;
+            }
+            return true;
+        }
+    };
+
+    /// 第74轮：单点累加（按 ts 比较维护 first/last，来源可能乱序）
+    fn accumulatePoint(agg: *Aggregate, ts: i64, v: f64, need_bounds: bool) void {
+        if (agg.count == 0) {
+            agg.min = v;
+            agg.max = v;
+            agg.sum = v;
+            agg.first_ts = ts;
+            agg.last_ts = ts;
+            agg.first_val = v;
+            agg.last_val = v;
+            if (need_bounds) agg.sumsq = v * v;
+            agg.count = 1;
+            return;
+        }
+        if (v < agg.min) agg.min = v;
+        if (v > agg.max) agg.max = v;
+        agg.sum += v;
+        if (need_bounds) agg.sumsq += v * v;
+        if (ts < agg.first_ts) {
+            agg.first_ts = ts;
+            agg.first_val = v;
+        }
+        if (ts > agg.last_ts) {
+            agg.last_ts = ts;
+            agg.last_val = v;
+        }
+        agg.count += 1;
+    }
+
+    /// 第74轮：收尾（avg / stddev）
+    fn finalizePointAgg(agg: *Aggregate, need_bounds: bool) void {
+        if (agg.count == 0) return;
+        agg.avg = agg.sum / @as(f64, @floatFromInt(agg.count));
+        if (need_bounds) {
+            const n: f64 = @floatFromInt(agg.count);
+            agg.stddev = @sqrt(@max(@as(f64, 0), agg.sumsq / n - agg.avg * agg.avg));
+        }
+    }
+
+    /// 第74轮（值列过滤）：带谓词的区间聚合。**pred == null 时直接走 `aggregateColBounds`（既有快路径零改动）**；
+    /// 有谓词时必须逐点（摘要里没有条件分布），先扫内存块再扫段。
+    pub fn aggregateColFiltered(
+        self: *const Engine,
+        table: []const u8,
+        col: u8,
+        since: i64,
+        until: i64,
+        pred: ?*const ValPred,
+        need_bounds: bool,
+    ) ?Aggregate {
+        const pf = pred orelse return self.aggregateColBounds(table, col, since, until, need_bounds);
+        const t = self.tables.get(table) orelse return null;
+        if (col >= t.ncols or pf.col >= t.ncols) return null;
+        var agg: Aggregate = .{ .count = 0 };
+        if (t.n_blocks > 0) {
+            const start_bi = t.firstBlockWithMaxAtLeast(since);
+            var it = t.iterFrom(start_bi);
+            while (it.next()) |b| {
+                if (b.len == 0) continue;
+                if (b.firstTs() > until) break;
+                const rows = b.slice();
+                const s0 = lowerBound(rows, since);
+                const e0 = upperBound(rows, until);
+                if (s0 >= e0) continue;
+                var k = s0;
+                while (k < e0) : (k += 1) {
+                    if (!pf.match(b.valAt(pf.col, k))) continue;
+                    accumulatePoint(&agg, rows[k].ts, b.valAt(col, k), need_bounds);
+                }
+            }
+        }
+        if (t.segments.items.len > 0) {
+            const want: u16 = @as(u16, 1) | (@as(u16, 1) << @intCast(col + 1)) | (@as(u16, 1) << @intCast(pf.col + 1));
+            for (t.segments.items) |*sg| {
+                if (sg.max_ts < since or sg.min_ts > until) continue;
+                var rd = self.segmentReader(sg, want) orelse continue;
+                defer rd.deinit();
+                while (rd.next()) |fr| {
+                    if (fr.len == 0) continue;
+                    const fts = fr.ts[0..fr.len];
+                    const fv = fr.vals[col][0..fr.len];
+                    const fl = fr.vals[pf.col][0..fr.len];
+                    for (0..fr.len) |i| {
+                        if (fts[i] < since or fts[i] > until) continue;
+                        if (!pf.match(fl[i])) continue;
+                        accumulatePoint(&agg, fts[i], fv[i], need_bounds);
+                    }
+                }
+            }
+        }
+        finalizePointAgg(&agg, need_bounds);
+        return agg;
+    }
+
+    /// 第74轮（值列过滤）：带谓词的窗口聚合。pred == null 时直接走 `aggregateWindowedColBounds`。
+    pub fn aggregateWindowedColFiltered(
+        self: *const Engine,
+        table: []const u8,
+        col: u8,
+        since: i64,
+        until: i64,
+        window_ms: i64,
+        pred: ?*const ValPred,
+        need_bounds: bool,
+        out: *std.ArrayList(Bucket),
+    ) !?void {
+        const pf = pred orelse return self.aggregateWindowedColBounds(table, col, since, until, window_ms, need_bounds, out);
+        if (window_ms <= 0) return error.BadWindow;
+        const t = self.tables.get(table) orelse return null;
+        if (col >= t.ncols or pf.col >= t.ncols) return null;
+        if (t.n_blocks == 0 and t.segments.items.len == 0) return {};
+        if (t.n_blocks > 0) {
+            const start_bi = t.firstBlockWithMaxAtLeast(since);
+            var it = t.iterFrom(start_bi);
+            while (it.next()) |b| {
+                if (b.len == 0) continue;
+                if (b.firstTs() > until) break;
+                const rows = b.slice();
+                const s0 = lowerBound(rows, since);
+                const e0 = upperBound(rows, until);
+                if (s0 >= e0) continue;
+                var k = s0;
+                while (k < e0) : (k += 1) {
+                    if (!pf.match(b.valAt(pf.col, k))) continue;
+                    try self.bucketAddPoint(out, rows[k].ts, b.valAt(col, k), since, window_ms, need_bounds);
+                }
+            }
+        }
+        if (t.segments.items.len > 0) {
+            const want: u16 = @as(u16, 1) | (@as(u16, 1) << @intCast(col + 1)) | (@as(u16, 1) << @intCast(pf.col + 1));
+            for (t.segments.items) |*sg| {
+                if (sg.max_ts < since or sg.min_ts > until) continue;
+                var rd = self.segmentReader(sg, want) orelse continue;
+                defer rd.deinit();
+                while (rd.next()) |fr| {
+                    if (fr.len == 0) continue;
+                    const fts = fr.ts[0..fr.len];
+                    const fv = fr.vals[col][0..fr.len];
+                    const fl = fr.vals[pf.col][0..fr.len];
+                    for (0..fr.len) |i| {
+                        if (fts[i] < since or fts[i] > until) continue;
+                        if (!pf.match(fl[i])) continue;
+                        try self.bucketAddPoint(out, fts[i], fv[i], since, window_ms, need_bounds);
+                    }
+                }
+            }
+        }
+        sortMergeBuckets(out);
+        for (out.items) |*bk| {
+            if (bk.agg.count > 0) {
+                bk.agg.avg = bk.agg.sum / @as(f64, @floatFromInt(bk.agg.count));
+                if (need_bounds) {
+                    const n: f64 = @floatFromInt(bk.agg.count);
+                    bk.agg.stddev = @sqrt(@max(@as(f64, 0), bk.agg.sumsq / n - bk.agg.avg * bk.agg.avg));
+                }
+            }
+        }
+        return {};
+    }
+
+    /// 第74轮：往桶列表追一个点（桶相同就并进上一个桶，否则新开一个桶）
+    fn bucketAddPoint(self: *const Engine, out: *std.ArrayList(Bucket), ts: i64, v: f64, since: i64, window_ms: i64, need_bounds: bool) !void {
+        const bo = bucketOf(ts, since, window_ms) orelse return;
+        if (out.items.len > 0 and out.items[out.items.len - 1].start_ts == bo.bs) {
+            accumulatePoint(&out.items[out.items.len - 1].agg, ts, v, need_bounds);
+            return;
+        }
+        var agg: Aggregate = .{};
+        accumulatePoint(&agg, ts, v, need_bounds);
+        try out.append(self.gpa, .{ .start_ts = bo.bs, .agg = agg });
     }
 
     /// 第47轮（时间窗聚合 / INTERVAL）：把 `[since, until]` 按 `window_ms` 分桶，
@@ -4117,42 +4318,7 @@ pub const Engine = struct {
                     }
                 }
             }
-            if (merged) {
-                std.mem.sort(Bucket, out.items, {}, struct {
-                    fn lt(_: void, a: Bucket, b: Bucket) bool {
-                        return a.start_ts < b.start_ts;
-                    }
-                }.lt);
-                // 合并同 start_ts 的桶（写指针压缩）
-                var w: usize = 0;
-                for (out.items) |bk| {
-                    if (w > 0 and out.items[w - 1].start_ts == bk.start_ts) {
-                        const dst = &out.items[w - 1];
-                        if (bk.agg.count == 0) continue;
-                        if (dst.agg.count == 0) {
-                            dst.agg = bk.agg;
-                            continue;
-                        }
-                        if (bk.agg.min < dst.agg.min) dst.agg.min = bk.agg.min;
-                        if (bk.agg.max > dst.agg.max) dst.agg.max = bk.agg.max;
-                        dst.agg.sum += bk.agg.sum;
-                        dst.agg.sumsq += bk.agg.sumsq; // 第68轮
-                        dst.agg.count += bk.agg.count;
-                        if (bk.agg.first_ts < dst.agg.first_ts) {
-                            dst.agg.first_ts = bk.agg.first_ts;
-                            dst.agg.first_val = bk.agg.first_val; // 第66轮
-                        }
-                        if (bk.agg.last_ts > dst.agg.last_ts) {
-                            dst.agg.last_ts = bk.agg.last_ts;
-                            dst.agg.last_val = bk.agg.last_val;
-                        }
-                    } else {
-                        out.items[w] = bk;
-                        w += 1;
-                    }
-                }
-                out.shrinkRetainingCapacity(w);
-            }
+            if (merged) sortMergeBuckets(out); // 第74轮：抽出成函数（过滤版本公用）
         }
         for (out.items) |*bk| {
             if (bk.agg.count > 0) {
@@ -4164,6 +4330,43 @@ pub const Engine = struct {
             }
         }
         return {};
+    }
+
+    /// 第74轮（从 aggregateWindowedColBounds 抽出）：桶按 start_ts 排序 + 合并同 start_ts（写指针压缩）
+    fn sortMergeBuckets(out: *std.ArrayList(Bucket)) void {
+        std.mem.sort(Bucket, out.items, {}, struct {
+            fn lt(_: void, a: Bucket, b: Bucket) bool {
+                return a.start_ts < b.start_ts;
+            }
+        }.lt);
+        var w: usize = 0;
+        for (out.items) |bk| {
+            if (w > 0 and out.items[w - 1].start_ts == bk.start_ts) {
+                const dst = &out.items[w - 1];
+                if (bk.agg.count == 0) continue;
+                if (dst.agg.count == 0) {
+                    dst.agg = bk.agg;
+                    continue;
+                }
+                if (bk.agg.min < dst.agg.min) dst.agg.min = bk.agg.min;
+                if (bk.agg.max > dst.agg.max) dst.agg.max = bk.agg.max;
+                dst.agg.sum += bk.agg.sum;
+                dst.agg.sumsq += bk.agg.sumsq; // 第68轮
+                dst.agg.count += bk.agg.count;
+                if (bk.agg.first_ts < dst.agg.first_ts) {
+                    dst.agg.first_ts = bk.agg.first_ts;
+                    dst.agg.first_val = bk.agg.first_val; // 第66轮
+                }
+                if (bk.agg.last_ts > dst.agg.last_ts) {
+                    dst.agg.last_ts = bk.agg.last_ts;
+                    dst.agg.last_val = bk.agg.last_val;
+                }
+            } else {
+                out.items[w] = bk;
+                w += 1;
+            }
+        }
+        out.shrinkRetainingCapacity(w);
     }
 
     /// 第48轮（时间分区）：把 cutoff 对齐到**分区起点**（向下取整）。
@@ -4604,6 +4807,67 @@ pub const Engine = struct {
             if (s >= e) continue;
             var k = s;
             while (k < e and added < limit) : (k += 1) {
+                var row: WideRow = .{ .ts = rows[k].ts };
+                var c: usize = 0;
+                while (c < t.ncols) : (c += 1) row.vals[c] = b.valAt(@intCast(c), k);
+                try out.append(self.gpa, row);
+                added += 1;
+            }
+            if (added >= limit) break;
+        }
+        return added;
+    }
+
+    /// 第74轮（值列过滤）：带谓词的取行（谓词为空时直接走 `appendRangeWide`，既有行为零改动）。
+    /// `limit` 是**过滤后**的行数上限；顺序与 `appendRangeWide` 一致（段在前、内存在后，各自按 ts 升序）。
+    pub fn appendRangeWideFiltered(
+        self: *const Engine,
+        table: []const u8,
+        since: i64,
+        until: i64,
+        pred: ?*const ValPred,
+        limit: usize,
+        out: *std.ArrayList(WideRow),
+    ) !?usize {
+        const pf = pred orelse return self.appendRangeWide(table, since, until, limit, out);
+        const t = self.tables.get(table) orelse return null;
+        if (pf.col >= t.ncols) return null;
+        if (limit == 0) return 0;
+        var added: usize = 0;
+        if (t.segments.items.len > 0) {
+            seg_loop: for (t.segments.items) |*sg| {
+                if (added >= limit) break;
+                if (sg.max_ts < since or sg.min_ts > until) continue;
+                var rd = self.segmentReader(sg, 0xffff) orelse continue;
+                defer rd.deinit();
+                while (rd.next()) |fr| {
+                    for (0..fr.len) |i| {
+                        const ts = fr.ts[i];
+                        if (ts < since or ts > until) continue;
+                        if (!pf.match(fr.value(pf.col, i))) continue;
+                        var row: WideRow = .{ .ts = ts };
+                        var c: usize = 0;
+                        while (c < t.ncols) : (c += 1) row.vals[c] = fr.value(@intCast(c), i);
+                        try out.append(self.gpa, row);
+                        added += 1;
+                        if (added >= limit) break :seg_loop;
+                    }
+                }
+            }
+        }
+        if (added >= limit or t.n_blocks == 0) return added;
+        const start_bi = t.firstBlockWithMaxAtLeast(since);
+        var it = t.iterFrom(start_bi);
+        while (it.next()) |b| {
+            if (b.len == 0) continue;
+            if (b.firstTs() > until) break;
+            const rows = b.slice();
+            const s0 = lowerBound(rows, since);
+            const e0 = upperBound(rows, until);
+            if (s0 >= e0) continue;
+            var k = s0;
+            while (k < e0 and added < limit) : (k += 1) {
+                if (!pf.match(b.valAt(pf.col, k))) continue;
                 var row: WideRow = .{ .ts = rows[k].ts };
                 var c: usize = 0;
                 while (c < t.ncols) : (c += 1) row.vals[c] = b.valAt(@intCast(c), k);
@@ -7229,4 +7493,143 @@ test "第73轮 v5 值列子块 + 跨桶帧子块快路径（只解边界子块�
     try std.testing.expectEqual(@as(usize, 600), buckets.items[1].agg.count);
     // 新写的 100 点（1500..1599）也在桶 1：sum(1500..1599) = (1500+1599)*100/2 = 154950
     try std.testing.expectEqual(mem1_sum + @as(f64, 154950), buckets.items[1].agg.sum);
+}
+
+test "第74轮 值列过滤：aggregateColFiltered / 窗口 / 取行（内存 vs 段一致 + need_bounds）" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sx-nd74";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+
+    // 1000 点：ts = i，value = i
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..1000) |i| try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i) });
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "t74", pts.items);
+    try eng.applyCommand(cmd.items);
+
+    // 谓词：value >= 100 AND value < 200（同一列两条 AND）
+    var pred: Engine.ValPred = .{ .col = 0, .n = 2 };
+    pred.cmp[0] = .{ .op = .ge, .rhs = 100 };
+    pred.cmp[1] = .{ .op = .lt, .rhs = 200 };
+    try std.testing.expect(pred.match(100));
+    try std.testing.expect(!pred.match(99));
+    try std.testing.expect(!pred.match(200));
+
+    // 聚合（内存）：count 100、sum(100..199)=14950、min 100、max 199、first/last 100/199
+    {
+        const a = eng.aggregateColFiltered("t74", 0, 0, 100_000, &pred, true).?;
+        try std.testing.expectEqual(@as(usize, 100), a.count);
+        try std.testing.expectEqual(@as(f64, 14950.0), a.sum);
+        try std.testing.expectEqual(@as(f64, 100.0), a.min);
+        try std.testing.expectEqual(@as(f64, 199.0), a.max);
+        try std.testing.expectEqual(@as(i64, 100), a.first_ts);
+        try std.testing.expectEqual(@as(i64, 199), a.last_ts);
+        try std.testing.expectEqual(@as(f64, 100.0), a.first_val);
+        try std.testing.expectEqual(@as(f64, 199.0), a.last_val);
+        try std.testing.expectApproxEqAbs(@as(f64, 149.5), a.avg, 1e-12);
+        try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 833.25)), a.stddev, 1e-9);
+    }
+    // 谓词为空 ≡ aggregateColBounds（既有快路径）
+    {
+        const a0 = eng.aggregateColFiltered("t74", 0, 0, 100_000, null, false).?;
+        const a1 = eng.aggregateColBounds("t74", 0, 0, 100_000, false).?;
+        try std.testing.expectEqual(a1.count, a0.count);
+        try std.testing.expectEqual(a1.sum, a0.sum);
+    }
+    // 时间区间 + 值过滤一起收窄：ts in [150, 400] 且 value >= 300 → 300..400 共 101 点
+    {
+        var pred2: Engine.ValPred = .{ .col = 0, .n = 1 };
+        pred2.cmp[0] = .{ .op = .ge, .rhs = 300 };
+        const a = eng.aggregateColFiltered("t74", 0, 150, 400, &pred2, false).?;
+        try std.testing.expectEqual(@as(usize, 101), a.count);
+        try std.testing.expectEqual(@as(f64, 300.0), a.min);
+        try std.testing.expectEqual(@as(f64, 400.0), a.max);
+    }
+
+    // 窗口聚合（内存）：win=250，value >= 100（4 桶；首个桶只算 100..249）
+    var pred_w: Engine.ValPred = .{ .col = 0, .n = 1 };
+    pred_w.cmp[0] = .{ .op = .ge, .rhs = 100 };
+    var mem_b: std.ArrayList(Bucket) = .empty;
+    defer mem_b.deinit(gpa);
+    _ = try eng.aggregateWindowedColFiltered("t74", 0, 0, 100_000, 250, &pred_w, false, &mem_b);
+    try std.testing.expectEqual(@as(usize, 4), mem_b.items.len);
+    try std.testing.expectEqual(@as(usize, 150), mem_b.items[0].agg.count); // 100..249
+    try std.testing.expectEqual(@as(f64, 26175.0), mem_b.items[0].agg.sum);
+    try std.testing.expectEqual(@as(usize, 250), mem_b.items[1].agg.count);
+    try std.testing.expectEqual(@as(f64, 93625.0), mem_b.items[1].agg.sum);
+    try std.testing.expectEqual(@as(f64, 156125.0), mem_b.items[2].agg.sum);
+    try std.testing.expectEqual(@as(f64, 218625.0), mem_b.items[3].agg.sum);
+    try std.testing.expectEqual(@as(i64, 100), mem_b.items[0].agg.first_ts);
+    try std.testing.expectEqual(@as(i64, 249), mem_b.items[0].agg.last_ts);
+
+    // 取行（内存）：filter value >= 998 → 2 行（ts 998/999）
+    var rows: std.ArrayList(WideRow) = .empty;
+    defer rows.deinit(gpa);
+    var pred_hi: Engine.ValPred = .{ .col = 0, .n = 1 };
+    pred_hi.cmp[0] = .{ .op = .ge, .rhs = 998 };
+    _ = try eng.appendRangeWideFiltered("t74", 0, 100_000, &pred_hi, 10, &rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+    try std.testing.expectEqual(@as(i64, 998), rows.items[0].ts);
+    try std.testing.expectEqual(@as(f64, 999.0), rows.items[1].vals[0]);
+    rows.clearRetainingCapacity();
+    _ = try eng.appendRangeWideFiltered("t74", 0, 100_000, &pred_hi, 1, &rows); // limit 是过滤后的行数
+    try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+    try std.testing.expectEqual(@as(i64, 998), rows.items[0].ts);
+
+    // 全落盘（内存空、全在段里）→ 结果必须与内存口径一致
+    _ = try eng.flushToSegment("t74", 1_000_000);
+    try std.testing.expectEqual(@as(usize, 0), eng.getTable("t74").?.rowCount());
+    {
+        const a = eng.aggregateColFiltered("t74", 0, 0, 100_000, &pred, true).?;
+        try std.testing.expectEqual(@as(usize, 100), a.count);
+        try std.testing.expectEqual(@as(f64, 14950.0), a.sum);
+        try std.testing.expectEqual(@as(f64, 100.0), a.min);
+        try std.testing.expectEqual(@as(f64, 199.0), a.max);
+        try std.testing.expectEqual(@as(i64, 100), a.first_ts);
+        try std.testing.expectEqual(@as(i64, 199), a.last_ts);
+        try std.testing.expectEqual(@as(f64, 100.0), a.first_val);
+        try std.testing.expectEqual(@as(f64, 199.0), a.last_val);
+        try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 833.25)), a.stddev, 1e-9);
+    }
+    {
+        var seg_b: std.ArrayList(Bucket) = .empty;
+        defer seg_b.deinit(gpa);
+        _ = try eng.aggregateWindowedColFiltered("t74", 0, 0, 100_000, 250, &pred_w, false, &seg_b);
+        try std.testing.expectEqual(mem_b.items.len, seg_b.items.len);
+        for (mem_b.items, seg_b.items) |m, s2| {
+            try std.testing.expectEqual(m.start_ts, s2.start_ts);
+            try std.testing.expectEqual(m.agg.count, s2.agg.count);
+            try std.testing.expectEqual(m.agg.sum, s2.agg.sum);
+            try std.testing.expectEqual(m.agg.min, s2.agg.min);
+            try std.testing.expectEqual(m.agg.max, s2.agg.max);
+            try std.testing.expectEqual(m.agg.first_ts, s2.agg.first_ts);
+            try std.testing.expectEqual(m.agg.last_ts, s2.agg.last_ts);
+        }
+    }
+    rows.clearRetainingCapacity();
+    _ = try eng.appendRangeWideFiltered("t74", 0, 100_000, &pred_hi, 10, &rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.items.len);
+    try std.testing.expectEqual(@as(i64, 999), rows.items[1].ts);
+
+    // 没有匹配的点 → count=0（不是 null）
+    var pred_none: Engine.ValPred = .{ .col = 0, .n = 1 };
+    pred_none.cmp[0] = .{ .op = .gt, .rhs = 1.0e9 };
+    const an = eng.aggregateColFiltered("t74", 0, 0, 100_000, &pred_none, false).?;
+    try std.testing.expectEqual(@as(usize, 0), an.count);
+
+    // 列越界 → null
+    var pred_bad: Engine.ValPred = .{ .col = 3, .n = 1 };
+    pred_bad.cmp[0] = .{ .op = .ge, .rhs = 0 };
+    try std.testing.expect(eng.aggregateColFiltered("t74", 0, 0, 100_000, &pred_bad, false) == null);
 }

@@ -1153,10 +1153,22 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
     }
     // 语法错误 → 明确中文报错（不是崩/不是静默）
     {
-        const r = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t WHERE v > 1");
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t WHERE ts >");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "ERR SQL 解析失败："));
-        try std.testing.expect(std.mem.indexOf(u8, r, "ts") != null);
+    }
+    // 第74轮：值列过滤（v > 1 → 值 2..9 共 8 点；`>= AND <=` 收窄；SELECT * 也能过滤）
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM sql_t WHERE v > 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=count rows=1\n8"));
+        const r2 = try ctlRetry(io, addr, "SELECT count(*), sum(v) FROM sql_t WHERE v >= 2 AND v <= 4");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.startsWith(u8, r2, "OK cols=count,sum rows=1\n3 9"));
+        const r3 = try ctlRetry(io, addr, "SELECT * FROM sql_t WHERE v > 7 LIMIT 1");
+        defer gpa.free(r3);
+        try std.testing.expect(std.mem.startsWith(u8, r3, "OK cols=ts,value rows=1"));
+        try std.testing.expect(std.mem.indexOf(u8, r3, "\n800 8") != null);
     }
     // SQL 写入后旧接口也查得到
     {
