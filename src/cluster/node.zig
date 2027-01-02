@@ -18,6 +18,7 @@ const raft_mod = @import("../raft/raft.zig");
 const meta_mod = @import("meta.zig");
 const shard = @import("shard.zig");
 const engine_mod = @import("../tsdb/engine.zig");
+const sql_mod = @import("../tsdb/sql.zig");
 const net = @import("../net/frame.zig");
 const client_mod = @import("../net/client.zig");
 
@@ -1949,6 +1950,7 @@ pub const Node = struct {
         // 数据命令（路由 + 转发）
         if (std.ascii.eqlIgnoreCase(cmd, "INSERT")) return self.handleInsert(line);
         if (std.ascii.eqlIgnoreCase(cmd, "BATCH")) return self.handleBatch(line);
+        if (std.ascii.eqlIgnoreCase(cmd, "SELECT")) return self.handleSqlSelect(line);
         if (std.ascii.eqlIgnoreCase(cmd, "AGG")) return self.handleAgg(line);
         if (std.ascii.eqlIgnoreCase(cmd, "QUERY")) return self.handleQuery(line);
         if (std.ascii.eqlIgnoreCase(cmd, "SHOW_TABLES")) return self.handleShowTables(line);
@@ -2145,10 +2147,115 @@ pub const Node = struct {
 
     // ------------------------- 数据命令实现 -------------------------
 
-    fn handleInsert(self: *Node, line: []const u8) ![]u8 {
+    /// 第53轮（SQL 子集）：`INSERT INTO <table> VALUES (<ts>, <value>)` —— 解析后复用 INSERT 的编码/路由
+    fn handleSqlInsert(self: *Node, line: []const u8) anyerror![]u8 {
+        var stmt = switch (sql_mod.parseInsert(self.gpa, line) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR SQL 解析失败（内存不足）：{s}", .{@errorName(e)});
+        }) {
+            .ok => |s| s,
+            .fail => |msg| {
+                defer self.gpa.free(msg);
+                return std.fmt.allocPrint(self.gpa, "ERR SQL 解析失败：{s}", .{msg});
+            },
+        };
+        defer stmt.deinit(self.gpa);
+        const norm = try std.fmt.allocPrint(self.gpa, "INSERT {s} {d} {d}", .{ stmt.table, stmt.ts, stmt.value });
+        defer self.gpa.free(norm);
+        return self.handleInsert(norm);
+    }
+
+    /// 第53轮（SQL 子集）：`SELECT * | <agg>(v), ... FROM <table> [WHERE ...] [INTERVAL(...)] [LIMIT n]`
+    /// 解析在 `src/tsdb/sql.zig`；这里只做路由 + 调引擎 + 输出（`OK cols=... rows=N` + 每行空格分隔）
+    fn handleSqlSelect(self: *Node, line: []const u8) ![]u8 {
+        var stmt = switch (sql_mod.parseSelect(self.gpa, line) catch |e| {
+            return std.fmt.allocPrint(self.gpa, "ERR SQL 解析失败（内存不足）：{s}", .{@errorName(e)});
+        }) {
+            .ok => |s| s,
+            .fail => |msg| {
+                defer self.gpa.free(msg);
+                return std.fmt.allocPrint(self.gpa, "ERR SQL 解析失败：{s}", .{msg});
+            },
+        };
+        defer stmt.deinit(self.gpa);
+
+        switch (self.routeTable(stmt.table)) {
+            .forward => |node_id| return self.forwardToNode(node_id, line),
+            .no_vgroup => return std.fmt.allocPrint(self.gpa, "ERR no_vgroup table={s}", .{stmt.table}),
+            .no_leader => return std.fmt.allocPrint(self.gpa, "ERR no_leader table={s}", .{stmt.table}),
+            .local => |g| {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                const eng = switch (g.app) {
+                    .data => |*e| e,
+                    else => return self.simpleReply("ERR 目标组不是数据组"),
+                };
+                // 区间：未限定的一侧取全范围；INTERVAL 没写下界时按 0（epoch）对齐分桶
+                const since: i64 = stmt.since orelse if (stmt.interval_ms != null) 0 else std.math.minInt(i64);
+                const until: i64 = stmt.until orelse std.math.maxInt(i64);
+                var aw: std.Io.Writer.Allocating = .init(self.gpa);
+                errdefer aw.deinit();
+
+                if (stmt.has_star) {
+                    var got: std.ArrayList(engine_mod.Point) = .empty;
+                    defer got.deinit(self.gpa);
+                    const limit = stmt.limit orelse 100;
+                    const added = (eng.appendRange(stmt.table, since, until, limit, &got) catch |e| {
+                        return std.fmt.allocPrint(self.gpa, "ERR SQL 查询失败 table={s}：{s}", .{ stmt.table, @errorName(e) });
+                    }) orelse {
+                        return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+                    };
+                    try aw.writer.print("OK cols=ts,value rows={d}", .{added});
+                    for (got.items) |p| try aw.writer.print("\n{d} {d}", .{ p.ts, p.value });
+                    return aw.toOwnedSlice();
+                }
+
+                if (stmt.interval_ms) |w| {
+                    var buckets: std.ArrayList(engine_mod.Bucket) = .empty;
+                    defer buckets.deinit(self.gpa);
+                    const res = eng.aggregateWindowed(stmt.table, since, until, w, &buckets) catch |e| {
+                        return std.fmt.allocPrint(self.gpa, "ERR SQL 时间窗聚合失败 table={s} window={d}：{s}", .{ stmt.table, w, @errorName(e) });
+                    };
+                    if (res == null) return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+                    const rows = if (stmt.limit) |lim| @min(lim, buckets.items.len) else buckets.items.len;
+                    try aw.writer.print("OK cols=start_ts", .{});
+                    for (stmt.projs) |pj| try aw.writer.print(",{s}", .{sqlProjName(pj)});
+                    try aw.writer.print(" rows={d}", .{rows});
+                    for (buckets.items[0..rows]) |bk| {
+                        try aw.writer.print("\n{d}", .{bk.start_ts});
+                        for (stmt.projs) |pj| try aw.writer.print(" {d}", .{sqlAggValue(bk.agg, pj)});
+                    }
+                    return aw.toOwnedSlice();
+                }
+
+                const agg = eng.aggregate(stmt.table, since, until) orelse {
+                    return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+                };
+                const rows: usize = if (stmt.limit) |lim| @min(lim, @as(usize, 1)) else 1;
+                try aw.writer.print("OK cols=", .{});
+                for (stmt.projs, 0..) |pj, i| {
+                    if (i > 0) try aw.writer.print(",", .{});
+                    try aw.writer.print("{s}", .{sqlProjName(pj)});
+                }
+                try aw.writer.print(" rows={d}", .{rows});
+                if (rows == 1) {
+                    try aw.writer.print("\n", .{});
+                    for (stmt.projs, 0..) |pj, i| {
+                        if (i > 0) try aw.writer.print(" ", .{});
+                        try aw.writer.print("{d}", .{sqlAggValue(agg, pj)});
+                    }
+                }
+                return aw.toOwnedSlice();
+            },
+        }
+    }
+
+    fn handleInsert(self: *Node, line: []const u8) anyerror![]u8 {
         var it = std.mem.tokenizeAny(u8, line, " \t");
         _ = it.next(); // INSERT
-        const table = it.next() orelse return self.simpleReply("ERR 用法：INSERT <table> <ts> <value>");
+        const second = it.next() orelse return self.simpleReply("ERR 用法：INSERT <table> <ts> <value> 或 INSERT INTO <table> VALUES (<ts>, <value>)");
+        // 第53轮（SQL 子集）：INSERT INTO ... 走 SQL 解析
+        if (std.ascii.eqlIgnoreCase(second, "INTO")) return self.handleSqlInsert(line);
+        const table = second;
         const ts_text = it.next() orelse return self.simpleReply("ERR 用法：INSERT <table> <ts> <value>");
         const value_text = it.next() orelse return self.simpleReply("ERR 用法：INSERT <table> <ts> <value>");
 
@@ -2568,6 +2675,28 @@ pub const Node = struct {
 };
 
 // ------------------------- 工具函数 -------------------------
+
+/// 第53轮（SQL 子集）：投影项的输出列名（聚合函数名；`*` 不会走到这里，但给出合理值）
+fn sqlProjName(pj: sql_mod.Proj) []const u8 {
+    return switch (pj) {
+        .star => "ts,value",
+        .agg => |a| sql_mod.aggName(a),
+    };
+}
+
+/// 第53轮（SQL 子集）：把聚合结果按投影项取值（count 转 f64，输出统一 `{d}`）
+fn sqlAggValue(agg: engine_mod.Aggregate, pj: sql_mod.Proj) f64 {
+    return switch (pj) {
+        .star => 0,
+        .agg => |a| switch (a) {
+            .count => @floatFromInt(agg.count),
+            .sum => agg.sum,
+            .avg => agg.avg,
+            .min => agg.min,
+            .max => agg.max,
+        },
+    };
+}
 
 /// 取当前时间（毫秒）；时间源复用 `zzig.compat.milliTimestamp()`
 pub fn nowMs(_: std.Io) u64 {

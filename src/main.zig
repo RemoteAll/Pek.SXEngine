@@ -82,6 +82,11 @@ fn printUsage() !void {
         \\  FLUSH_SST <table> <cutoff_ts>                （SST 落盘：把 ts < cutoff 的整块写段文件并从内存移除）
         \\  （或启动时传 --sst-flush-rows=<n> 开启自动落盘：内存点数超阀就将最旧整块落成段）
         \\
+        \\SQL 子集（第53轮，自动路由到 vgroup leader）：
+        \\  SELECT * FROM <table> [WHERE ts >= A AND ts <= B] [LIMIT n]
+        \\  SELECT count(*), sum(v), avg(v), min(v), max(v) FROM <table> [WHERE ts BETWEEN A AND B] [INTERVAL(10s)] [LIMIT n]
+        \\  INSERT INTO <table> VALUES (<ts_ms>, <value>)
+        \\
         \\示例（3 节点集群，本机起 3 个进程）：
         \\  sxnode start --id=1 --listen=127.0.0.1:7301 --peers=1@127.0.0.1:7301,2@127.0.0.1:7302,3@127.0.0.1:7303 --data-dir=data/node1
         \\  sxnode ctl 127.0.0.1:7301 STATUS

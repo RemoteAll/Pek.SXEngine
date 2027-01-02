@@ -31,6 +31,7 @@ pub const net = struct {
 
 pub const tsdb = struct {
     pub const engine = @import("tsdb/engine.zig");
+    pub const sql = @import("tsdb/sql.zig");
 };
 
 test {
@@ -47,6 +48,7 @@ test {
     _ = @import("net/frame.zig");
     _ = @import("net/client.zig");
     _ = @import("tsdb/engine.zig");
+    _ = @import("tsdb/sql.zig");
 }
 
 // 仅用于让回归脚本通过 -Drerun-nonce 改变编译输入、强制重跑测试（见 tools/regression.ps1）

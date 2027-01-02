@@ -964,3 +964,119 @@ test "自动 SST 落盘 + 重启：快照只带段清单，段仍在、内存不
         std.debug.print("集成测试：重启后段仍在（segs={d}，sst 文件 {d} 个，无孤儿）\n", .{ segs, sst_files });
     }
 }
+
+test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实集群可用（1 节点）" {
+    _ = @import("test_options").rerun_nonce;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var port: u16 = 0;
+    {
+        const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try any.listen(io, .{ .reuse_address = true });
+        port = srv.socket.address.getPort();
+        srv.deinit(io);
+    }
+    const addr = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{port});
+    defer gpa.free(addr);
+    const dir = "zig-test-tmp/sx-it-sql";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const peers = [_]node_mod.PeerAddr{.{ .id = 1, .addr = addr }};
+    const node: ?*node_mod.Node = try node_mod.Node.start(gpa, io, .{
+        .id = 1,
+        .listen = addr,
+        .peers = &peers,
+        .data_dir = dir,
+        .tick_ms = 20,
+        .wal_sync = .strict,
+    });
+    defer if (node) |n| n.stop();
+
+    const cc = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addr };
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "STATUS") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "role=leader") != null;
+        }
+    }.p);
+    {
+        const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
+        defer gpa.free(cmd);
+        const r = try ctl(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    {
+        const r = try ctl(io, addr, "CREATE_VGROUP 1 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const gi = groupInfo(x.io, x.addr, 1) catch return false;
+            return gi.role == .leader;
+        }
+    }.p);
+
+    // 10 个点：ts = k*100（0..900），value = k（0..9）→ count=10 sum=45 avg=4.5 min=0 max=9
+    for (0..10) |k| {
+        var buf: [128]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "INSERT INTO sql_t VALUES ({d}, {d})", .{ k * 100, k });
+        const r = try ctl(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "SELECT count(*) FROM sql_t") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "rows=1") != null and std.mem.indexOf(u8, r, "\n10") != null;
+        }
+    }.p);
+
+    // 聚合 + WHERE
+    {
+        const r = try ctl(io, addr, "SELECT count(*), sum(v), avg(v), min(v), max(v) FROM sql_t WHERE ts >= 0 AND ts <= 900");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=count,sum,avg,min,max rows=1\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n10 45 4.5 0 9") != null);
+    }
+    // SELECT * + BETWEEN + LIMIT
+    {
+        const r = try ctl(io, addr, "select * from sql_t where ts BETWEEN 100 AND 300 limit 2");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=ts,value rows=2\n100 1\n200 2"));
+    }
+    // INTERVAL 分桶（200ms → 5 个桶，每桶 2 点；sum = 1,5,9,13,17）
+    {
+        const r = try ctl(io, addr, "SELECT count(*), sum(value) FROM sql_t WHERE ts >= 0 AND ts <= 1000 INTERVAL(200ms)");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=start_ts,count,sum rows=5"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n0 2 1\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n800 2 17") != null);
+    }
+    // 严格不等号：ts > 100 AND ts < 900 → ts 200..800 共 7 点
+    {
+        const r = try ctl(io, addr, "SELECT count(*) FROM sql_t WHERE ts > 100 AND ts < 900");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n7") != null);
+    }
+    // 语法错误 → 明确中文报错（不是崩/不是静默）
+    {
+        const r = try ctl(io, addr, "SELECT count(*) FROM sql_t WHERE v > 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "ERR SQL 解析失败："));
+        try std.testing.expect(std.mem.indexOf(u8, r, "ts") != null);
+    }
+    // SQL 写入后旧接口也查得到
+    {
+        const r = try ctl(io, addr, "AGG sql_t 0 1000");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "count=10") != null);
+    }
+    std.debug.print("集成测试：SQL 子集（INSERT INTO / SELECT / WHERE / INTERVAL / 报错）全部符合预期\n", .{});
+}

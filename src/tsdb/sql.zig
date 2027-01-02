@@ -1,0 +1,648 @@
+//! 第53轮：SQL 子集解析（只读查询 + SQL 风格单行写入）。
+//!
+//! 不追求完整 SQL —— 只覆盖本引擎已有的能力（区间聚合 / 时间窗聚合 / 区间取行 / 单点写入），
+//! 让用户能用熟悉的写法查数据。支持的语法（关键字大小写不敏感）：
+//!
+//!   SELECT * FROM <table> [WHERE <cond>] [LIMIT <n>]
+//!   SELECT <agg>(<col>), ... FROM <table> [WHERE <cond>] [INTERVAL(<dur>)] [LIMIT <n>]
+//!   INSERT INTO <table> VALUES (<ts>, <value>)
+//!
+//! - `<agg>`：COUNT / SUM / AVG / MIN / MAX；`<col>` 接受 `*`（COUNT(*)）或 `v` / `value` / `val`
+//! - `<cond>`：`ts >= A`、`ts > A`、`ts <= B`、`ts < B`、`ts = X`，可用 `AND` 连接；也支持 `ts BETWEEN A AND B`（闭区间）
+//! - `<dur>`：`1000`（毫秒）、`500ms`、`10s`、`5m`、`1h`、`1d`
+//!
+//! 解析结果交给 `cluster/node.zig` 执行（路由 → 调引擎 → 拼文本回包）；本文件不碰 I/O。
+
+const std = @import("std");
+
+/// 支持的聚合函数（对应 `Engine.Aggregate` 已有的字段）
+pub const Agg = enum { count, sum, avg, min, max };
+
+pub fn aggName(a: Agg) []const u8 {
+    return switch (a) {
+        .count => "count",
+        .sum => "sum",
+        .avg => "avg",
+        .min => "min",
+        .max => "max",
+    };
+}
+
+/// SELECT 列表里的一项
+pub const Proj = union(enum) {
+    /// `SELECT *`（取原始点）
+    star,
+    /// 聚合函数
+    agg: Agg,
+};
+
+/// 解析好的 SELECT 语句（内存归调用方，用 `deinit` 释放）
+pub const Stmt = struct {
+    table: []u8,
+    projs: []Proj,
+    /// 闭区间下界（WHERE 收窄后的结果；null = 未限定）
+    since: ?i64 = null,
+    /// 闭区间上界；null = 未限定
+    until: ?i64 = null,
+    /// INTERVAL 窗口（毫秒）；null = 不分窗
+    interval_ms: ?i64 = null,
+    /// LIMIT（对输出行数生效）
+    limit: ?usize = null,
+    has_star: bool = false,
+
+    pub fn deinit(self: *Stmt, gpa: std.mem.Allocator) void {
+        gpa.free(self.table);
+        gpa.free(self.projs);
+        self.* = undefined;
+    }
+};
+
+/// 解析好的 INSERT INTO ... VALUES ... 语句
+pub const InsertStmt = struct {
+    table: []u8,
+    ts: i64,
+    value: f64,
+
+    pub fn deinit(self: *InsertStmt, gpa: std.mem.Allocator) void {
+        gpa.free(self.table);
+        self.* = undefined;
+    }
+};
+
+/// 解析结果：`fail` 里是 gpa 分配的中文错误信息（调用方负责 free）
+pub const Result = union(enum) { ok: Stmt, fail: []u8 };
+pub const InsertResult = union(enum) { ok: InsertStmt, fail: []u8 };
+
+// ------------------------- 词法 -------------------------
+
+const TokKind = enum { ident, number, star, comma, lparen, rparen, op_ge, op_le, op_gt, op_lt, op_eq, bad, end };
+
+const Tok = struct {
+    kind: TokKind,
+    text: []const u8,
+};
+
+const Scanner = struct {
+    line: []const u8,
+    pos: usize = 0,
+    /// 上一个 token 的结束位置（用于 "多读一个 token 再退回去" 的场景，如 WHERE 条件之间的 AND）
+    last_end: usize = 0,
+
+    fn skipSpace(self: *Scanner) void {
+        while (self.pos < self.line.len) {
+            switch (self.line[self.pos]) {
+                ' ', '\t', '\r', '\n' => self.pos += 1,
+                else => break,
+            }
+        }
+    }
+
+    fn next(self: *Scanner) Tok {
+        self.skipSpace();
+        if (self.pos >= self.line.len) return .{ .kind = .end, .text = "" };
+        const start = self.pos;
+        const c = self.line[self.pos];
+        switch (c) {
+            '*' => {
+                self.pos += 1;
+                self.last_end = self.pos;
+                return .{ .kind = .star, .text = self.line[start..self.pos] };
+            },
+            ',' => {
+                self.pos += 1;
+                self.last_end = self.pos;
+                return .{ .kind = .comma, .text = self.line[start..self.pos] };
+            },
+            '(' => {
+                self.pos += 1;
+                self.last_end = self.pos;
+                return .{ .kind = .lparen, .text = self.line[start..self.pos] };
+            },
+            ')' => {
+                self.pos += 1;
+                self.last_end = self.pos;
+                return .{ .kind = .rparen, .text = self.line[start..self.pos] };
+            },
+            '>' => {
+                if (self.pos + 1 < self.line.len and self.line[self.pos + 1] == '=') self.pos += 2 else self.pos += 1;
+                self.last_end = self.pos;
+                const two = self.pos - start == 2;
+                return .{ .kind = if (two) .op_ge else .op_gt, .text = self.line[start..self.pos] };
+            },
+            '<' => {
+                if (self.pos + 1 < self.line.len and self.line[self.pos + 1] == '=') self.pos += 2 else self.pos += 1;
+                self.last_end = self.pos;
+                const two = self.pos - start == 2;
+                return .{ .kind = if (two) .op_le else .op_lt, .text = self.line[start..self.pos] };
+            },
+            '=' => {
+                self.pos += 1;
+                self.last_end = self.pos;
+                return .{ .kind = .op_eq, .text = self.line[start..self.pos] };
+            },
+            else => {},
+        }
+        // 数字（可带负号与前导 0；小数用于 INSERT 的 value）
+        if (std.ascii.isDigit(c) or (c == '-' and self.pos + 1 < self.line.len and std.ascii.isDigit(self.line[self.pos + 1]))) {
+            self.pos += 1;
+            while (self.pos < self.line.len and std.ascii.isDigit(self.line[self.pos])) self.pos += 1;
+            if (self.pos + 1 < self.line.len and self.line[self.pos] == '.' and std.ascii.isDigit(self.line[self.pos + 1])) {
+                self.pos += 1;
+                while (self.pos < self.line.len and std.ascii.isDigit(self.line[self.pos])) self.pos += 1;
+            }
+            self.last_end = self.pos;
+            return .{ .kind = .number, .text = self.line[start..self.pos] };
+        }
+        // 标识符（关键字 / 表名 / 列名）
+        if (std.ascii.isAlphabetic(c) or c == '_') {
+            self.pos += 1;
+            while (self.pos < self.line.len and (std.ascii.isAlphanumeric(self.line[self.pos]) or self.line[self.pos] == '_')) self.pos += 1;
+            self.last_end = self.pos;
+            return .{ .kind = .ident, .text = self.line[start..self.pos] };
+        }
+        // 其它字符：标成 bad，让上层给出明确报错
+        self.pos += 1;
+        self.last_end = self.pos;
+        return .{ .kind = .bad, .text = self.line[start..self.pos] };
+    }
+
+    /// 退回刚读到的 token（下次 next() 会重新从它的起点扫）
+    fn unread(self: *Scanner, t: Tok) void {
+        if (t.kind == .end) {
+            self.pos = self.last_end;
+            return;
+        }
+        self.pos = self.last_end - t.text.len;
+    }
+};
+
+fn tokText(t: Tok) []const u8 {
+    if (t.kind == .end) return "<行尾>";
+    if (t.text.len == 0) return "<?>";
+    return t.text;
+}
+
+fn aggFromName(s: []const u8) ?Agg {
+    if (std.ascii.eqlIgnoreCase(s, "count")) return .count;
+    if (std.ascii.eqlIgnoreCase(s, "sum")) return .sum;
+    if (std.ascii.eqlIgnoreCase(s, "avg")) return .avg;
+    if (std.ascii.eqlIgnoreCase(s, "min")) return .min;
+    if (std.ascii.eqlIgnoreCase(s, "max")) return .max;
+    return null;
+}
+
+fn isValueCol(s: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(s, "v") or std.ascii.eqlIgnoreCase(s, "value") or std.ascii.eqlIgnoreCase(s, "val");
+}
+
+/// 解析时间窗（`1000` / `500ms` / `10s` / `5m` / `1h` / `1d`）成毫秒
+pub fn parseDurationMs(text: []const u8) ?i64 {
+    const s = std.mem.trim(u8, text, " \t");
+    if (s.len == 0) return null;
+    var i: usize = 0;
+    if (s[0] == '+') {
+        i = 1;
+    }
+    if (i >= s.len or !std.ascii.isDigit(s[i])) return null;
+    while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+    const n = std.fmt.parseInt(i64, s[0..i], 10) catch return null;
+    const unit = std.mem.trim(u8, s[i..], " \t");
+    const mult: i64 = if (unit.len == 0 or std.ascii.eqlIgnoreCase(unit, "ms"))
+        1
+    else if (std.ascii.eqlIgnoreCase(unit, "s"))
+        1000
+    else if (std.ascii.eqlIgnoreCase(unit, "m"))
+        60_000
+    else if (std.ascii.eqlIgnoreCase(unit, "h"))
+        3_600_000
+    else if (std.ascii.eqlIgnoreCase(unit, "d"))
+        86_400_000
+    else
+        return null;
+    return std.math.mul(i64, n, mult) catch null;
+}
+
+// ------------------------- SELECT -------------------------
+
+/// 解析 `SELECT ...` 语句；语法见文件头注释。语法错误以 `.fail` 返回（不是 error）。
+pub fn parseSelect(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!Result {
+    var sc = Scanner{ .line = line };
+    var projs: std.ArrayList(Proj) = .empty;
+    var table: ?[]u8 = null;
+    var committed = false;
+    defer if (!committed) {
+        projs.deinit(gpa);
+        if (table) |t| gpa.free(t);
+    };
+
+    const kw = sc.next();
+    if (kw.kind != .ident or !std.ascii.eqlIgnoreCase(kw.text, "select"))
+        return .{ .fail = try std.fmt.allocPrint(gpa, "需要以 SELECT 开头（实际：{s}）", .{tokText(kw)}) };
+
+    // --- 投影列表 ---
+    var has_star = false;
+    var has_agg = false;
+    while (true) {
+        const t = sc.next();
+        if (t.kind == .star) {
+            has_star = true;
+            try projs.append(gpa, .star);
+        } else if (t.kind == .ident) {
+            const a = aggFromName(t.text) orelse return .{ .fail = try std.fmt.allocPrint(
+                gpa,
+                "SELECT 列表里的 {s} 不认识（支持 * 或聚合函数 count/sum/avg/min/max）",
+                .{t.text},
+            ) };
+            has_agg = true;
+            const lp = sc.next();
+            if (lp.kind != .lparen) return .{ .fail = try std.fmt.allocPrint(
+                gpa,
+                "聚合函数 {s} 后面需要括号，如 {s}(*) / {s}(v)（实际：{s}）",
+                .{ t.text, t.text, t.text, tokText(lp) },
+            ) };
+            const arg = sc.next();
+            switch (arg.kind) {
+                .star => {},
+                .ident => {
+                    if (!isValueCol(arg.text)) return .{ .fail = try std.fmt.allocPrint(
+                        gpa,
+                        "未知列 {s}（当前每表只有 ts 与 v/value 两列）",
+                        .{arg.text},
+                    ) };
+                },
+                else => return .{ .fail = try std.fmt.allocPrint(
+                    gpa,
+                    "聚合函数 {s} 的参数只能是 * 或 v/value（实际：{s}）",
+                    .{ t.text, tokText(arg) },
+                ) },
+            }
+            const rp = sc.next();
+            if (rp.kind != .rparen) return .{ .fail = try std.fmt.allocPrint(
+                gpa,
+                "聚合函数 {s} 缺少右括号（实际：{s}）",
+                .{ t.text, tokText(rp) },
+            ) };
+            try projs.append(gpa, .{ .agg = a });
+        } else {
+            return .{ .fail = try std.fmt.allocPrint(
+                gpa,
+                "SELECT 列表里出现无法识别的内容：{s}（支持 * 或 count(*)/sum(v)/avg(v)/min(v)/max(v)）",
+                .{tokText(t)},
+            ) };
+        }
+        const sep = sc.next();
+        if (sep.kind == .comma) continue;
+        if (sep.kind == .ident and std.ascii.eqlIgnoreCase(sep.text, "from")) break;
+        return .{ .fail = try std.fmt.allocPrint(gpa, "SELECT 列表后应是 FROM（实际：{s}）", .{tokText(sep)}) };
+    }
+    if (has_star and (has_agg or projs.items.len > 1))
+        return .{ .fail = try std.fmt.allocPrint(gpa, "SELECT * 不能与其它列/聚合写在一起（要么 SELECT *，要么只写聚合）", .{}) };
+
+    // --- FROM 表名 ---
+    const tbl = sc.next();
+    if (tbl.kind != .ident) return .{ .fail = try std.fmt.allocPrint(gpa, "FROM 后面需要表名（实际：{s}）", .{tokText(tbl)}) };
+    table = try gpa.dupe(u8, tbl.text);
+
+    var stmt = Stmt{ .table = table.?, .projs = &.{}, .has_star = has_star };
+
+    // --- 子句（WHERE / INTERVAL / LIMIT，可任意顺序） ---
+    while (true) {
+        const t = sc.next();
+        if (t.kind == .end) break;
+        if (t.kind != .ident) return .{ .fail = try std.fmt.allocPrint(gpa, "子句无法识别：{s}（支持 WHERE / INTERVAL(...) / LIMIT）", .{tokText(t)}) };
+        if (std.ascii.eqlIgnoreCase(t.text, "where")) {
+            if (try parseWhere(gpa, &sc, &stmt)) |msg| return .{ .fail = msg };
+            continue;
+        }
+        if (std.ascii.eqlIgnoreCase(t.text, "interval")) {
+            if (try parseInterval(gpa, &sc, &stmt)) |msg| return .{ .fail = msg };
+            continue;
+        }
+        if (std.ascii.eqlIgnoreCase(t.text, "limit")) {
+            const n = sc.next();
+            if (n.kind != .number) return .{ .fail = try std.fmt.allocPrint(gpa, "LIMIT 后面需要正整数（实际：{s}）", .{tokText(n)}) };
+            const lim = std.fmt.parseInt(usize, n.text, 10) catch |e| return .{ .fail = try std.fmt.allocPrint(
+                gpa,
+                "LIMIT 不是合法正整数：{s}（{s}）",
+                .{ n.text, @errorName(e) },
+            ) };
+            if (lim == 0) return .{ .fail = try std.fmt.allocPrint(gpa, "LIMIT 必须大于 0", .{}) };
+            stmt.limit = lim;
+            continue;
+        }
+        return .{ .fail = try std.fmt.allocPrint(gpa, "不支持的子句：{s}（支持 WHERE / INTERVAL(...) / LIMIT）", .{t.text}) };
+    }
+    if (stmt.interval_ms != null and has_star)
+        return .{ .fail = try std.fmt.allocPrint(gpa, "INTERVAL 只能和聚合函数一起用（如 SELECT count(*) FROM t INTERVAL(10s)）", .{}) };
+
+    stmt.projs = try projs.toOwnedSlice(gpa);
+    committed = true;
+    return .{ .ok = stmt };
+}
+
+fn narrowSince(stmt: *Stmt, v: i64) void {
+    stmt.since = if (stmt.since) |s| @max(s, v) else v;
+}
+
+fn narrowUntil(stmt: *Stmt, v: i64) void {
+    stmt.until = if (stmt.until) |u| @min(u, v) else v;
+}
+
+/// 解析 WHERE 里的 ts 条件（可多个 AND）。返回非 null = 错误信息（gpa 分配）。
+fn parseWhere(gpa: std.mem.Allocator, sc: *Scanner, stmt: *Stmt) error{OutOfMemory}!?[]u8 {
+    while (true) {
+        const col = sc.next();
+        if (col.kind != .ident or !std.ascii.eqlIgnoreCase(col.text, "ts"))
+            return try std.fmt.allocPrint(gpa, "WHERE 只支持 ts 列（实际：{s}；当前每表只有 ts 与 v/value，过滤只允许 ts）", .{tokText(col)});
+        const op = sc.next();
+        if (op.kind == .ident and std.ascii.eqlIgnoreCase(op.text, "between")) {
+            const a = sc.next();
+            const and_tok = sc.next();
+            const b = sc.next();
+            if (a.kind != .number or b.kind != .number or and_tok.kind != .ident or !std.ascii.eqlIgnoreCase(and_tok.text, "and"))
+                return try std.fmt.allocPrint(gpa, "BETWEEN 语法应为 ts BETWEEN <a> AND <b>（实际：{s} {s} {s}）", .{ tokText(a), tokText(and_tok), tokText(b) });
+            const av = std.fmt.parseInt(i64, a.text, 10) catch |e| return try std.fmt.allocPrint(gpa, "BETWEEN 下界不是整数：{s}（{s}）", .{ a.text, @errorName(e) });
+            const bv = std.fmt.parseInt(i64, b.text, 10) catch |e| return try std.fmt.allocPrint(gpa, "BETWEEN 上界不是整数：{s}（{s}）", .{ b.text, @errorName(e) });
+            if (av > bv) return try std.fmt.allocPrint(gpa, "BETWEEN 范围倒挂：{d} > {d}", .{ av, bv });
+            narrowSince(stmt, av);
+            narrowUntil(stmt, bv);
+        } else {
+            if (op.kind != .op_ge and op.kind != .op_gt and op.kind != .op_le and op.kind != .op_lt and op.kind != .op_eq)
+                return try std.fmt.allocPrint(gpa, "WHERE ts 后面需要比较符（>= <= > < =）或 BETWEEN（实际：{s}）", .{tokText(op)});
+            const num = sc.next();
+            if (num.kind != .number) return try std.fmt.allocPrint(gpa, "比较符 {s} 后面需要数字（实际：{s}）", .{ op.text, tokText(num) });
+            const v = std.fmt.parseInt(i64, num.text, 10) catch |e| return try std.fmt.allocPrint(gpa, "时间戳不是整数：{s}（{s}）", .{ num.text, @errorName(e) });
+            switch (op.kind) {
+                .op_ge => narrowSince(stmt, v),
+                .op_gt => {
+                    const vv = std.math.add(i64, v, 1) catch return try std.fmt.allocPrint(gpa, "ts > {d} 溢出（时间戳上限）", .{v});
+                    narrowSince(stmt, vv);
+                },
+                .op_le => narrowUntil(stmt, v),
+                .op_lt => {
+                    const vv = std.math.sub(i64, v, 1) catch return try std.fmt.allocPrint(gpa, "ts < {d} 溢出（时间戳下限）", .{v});
+                    narrowUntil(stmt, vv);
+                },
+                .op_eq => {
+                    narrowSince(stmt, v);
+                    narrowUntil(stmt, v);
+                },
+                else => unreachable,
+            }
+        }
+        const nx = sc.next();
+        if (nx.kind == .ident and std.ascii.eqlIgnoreCase(nx.text, "and")) continue;
+        sc.unread(nx);
+        break;
+    }
+    return null;
+}
+
+/// 解析 `INTERVAL(<dur>)` 或 `INTERVAL <毫秒>`。返回非 null = 错误信息。
+fn parseInterval(gpa: std.mem.Allocator, sc: *Scanner, stmt: *Stmt) error{OutOfMemory}!?[]u8 {
+    const t = sc.next();
+    var text: []const u8 = undefined;
+    if (t.kind == .lparen) {
+        const rest = sc.line[sc.pos..];
+        const close = std.mem.indexOfScalar(u8, rest, ')') orelse
+            return try std.fmt.allocPrint(gpa, "INTERVAL( 缺少右括号", .{});
+        text = std.mem.trim(u8, rest[0..close], " \t");
+        sc.pos += close + 1;
+        sc.last_end = sc.pos;
+    } else if (t.kind == .number) {
+        text = t.text; // 不带括号时只接受纯毫秒数
+    } else {
+        return try std.fmt.allocPrint(gpa, "INTERVAL 后面需要 (时长)，如 INTERVAL(10s) / INTERVAL(500ms)（实际：{s}）", .{tokText(t)});
+    }
+    const ms = parseDurationMs(text) orelse
+        return try std.fmt.allocPrint(gpa, "INTERVAL 值非法：'{s}'（形如 1000 / 500ms / 10s / 5m / 1h / 1d）", .{text});
+    if (ms <= 0) return try std.fmt.allocPrint(gpa, "INTERVAL 必须大于 0（收到 '{s}'）", .{text});
+    stmt.interval_ms = ms;
+    return null;
+}
+
+// ------------------------- INSERT -------------------------
+
+/// 解析 `INSERT INTO <table> VALUES (<ts>, <value>)`（一次一行）
+pub fn parseInsert(gpa: std.mem.Allocator, line: []const u8) error{OutOfMemory}!InsertResult {
+    var sc = Scanner{ .line = line };
+    const kw = sc.next();
+    if (kw.kind != .ident or !std.ascii.eqlIgnoreCase(kw.text, "insert"))
+        return .{ .fail = try std.fmt.allocPrint(gpa, "需要以 INSERT 开头（实际：{s}）", .{tokText(kw)}) };
+    const into = sc.next();
+    if (into.kind != .ident or !std.ascii.eqlIgnoreCase(into.text, "into"))
+        return .{ .fail = try std.fmt.allocPrint(gpa, "INSERT 后面需要 INTO（实际：{s}）", .{tokText(into)}) };
+    const tbl = sc.next();
+    if (tbl.kind != .ident) return .{ .fail = try std.fmt.allocPrint(gpa, "INSERT INTO 后面需要表名（实际：{s}）", .{tokText(tbl)}) };
+    const vals = sc.next();
+    if (vals.kind != .ident or !std.ascii.eqlIgnoreCase(vals.text, "values"))
+        return .{ .fail = try std.fmt.allocPrint(gpa, "表名 {s} 后面需要 VALUES (...)（实际：{s}）", .{ tbl.text, tokText(vals) }) };
+    const lp = sc.next();
+    if (lp.kind != .lparen) return .{ .fail = try std.fmt.allocPrint(gpa, "VALUES 后面需要左括号（实际：{s}）", .{tokText(lp)}) };
+    const ts_tok = sc.next();
+    const comma = sc.next();
+    const val_tok = sc.next();
+    const rp = sc.next();
+    if (ts_tok.kind != .number or comma.kind != .comma or val_tok.kind != .number or rp.kind != .rparen)
+        return .{ .fail = try std.fmt.allocPrint(gpa, "VALUES 需要 (ts, value) 两个数值，如 VALUES (1700000000000, 1.5)", .{}) };
+    const ts = std.fmt.parseInt(i64, ts_tok.text, 10) catch |e|
+        return .{ .fail = try std.fmt.allocPrint(gpa, "时间戳不是整数：{s}（{s}）", .{ ts_tok.text, @errorName(e) }) };
+    const value = std.fmt.parseFloat(f64, val_tok.text) catch |e|
+        return .{ .fail = try std.fmt.allocPrint(gpa, "数值解析失败：{s}（{s}）", .{ val_tok.text, @errorName(e) }) };
+    if (!std.math.isFinite(value))
+        return .{ .fail = try std.fmt.allocPrint(gpa, "数值必须是有限数（收到 {s}）", .{val_tok.text}) };
+    const nx = sc.next();
+    if (nx.kind != .end)
+        return .{ .fail = try std.fmt.allocPrint(gpa, "VALUES 之后有多余内容：{s}（当前一次只支持一行）", .{tokText(nx)}) };
+    return .{ .ok = .{ .table = try gpa.dupe(u8, tbl.text), .ts = ts, .value = value } };
+}
+
+// ------------------------- 测试 -------------------------
+
+test "SQL 解析：SELECT * / 聚合 / WHERE / INTERVAL / LIMIT 正常解析" {
+    const gpa = std.testing.allocator;
+
+    // 1) SELECT * + WHERE + LIMIT
+    {
+        var r = try parseSelect(gpa, "SELECT * FROM s1 WHERE ts >= 100 AND ts <= 900 LIMIT 5");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*s| {
+                defer s.deinit(gpa);
+                try std.testing.expectEqualStrings("s1", s.table);
+                try std.testing.expectEqual(@as(usize, 1), s.projs.len);
+                try std.testing.expectEqual(Proj.star, s.projs[0]);
+                try std.testing.expect(s.has_star);
+                try std.testing.expectEqual(@as(?i64, 100), s.since);
+                try std.testing.expectEqual(@as(?i64, 900), s.until);
+                try std.testing.expectEqual(@as(?usize, 5), s.limit);
+                try std.testing.expect(s.interval_ms == null);
+            },
+        }
+    }
+
+    // 2) 聚合 + INTERVAL + 关键字大小写混写
+    {
+        var r = try parseSelect(gpa, "select COUNT(*), sum(v), Avg(value) from s2 where ts BETWEEN 10 AND 20 interval(10s)");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*s| {
+                defer s.deinit(gpa);
+                try std.testing.expectEqualStrings("s2", s.table);
+                try std.testing.expectEqual(@as(usize, 3), s.projs.len);
+                try std.testing.expectEqual(Agg.count, s.projs[0].agg);
+                try std.testing.expectEqual(Agg.sum, s.projs[1].agg);
+                try std.testing.expectEqual(Agg.avg, s.projs[2].agg);
+                try std.testing.expect(!s.has_star);
+                try std.testing.expectEqual(@as(?i64, 10), s.since);
+                try std.testing.expectEqual(@as(?i64, 20), s.until);
+                try std.testing.expectEqual(@as(?i64, 10_000), s.interval_ms);
+            },
+        }
+    }
+
+    // 3) 严格不等号：ts > 100 AND ts < 200 → 闭区间 [101, 199]
+    {
+        var r = try parseSelect(gpa, "SELECT min(v), max(v) FROM s3 WHERE ts > 100 AND ts < 200");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*s| {
+                defer s.deinit(gpa);
+                try std.testing.expectEqual(@as(?i64, 101), s.since);
+                try std.testing.expectEqual(@as(?i64, 199), s.until);
+                try std.testing.expectEqual(Agg.min, s.projs[0].agg);
+                try std.testing.expectEqual(Agg.max, s.projs[1].agg);
+            },
+        }
+    }
+
+    // 4) 无 WHERE / INTERVAL 写法 / 只看时间窗不写列名时也支持 INTERVAL 1000（毫秒）
+    {
+        var r = try parseSelect(gpa, "SELECT count(*) FROM s4 INTERVAL 1000 LIMIT 2");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*s| {
+                defer s.deinit(gpa);
+                try std.testing.expect(s.since == null and s.until == null);
+                try std.testing.expectEqual(@as(?i64, 1000), s.interval_ms);
+                try std.testing.expectEqual(@as(?usize, 2), s.limit);
+            },
+        }
+    }
+
+    // 5) 时长单位
+    try std.testing.expectEqual(@as(?i64, 500), parseDurationMs("500"));
+    try std.testing.expectEqual(@as(?i64, 500), parseDurationMs("500ms"));
+    try std.testing.expectEqual(@as(?i64, 60_000), parseDurationMs("60s"));
+    try std.testing.expectEqual(@as(?i64, 300_000), parseDurationMs("5m"));
+    try std.testing.expectEqual(@as(?i64, 3_600_000), parseDurationMs("1h"));
+    try std.testing.expectEqual(@as(?i64, 86_400_000), parseDurationMs("1d"));
+    try std.testing.expect(parseDurationMs("abc") == null);
+    try std.testing.expect(parseDurationMs("10x") == null);
+    try std.testing.expect(parseDurationMs("") == null);
+}
+
+test "SQL 解析：错误输入给出明确中文报错" {
+    const gpa = std.testing.allocator;
+    const Bad = struct {
+        fn expectFail(line: []const u8, needle: []const u8) !void {
+            var res = try parseSelect(gpa, line);
+            switch (res) {
+                .ok => |*s| {
+                    s.deinit(gpa);
+                    std.debug.print("应当解析失败但成功了：{s}\n", .{line});
+                    return error.TestUnexpectedResult;
+                },
+                .fail => |msg| {
+                    defer gpa.free(msg);
+                    if (std.mem.indexOf(u8, msg, needle) == null) {
+                        std.debug.print("报错里没有期望的 [{s}]：{s}\n", .{ needle, msg });
+                        return error.TestUnexpectedResult;
+                    }
+                },
+            }
+        }
+    };
+    try Bad.expectFail("DELETE FROM t", "需要以 SELECT 开头");
+    try Bad.expectFail("SELECT count(*) t", "FROM");
+    try Bad.expectFail("SELECT median(v) FROM t", "不认识");
+    try Bad.expectFail("SELECT sum(v2) FROM t", "未知列 v2");
+    try Bad.expectFail("SELECT count(*) FROM", "表名");
+    try Bad.expectFail("SELECT * FROM t INTERVAL(10s)", "只能和聚合函数");
+    try Bad.expectFail("SELECT count(*), * FROM t", "不能与其它列");
+    try Bad.expectFail("SELECT * FROM t WHERE v > 1", "只支持 ts 列");
+    try Bad.expectFail("SELECT * FROM t WHERE ts BETWEEN 20 AND 10", "范围倒挂");
+    try Bad.expectFail("SELECT count(*) FROM t INTERVAL(0s)", "必须大于 0");
+    try Bad.expectFail("SELECT count(*) FROM t INTERVAL(abc)", "INTERVAL 值非法");
+    try Bad.expectFail("SELECT * FROM t LIMIT 0", "LIMIT 必须大于 0");
+    try Bad.expectFail("SELECT * FROM t ORDER BY ts", "不支持的子句");
+}
+
+test "SQL 解析：INSERT INTO ... VALUES (ts, value)" {
+    const gpa = std.testing.allocator;
+    {
+        var r = try parseInsert(gpa, "insert into s1 values (1700000000000, 1.5)");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*ins| {
+                defer ins.deinit(gpa);
+                try std.testing.expectEqualStrings("s1", ins.table);
+                try std.testing.expectEqual(@as(i64, 1700000000000), ins.ts);
+                try std.testing.expectEqual(@as(f64, 1.5), ins.value);
+            },
+        }
+    }
+    {
+        var r = try parseInsert(gpa, "INSERT INTO s2 VALUES (-5, -2.5)");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*ins| {
+                defer ins.deinit(gpa);
+                try std.testing.expectEqual(@as(i64, -5), ins.ts);
+                try std.testing.expectEqual(@as(f64, -2.5), ins.value);
+            },
+        }
+    }
+    // 错误输入
+    const cases = [_]struct { line: []const u8, needle: []const u8 }{
+        .{ .line = "INSERT s1 1 2", .needle = "INTO" },
+        .{ .line = "INSERT INTO s1 VALUE (1, 2)", .needle = "VALUES" },
+        .{ .line = "INSERT INTO s1 VALUES (1 2)", .needle = "VALUES 需要" },
+        .{ .line = "INSERT INTO s1 VALUES (1, 2), (3, 4)", .needle = "只支持一行" },
+        .{ .line = "INSERT INTO s1 VALUES (1, 2.5", .needle = "VALUES 需要" },
+    };
+    for (cases) |c| {
+        var r = try parseInsert(gpa, c.line);
+        switch (r) {
+            .ok => |*ins| {
+                ins.deinit(gpa);
+                return error.TestUnexpectedResult;
+            },
+            .fail => |msg| {
+                defer gpa.free(msg);
+                if (std.mem.indexOf(u8, msg, c.needle) == null) {
+                    std.debug.print("报错里没有期望的 [{s}]：{s}\n", .{ c.needle, msg });
+                    return error.TestUnexpectedResult;
+                }
+            },
+        }
+    }
+}
