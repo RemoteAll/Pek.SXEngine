@@ -2407,8 +2407,14 @@ pub const Node = struct {
         if (src.max > dst.max) dst.max = src.max;
         dst.sum += src.sum;
         dst.count += src.count;
-        if (src.first_ts < dst.first_ts) dst.first_ts = src.first_ts;
-        if (src.last_ts > dst.last_ts) dst.last_ts = src.last_ts;
+        if (src.first_ts < dst.first_ts) {
+            dst.first_ts = src.first_ts;
+            dst.first_val = src.first_val; // 第66轮
+        }
+        if (src.last_ts > dst.last_ts) {
+            dst.last_ts = src.last_ts;
+            dst.last_val = src.last_val;
+        }
         dst.avg = dst.sum / @as(f64, @floatFromInt(dst.count));
     }
 
@@ -2432,8 +2438,14 @@ pub const Node = struct {
                     if (b.agg.max > dst.agg.max) dst.agg.max = b.agg.max;
                     dst.agg.sum += b.agg.sum;
                     dst.agg.count += b.agg.count;
-                    if (b.agg.first_ts < dst.agg.first_ts) dst.agg.first_ts = b.agg.first_ts;
-                    if (b.agg.last_ts > dst.agg.last_ts) dst.agg.last_ts = b.agg.last_ts;
+                    if (b.agg.first_ts < dst.agg.first_ts) {
+                        dst.agg.first_ts = b.agg.first_ts;
+                        dst.agg.first_val = b.agg.first_val; // 第66轮
+                    }
+                    if (b.agg.last_ts > dst.agg.last_ts) {
+                        dst.agg.last_ts = b.agg.last_ts;
+                        dst.agg.last_val = b.agg.last_val;
+                    }
                 }
             } else {
                 list.items[w] = b;
@@ -2713,12 +2725,12 @@ pub const Node = struct {
             }
             if (stmt.interval_ms) |w| {
                 tmp_b.clearRetainingCapacity();
-                _ = eng.aggregateWindowedCol(c.table, pcol, since, until, w, &tmp_b) catch |e| {
+                _ = eng.aggregateWindowedColBounds(c.table, pcol, since, until, w, projsNeedBounds(stmt.projs), &tmp_b) catch |e| {
                     return std.fmt.allocPrint(self.gpa, "ERR SQL 时间窗聚合失败 table={s}（子表 {s}）window={d}：{s}", .{ stmt.table, c.table, w, @errorName(e) });
                 };
                 try g.?.buckets.appendSlice(self.gpa, tmp_b.items);
             } else {
-                const a = eng.aggregateCol(c.table, pcol, since, until) orelse continue;
+                const a = eng.aggregateColBounds(c.table, pcol, since, until, projsNeedBounds(stmt.projs)) orelse continue;
                 mergeAggInto(&g.?.agg, a);
             }
         }
@@ -2896,7 +2908,7 @@ pub const Node = struct {
                 if (stmt.interval_ms) |w| {
                     var buckets: std.ArrayList(engine_mod.Bucket) = .empty;
                     defer buckets.deinit(self.gpa);
-                    const res = eng.aggregateWindowedCol(stmt.table, pcol, since, until, w, &buckets) catch |e| {
+                    const res = eng.aggregateWindowedColBounds(stmt.table, pcol, since, until, w, projsNeedBounds(stmt.projs), &buckets) catch |e| {
                         return std.fmt.allocPrint(self.gpa, "ERR SQL 时间窗聚合失败 table={s} window={d}：{s}", .{ stmt.table, w, @errorName(e) });
                     };
                     if (res == null) return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
@@ -2950,7 +2962,7 @@ pub const Node = struct {
                     }
                 }
 
-                const agg = eng.aggregateCol(stmt.table, pcol, since, until) orelse {
+                const agg = eng.aggregateColBounds(stmt.table, pcol, since, until, projsNeedBounds(stmt.projs)) orelse {
                     return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
                 };
                 const one1: usize = @as(usize, 1) - @min(stmt.offset, @as(usize, 1)); // 第65轮：OFFSET
@@ -3464,6 +3476,15 @@ fn replyField(reply: []const u8, comptime key: []const u8) ?[]const u8 {
 }
 
 /// 第53轮（SQL 子集）：投影项的输出列名（聚合函数名；`*` 不会走到这里，但给出合理值）
+/// 第66轮：投影里是否要 first/last 的**值** —— 有则聚合必须带首末值（段级/帧级摘要快路径要跳过）
+fn projsNeedBounds(projs: []const sql_mod.Proj) bool {
+    for (projs) |pj| switch (pj) {
+        .agg => |ap| if (ap.fn_ == .first or ap.fn_ == .last) return true,
+        .star => {},
+    };
+    return false;
+}
+
 fn sqlProjName(pj: sql_mod.Proj) []const u8 {
     return switch (pj) {
         .star => "ts,value",
@@ -3481,6 +3502,8 @@ fn sqlAggValue(agg: engine_mod.Aggregate, pj: sql_mod.Proj) f64 {
             .avg => agg.avg,
             .min => agg.min,
             .max => agg.max,
+            .first => agg.first_val, // 第66轮：最早时间点处的值
+            .last => agg.last_val,
         },
     };
 }

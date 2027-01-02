@@ -896,8 +896,11 @@ test "自动 SST 落盘 + 重启：快照只带段清单，段仍在、内存不
         }
     }.p);
 
-    // 再写 4 批（新 Raft 条目 → 触发下一份快照；此时快照应带段清单）
-    while (bi < 8) : (bi += 1) {
+    // 再写 6 批（新 Raft 条目 → 触发下一份快照；此时快照应带段清单）。
+    // 第66轮（修这一个用例的偶发性）：触发条件是 `idx - snap_i >= max(compact_min_entries, snap_i)`，
+    // 第一份快照落在 idx=5 时阈值变成 5（要再写 5 条），原先只写 4 批 → 时而等不到新快照、
+    // waitUntil 超时（§57/§59/§61/§62/§63/§64 都偶发过）。写 6 批（idx 到 11）两种情况都够。
+    while (bi < 10) : (bi += 1) {
         var cmd: std.ArrayList(u8) = .empty;
         defer cmd.deinit(gpa);
         try cmd.appendSlice(gpa, "BATCH sst_r");
@@ -925,21 +928,21 @@ test "自动 SST 落盘 + 重启：快照只带段清单，段仍在、内存不
     node = null;
     node = try node_mod.Node.start(gpa, io, cfg);
 
-    // 重启后口径：总数仍是 8000（段 + 内存），且内存没有回涨到全量
+    // 重启后口径：总数仍是 10000（段 + 内存），且内存没有回涨到全量
     try waitUntil(io, 400, cc, struct {
         fn p(x: @TypeOf(cc)) !bool {
             const r = ctl(x.io, x.addr, "AGG sst_r 0 10000000") catch return false;
             defer gpa.free(r);
-            return std.mem.indexOf(u8, r, "count=8000") != null;
+            return std.mem.indexOf(u8, r, "count=10000") != null;
         }
     }.p);
     {
         const r = try ctlRetry(io, addr, "SHOW_TABLES 1");
         defer gpa.free(r);
         std.debug.print("集成测试：重启后 SHOW_TABLES → {s}\n", .{r});
-        try std.testing.expect(std.mem.indexOf(u8, r, "rows=8000") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "rows=10000") != null);
         try std.testing.expect(std.mem.indexOf(u8, r, "segs=0") == null);
-        try std.testing.expect(std.mem.indexOf(u8, r, "mem_rows=8000") == null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "mem_rows=10000") == null);
     }
     // 段目录里的 .sst 文件数 == 表引用的段数（没留下孤儿）
     const sst_dir_path = dir ++ "/group-1/sst";
@@ -1050,6 +1053,25 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
         const r = try ctlRetry(io, addr, "select * from sql_t where ts BETWEEN 100 AND 300 limit 2");
         defer gpa.free(r);
         try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=ts,value rows=2\n100 1\n200 2"));
+    }
+    // 第66轮：first / last 聚合（最早 / 最晚时间点处的值）
+    {
+        const r = try ctlRetry(io, addr, "SELECT first(v), last(v) FROM sql_t");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=first,last rows=1\n0 9"));
+    }
+    {
+        const r = try ctlRetry(io, addr, "SELECT first(value), last(value) FROM sql_t WHERE ts >= 200 AND ts <= 600");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=first,last rows=1\n2 6"));
+    }
+    {
+        // 与 INTERVAL 一起：每桶（2 点）first/last 分别是桶内首末点的值
+        const r = try ctlRetry(io, addr, "SELECT first(v), last(v) FROM sql_t WHERE ts >= 0 AND ts <= 1000 INTERVAL(200ms)");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=start_ts,first,last rows=5"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n0 0 1\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n800 8 9") != null);
     }
     // 第65轮：ORDER BY ts DESC + OFFSET 分页
     {
