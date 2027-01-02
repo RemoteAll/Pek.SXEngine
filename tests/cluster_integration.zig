@@ -1209,6 +1209,164 @@ test "第56轮 多列 schema：CREATE TABLE / 多值 INSERT / SELECT 按列 / SE
     std.debug.print("集成测试：多列 schema（CREATE TABLE / 多值 INSERT / 按列聚合 / SELECT * / 报错）全部符合预期\n", .{});
 }
 
+test "第57轮 超级表：CREATE STABLE / INSERT TAGS / WHERE tag / GROUP BY tag（1 节点）" {
+    _ = @import("test_options").rerun_nonce;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var port: u16 = 0;
+    {
+        const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try any.listen(io, .{ .reuse_address = true });
+        port = srv.socket.address.getPort();
+        srv.deinit(io);
+    }
+    const addr = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{port});
+    defer gpa.free(addr);
+    const dir = "zig-test-tmp/sx-it-stable";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const peers = [_]node_mod.PeerAddr{.{ .id = 1, .addr = addr }};
+    const node: ?*node_mod.Node = try node_mod.Node.start(gpa, io, .{
+        .id = 1,
+        .listen = addr,
+        .peers = &peers,
+        .data_dir = dir,
+        .tick_ms = 20,
+        .wal_sync = .strict,
+    });
+    defer if (node) |n| n.stop();
+
+    const cc = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addr };
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "STATUS") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "role=leader") != null;
+        }
+    }.p);
+    {
+        const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
+        defer gpa.free(cmd);
+        const r = try ctlRetry(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    {
+        const r = try ctlRetry(io, addr, "CREATE_VGROUP 1 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const gi = groupInfo(x.io, x.addr, 1) catch return false;
+            return gi.role == .leader;
+        }
+    }.p);
+
+    // 建超级表（2 值列 + 2 tag）+ 幂等
+    {
+        const r = try ctlRetry(io, addr, "CREATE STABLE st (cpu, mem) TAGS (host, idc)");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    {
+        const r = try ctlRetry(io, addr, "CREATE STABLE st (cpu, mem) TAGS (host, idc)");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+
+    // 3 个子表：h1/i1（2 行）、h2/i1（1 行）、h3/i2（1 行）
+    const rows = [_]struct { tags: []const u8, ts: i64, cpu: i64, mem: i64 }{
+        .{ .tags = "'h1', 'i1'", .ts = 0, .cpu = 1, .mem = 10 },
+        .{ .tags = "'h1', 'i1'", .ts = 100, .cpu = 2, .mem = 20 },
+        .{ .tags = "'h2', 'i1'", .ts = 0, .cpu = 5, .mem = 50 },
+        .{ .tags = "'h3', 'i2'", .ts = 0, .cpu = 7, .mem = 70 },
+    };
+    for (rows) |r0| {
+        var buf: [200]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "INSERT INTO st TAGS ({s}) VALUES ({d}, {d}, {d})", .{ r0.tags, r0.ts, r0.cpu, r0.mem });
+        const r = try ctlRetry(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "SELECT count(*) FROM st") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "rows=1") != null and std.mem.indexOf(u8, r, "\n4") != null;
+        }
+    }.p);
+
+    // 全部子表合计：cpu = 1+2+5+7 = 15
+    {
+        const r = try ctlRetry(io, addr, "SELECT sum(cpu) FROM st");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n15") != null);
+    }
+    // tag 过滤：host = 'h1' → cpu = 3
+    {
+        const r = try ctlRetry(io, addr, "SELECT sum(cpu) FROM st WHERE host = 'h1'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n3") != null);
+    }
+    // tag 过滤 + 时间范围：idc = 'i1' 且 ts <= 100 → mem = 10+20+50 = 80
+    {
+        const r = try ctlRetry(io, addr, "SELECT sum(mem) FROM st WHERE idc = 'i1' AND ts >= 0 AND ts <= 1000");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\n80") != null);
+    }
+    // GROUP BY host：3 组
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*), sum(mem) FROM st GROUP BY host");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,count,sum rows=3"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh1 2 30\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh2 1 50\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh3 1 70") != null);
+    }
+    // GROUP BY + WHERE tag
+    {
+        const r = try ctlRetry(io, addr, "SELECT sum(cpu) FROM st WHERE idc = 'i1' GROUP BY host");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=host,sum rows=2"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh1 3\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "\nh2 5") != null);
+    }
+    // 没命中的 tag → rows=0
+    {
+        const r = try ctlRetry(io, addr, "SELECT count(*) FROM st WHERE host = 'nope'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "rows=0") != null);
+    }
+    // 报错要明确
+    {
+        const r = try ctlRetry(io, addr, "SELECT avg(foo) FROM st");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "ERR unknown_column"));
+    }
+    {
+        const r = try ctlRetry(io, addr, "SELECT avg(cpu) FROM st WHERE nope = 'x'");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "ERR unknown_tag"));
+    }
+    {
+        const r = try ctlRetry(io, addr, "SELECT * FROM st");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "ERR "));
+    }
+    // SHOW_TABLES：超级表一行（stable cols=2 tags=2 subtables=3），子表不单独列出
+    {
+        const r = try ctlRetry(io, addr, "SHOW_TABLES 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "st stable cols=2 tags=2 subtables=3") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "#") == null);
+    }
+    std.debug.print("集成测试：超级表（CREATE STABLE / INSERT TAGS / WHERE tag / GROUP BY / 报错）全部符合预期\n", .{});
+}
+
 /// 带重试的 ctl（Windows 回环偶发 CONNECTION_ABORTED，测试里容几次重试）
 fn ctlRetry(io: std.Io, addr: []const u8, cmd: []const u8) ![]u8 {
     var last_err: anyerror = error.ConnectionClosed;

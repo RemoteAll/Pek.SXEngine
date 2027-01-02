@@ -246,6 +246,17 @@ pub const op_create_table: u8 = 9;
 pub const max_cols: usize = 4;
 /// 列名最大长度（定长存档，不单独分配，避免表销毁时的生命周期问题）
 pub const max_col_name: usize = 32;
+/// 第57轮（超级表 / tag）：最多 4 个 tag 列（字符串，定长 32 字节存档）
+pub const max_tags: usize = 4;
+pub const max_tag_len: usize = 32;
+/// 第57轮（超级表）：建超级表 `[10][u16 nl][stable][u8 ncols][(u16 len)(列名)…][u8 ntags][(u16 len)(tag名)…]`
+pub const op_create_stable: u8 = 10;
+/// 第57轮（超级表）：按 tag 值写入子表（不存在则建）——
+/// `[11][u16 nl][stable][u8 ntags][(u16 len)(tag值)…][u8 ncols][u32 count][i64 ts × count][f64 col0… × count]`
+pub const op_insert_child: u8 = 11;
+/// 第57轮（超级表，只在快照里）：登记一个子表与其 tag 值 ——
+/// `[12][u16 nl][stable][u8 ntags][(u16 len)(tag值)…]`（子表名由 stable+tag 确定性推出，不必写）
+pub const op_child_tags: u8 = 12;
 
 pub const max_table_name = 256;
 pub const max_batch_rows = 65_536;
@@ -506,12 +517,106 @@ pub fn encodeInsertWide(
     try out.append(gpa, op_insert_wide);
     try appendU16(out, gpa, @intCast(table.len));
     try out.appendSlice(gpa, table);
+    try appendWideTail(gpa, out, points, extras);
+}
+
+/// 第56/57轮：宽写入的公共尾段 `[u8 ncols][u32 count][i64 ts × n][f64 col0… × n]`
+fn appendWideTail(gpa: std.mem.Allocator, out: *std.ArrayList(u8), points: []const Point, extras: []const []const f64) !void {
+    const ncols = 1 + extras.len;
     try out.append(gpa, @intCast(ncols));
     try appendU32(out, gpa, @intCast(points.len));
     for (points) |p| try appendI64(out, gpa, p.ts);
     for (points) |p| try appendF64(out, gpa, p.value);
     for (extras) |col| {
         for (col) |v| try appendF64(out, gpa, v);
+    }
+}
+
+/// 第57轮（超级表）：建超级表命令
+pub fn encodeCreateStable(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    name: []const u8,
+    cols: []const []const u8,
+    tags: []const []const u8,
+) !void {
+    if (name.len == 0 or name.len > max_table_name) return error.BadTableName;
+    if (cols.len == 0 or cols.len > max_cols) return error.BadSchema;
+    if (tags.len > max_tags) return error.BadSchema;
+    for (cols) |c| {
+        if (c.len == 0 or c.len > max_col_name) return error.BadSchema;
+    }
+    for (tags) |g| {
+        if (g.len == 0 or g.len > max_tag_len) return error.BadSchema;
+    }
+    try out.append(gpa, op_create_stable);
+    try appendU16(out, gpa, @intCast(name.len));
+    try out.appendSlice(gpa, name);
+    try out.append(gpa, @intCast(cols.len));
+    for (cols) |c| {
+        try appendU16(out, gpa, @intCast(c.len));
+        try out.appendSlice(gpa, c);
+    }
+    try out.append(gpa, @intCast(tags.len));
+    for (tags) |g| {
+        try appendU16(out, gpa, @intCast(g.len));
+        try out.appendSlice(gpa, g);
+    }
+}
+
+/// 第57轮（超级表）：按 tag 值写入子表（子表不存在就建）
+pub fn encodeInsertChild(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    stable: []const u8,
+    tag_values: []const []const u8,
+    points: []const Point,
+    extras: []const []const f64,
+) !void {
+    if (stable.len == 0 or stable.len > max_table_name) return error.BadTableName;
+    if (points.len == 0 or points.len > max_batch_rows) return error.BadBatchSize;
+    if (tag_values.len > max_tags) return error.BadTagCount;
+    const ncols = 1 + extras.len;
+    if (ncols == 0 or ncols > max_cols) return error.BadSchema;
+    for (tag_values) |v| {
+        if (v.len > max_tag_len) return error.BadTagValue;
+    }
+    for (points) |p| {
+        if (!std.math.isFinite(p.value)) return error.BadValue;
+    }
+    for (extras) |col| {
+        if (col.len != points.len) return error.BadBatchSize;
+        for (col) |v| {
+            if (!std.math.isFinite(v)) return error.BadValue;
+        }
+    }
+    try out.append(gpa, op_insert_child);
+    try appendU16(out, gpa, @intCast(stable.len));
+    try out.appendSlice(gpa, stable);
+    try out.append(gpa, @intCast(tag_values.len));
+    for (tag_values) |v| {
+        try appendU16(out, gpa, @intCast(v.len));
+        try out.appendSlice(gpa, v);
+    }
+    try appendWideTail(gpa, out, points, extras);
+}
+
+/// 第57轮（超级表，只在快照里）：登记子表的 tag 值（子表名由 stable+tag 确定性推出）
+pub fn encodeChildTags(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    stable: []const u8,
+    tag_values: []const []const u8,
+) !void {
+    if (stable.len == 0 or stable.len > max_table_name) return error.BadTableName;
+    if (tag_values.len > max_tags) return error.BadTagCount;
+    try out.append(gpa, op_child_tags);
+    try appendU16(out, gpa, @intCast(stable.len));
+    try out.appendSlice(gpa, stable);
+    try out.append(gpa, @intCast(tag_values.len));
+    for (tag_values) |v| {
+        try appendU16(out, gpa, @intCast(v.len));
+        try out.appendSlice(gpa, v);
     }
 }
 
@@ -679,6 +784,8 @@ pub const Table = struct {
     ncols: u8 = 1,
     /// 列名是不是显式声明过（`CREATE TABLE`）；隐式建表的单列表为 false
     has_schema: bool = false,
+    /// 第57轮（超级表）：子表在 `SHOW_TABLES` 里隐藏（子表名 = `<stable>#<hash>`）
+    hidden: bool = false,
     /// 列名（定长存档；列 0 默认 `value`，与 SQL 里的 value 一致）
     col_names: [max_cols][max_col_name]u8 = blk: {
         var a: [max_cols][max_col_name]u8 = @splat(@splat(0));
@@ -1364,9 +1471,73 @@ fn upperBound(rows: []const Point, ts: i64) usize {
     return lo;
 }
 
+/// 第57轮（超级表 / tag）：一个子表 = 一组 tag 值（定长存档）+ 它对应的普通多列表
+pub const Child = struct {
+    table: []u8, // 子表名 `<stable>#<hex>`（Engine.gpa 持有）
+    tags: [max_tags][max_tag_len]u8 = @splat(@splat(0)),
+    tag_lens: [max_tags]u8 = .{ 0, 0, 0, 0 },
+
+    pub fn tagValue(self: *const Child, i: usize) []const u8 {
+        if (i >= max_tags) return "";
+        return self.tags[i][0..self.tag_lens[i]];
+    }
+};
+
+/// 第57轮（超级表）：列 schema（同子表）+ tag 名字定义 + 子表清单（每个带一组 tag 值）。
+/// 真数据都存在子表里（子表就是普通多列表）——超级表只是元数据 + 查询展开。
+pub const Stable = struct {
+    name: []u8,
+    ncols: u8 = 1,
+    col_names: [max_cols][max_col_name]u8 = blk: {
+        var a: [max_cols][max_col_name]u8 = @splat(@splat(0));
+        const d = "value";
+        @memcpy(a[0][0..d.len], d);
+        break :blk a;
+    },
+    col_lens: [max_cols]u8 = .{ 5, 0, 0, 0 },
+    ntags: u8 = 0,
+    tag_names: [max_tags][max_tag_len]u8 = @splat(@splat(0)),
+    tag_lens: [max_tags]u8 = .{ 0, 0, 0, 0 },
+    children: std.ArrayList(Child) = .empty,
+
+    pub fn colName(self: *const Stable, i: usize) []const u8 {
+        if (i >= self.ncols) return "";
+        const n = self.col_lens[i];
+        if (n == 0) return "";
+        return self.col_names[i][0..n];
+    }
+
+    pub fn tagName(self: *const Stable, i: usize) []const u8 {
+        if (i >= self.ntags) return "";
+        return self.tag_names[i][0..self.tag_lens[i]];
+    }
+
+    /// tag 名字 → 下标（不区分大小写）；找不到 null
+    pub fn tagIndex(self: *const Stable, name: []const u8) ?u8 {
+        var i: usize = 0;
+        while (i < self.ntags) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(self.tagName(i), name)) return @intCast(i);
+        }
+        return null;
+    }
+
+    /// 列名 → 下标（不区分大小写）；找不到 null
+    pub fn colIndex(self: *const Stable, name: []const u8) ?u8 {
+        var i: usize = 0;
+        while (i < self.ncols) : (i += 1) {
+            const cn = self.colName(i);
+            if (cn.len == 0) continue;
+            if (std.ascii.eqlIgnoreCase(cn, name)) return @intCast(i);
+        }
+        return null;
+    }
+};
+
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     tables: std.StringHashMapUnmanaged(*Table) = .{},
+    /// 第57轮（超级表）：stable 名 → 定义（子表清单带 tag 值）
+    stables: std.StringHashMapUnmanaged(*Stable) = .{},
     /// 按首次出现顺序保存表指针（SHOW_TABLES 输出稳定）
     order: std.ArrayList(*Table) = .empty,
     /// 批量写入的复用缓冲（避免每批 malloc 800KB）
@@ -1437,6 +1608,18 @@ pub const Engine = struct {
         }
         self.order.deinit(self.gpa);
         self.tables.deinit(self.gpa);
+        // 第57轮（超级表）：释放 stable 定义与子表 tag 存档
+        {
+            var sit = self.stables.iterator();
+            while (sit.next()) |en| {
+                const st = en.value_ptr.*;
+                for (st.children.items) |c| self.gpa.free(c.table);
+                st.children.deinit(self.gpa);
+                self.gpa.free(st.name);
+                self.gpa.destroy(st);
+            }
+            self.stables.deinit(self.gpa);
+        }
         self.scratch.deinit(self.gpa);
         self.wide_ts.deinit(self.gpa);
         for (&self.wide_vals) |*v| v.deinit(self.gpa);
@@ -1457,6 +1640,96 @@ pub const Engine = struct {
 
     pub fn getTable(self: *const Engine, name: []const u8) ?*Table {
         return self.tables.get(name);
+    }
+
+    /// 第57轮（超级表）：按名字取超级表定义；不是超级表返回 null
+    pub fn getStable(self: *const Engine, name: []const u8) ?*Stable {
+        return self.stables.get(name);
+    }
+
+    /// 第57轮（超级表）：建超级表（幂等；已存在且列/tag 不一致 → SchemaMismatch）
+    pub fn createStable(self: *Engine, name: []const u8, cols: []const []const u8, tags: []const []const u8) !void {
+        if (name.len == 0 or name.len > max_table_name) return error.BadTableName;
+        if (cols.len == 0 or cols.len > max_cols) return error.BadSchema;
+        if (tags.len > max_tags) return error.BadSchema;
+        for (cols) |c| {
+            if (c.len == 0 or c.len > max_col_name) return error.BadSchema;
+        }
+        for (tags) |g| {
+            if (g.len == 0 or g.len > max_tag_len) return error.BadSchema;
+        }
+        if (self.stables.get(name)) |st| {
+            if (st.ncols != cols.len or st.ntags != tags.len) return error.SchemaMismatch;
+            return;
+        }
+        const st = try self.gpa.create(Stable);
+        errdefer self.gpa.destroy(st);
+        const owned = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(owned);
+        st.* = .{ .name = owned, .ncols = @intCast(cols.len), .ntags = @intCast(tags.len) };
+        for (cols, 0..) |c, i| {
+            @memcpy(st.col_names[i][0..c.len], c);
+            st.col_lens[i] = @intCast(c.len);
+        }
+        for (tags, 0..) |g, i| {
+            @memcpy(st.tag_names[i][0..g.len], g);
+            st.tag_lens[i] = @intCast(g.len);
+        }
+        try self.stables.put(self.gpa, owned, st);
+        log.info("引擎：建超级表 {s}（{d} 列 × {d} tag）", .{ name, cols.len, tags.len });
+    }
+
+    /// 第57轮（超级表）：子表名 = `<stable>#<fnv1a32(tag 值)>`（确定性，快照重放不必存名字）
+    pub fn childName(gpa: std.mem.Allocator, stable: []const u8, vals: []const []const u8) ![]u8 {
+        var h = zzig.hash.Fnv1a32.init();
+        h.update(stable);
+        for (vals) |v| {
+            h.update(&[_]u8{0x1f});
+            h.update(v);
+        }
+        return std.fmt.allocPrint(gpa, "{s}#{x:0>8}", .{ stable, h.final() });
+    }
+
+    /// 第57轮（超级表）：按 tag 值找到（或新建）子表；返回子表（普通多列表，hidden=true）
+    pub fn ensureChild(self: *Engine, st: *Stable, vals: []const []const u8) !*Table {
+        if (vals.len != st.ntags) return error.BadTagCount;
+        for (vals) |v| {
+            if (v.len > max_tag_len) return error.BadTagValue;
+        }
+        const name = try childName(self.gpa, st.name, vals);
+        var name_owned = true;
+        defer if (name_owned) self.gpa.free(name);
+        // 已登记？直接拿它的表
+        for (st.children.items) |c| {
+            if (std.mem.eql(u8, c.table, name)) {
+                return try self.findOrCreateTable(c.table);
+            }
+        }
+        const t = try self.findOrCreateTable(name);
+        if (!t.has_schema) {
+            t.ncols = st.ncols;
+            t.has_schema = true;
+            var i: usize = 0;
+            while (i < st.ncols) : (i += 1) {
+                const cn = st.colName(i);
+                @memcpy(t.col_names[i][0..cn.len], cn);
+                t.col_lens[i] = @intCast(cn.len);
+            }
+            t.gen += 1;
+        } else if (t.ncols != st.ncols) {
+            log.err("引擎：子表列数冲突 —— 超级表 {s} 声明 {d} 列，子表 {s} 已是 {d} 列", .{ st.name, st.ncols, t.name, t.ncols });
+            return error.SchemaMismatch;
+        }
+        t.hidden = true;
+        var ch: Child = .{ .table = name };
+        var k: usize = 0;
+        while (k < vals.len and k < max_tags) : (k += 1) {
+            @memcpy(ch.tags[k][0..vals[k].len], vals[k]);
+            ch.tag_lens[k] = @intCast(vals[k].len);
+        }
+        try st.children.append(self.gpa, ch);
+        name_owned = false; // 所有权已交给 Child
+        return t;
     }
 
     fn findOrCreateTable(self: *Engine, name: []const u8) !*Table {
@@ -1796,6 +2069,19 @@ pub const Engine = struct {
     /// 第45轮：删整张表（表不存在返回 false）
     /// 第50轮：段文件一并删除（原来只放元数据、文件残留在 sst 目录里）
     pub fn dropTable(self: *Engine, name: []const u8) bool {
+        // 第57轮（超级表）：删超级表 → 先递归删它的所有子表，再删定义
+        if (self.stables.fetchRemove(name)) |kv| {
+            const st = kv.value;
+            for (st.children.items) |c| {
+                _ = self.dropTable(c.table);
+            }
+            for (st.children.items) |c| self.gpa.free(c.table);
+            st.children.deinit(self.gpa);
+            self.gpa.free(st.name);
+            self.gpa.destroy(st);
+            log.info("引擎：删超级表 {s}（子表一并删除）", .{name});
+            return true;
+        }
         const t = self.tables.get(name) orelse return false;
         _ = self.tables.remove(t.name);
         for (self.order.items, 0..) |ot, i| {
@@ -1839,18 +2125,17 @@ pub const Engine = struct {
         ascending: bool,
     };
 
-    /// 第56轮（多列）：把 `op_insert_wide` 解成列主序的 ts + 各列值（不清空入参的旧内容，先 clear）
-    fn decodeWideFrame(
+    /// 第56/57轮：宽写入的公共尾段解码（`[u8 ncols][u32 count][ts×n][col0..×n]`，从 `pos_in` 开始）
+    const WideTail = struct { ncols: u8, count: u32, ascending: bool };
+
+    fn decodeWideTail(
         gpa: std.mem.Allocator,
         data: []const u8,
+        pos_in: usize,
         ts: *std.ArrayList(i64),
         vals: *[max_cols]std.ArrayList(f64),
-    ) !WideFrame {
-        if (data.len < 8 or data[0] != op_insert_wide) return error.BadCommand;
-        const nl = std.mem.readInt(u16, data[1..3], .little);
-        if (nl == 0 or nl > max_table_name) return error.BadCommand;
-        const name = data[3 .. 3 + nl];
-        var pos: usize = 3 + @as(usize, nl);
+    ) !WideTail {
+        var pos = pos_in;
         if (data.len < pos + 5) return error.Truncated;
         const ncols = data[pos];
         pos += 1;
@@ -1882,7 +2167,22 @@ pub const Engine = struct {
             }
             pos += @as(usize, count) * 8;
         }
-        return .{ .table = name, .ncols = ncols, .count = count, .ascending = ascending };
+        return .{ .ncols = ncols, .count = count, .ascending = ascending };
+    }
+
+    /// 第56轮（多列）：把 `op_insert_wide` 解成列主序的 ts + 各列值（不清空入参的旧内容，先 clear）
+    fn decodeWideFrame(
+        gpa: std.mem.Allocator,
+        data: []const u8,
+        ts: *std.ArrayList(i64),
+        vals: *[max_cols]std.ArrayList(f64),
+    ) !WideFrame {
+        if (data.len < 8 or data[0] != op_insert_wide) return error.BadCommand;
+        const nl = std.mem.readInt(u16, data[1..3], .little);
+        if (nl == 0 or nl > max_table_name) return error.BadCommand;
+        const name = data[3 .. 3 + nl];
+        const wt = try decodeWideTail(gpa, data, 3 + @as(usize, nl), ts, vals);
+        return .{ .table = name, .ncols = wt.ncols, .count = wt.count, .ascending = wt.ascending };
     }
 
     /// 第49轮：把批量写入帧（op2 / op3 / op4）解成点往 `out` 追写（不清空 out）。
@@ -2026,6 +2326,106 @@ pub const Engine = struct {
                     return error.SchemaMismatch;
                 }
                 try self.applyBatchTail(t, te0, te1, bf.count, bf.ascending, null);
+            },
+            op_create_stable => {
+                // 第57轮（超级表）：建超级表（幂等；列数/tag 数冲突 → SchemaMismatch）
+                if (data.len < 5) return error.Truncated;
+                const nl = std.mem.readInt(u16, data[1..3], .little);
+                if (nl == 0 or nl > max_table_name) return error.BadCommand;
+                const name = data[3 .. 3 + nl];
+                var pos: usize = 3 + @as(usize, nl);
+                const ncols = data[pos];
+                pos += 1;
+                if (ncols == 0 or ncols > max_cols) return error.BadCommand;
+                var cols_buf: [max_cols][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                var ci: usize = 0;
+                while (ci < ncols) : (ci += 1) {
+                    if (data.len < pos + 2) return error.Truncated;
+                    const cl = std.mem.readInt(u16, data[pos..][0..2], .little);
+                    pos += 2;
+                    if (cl == 0 or cl > max_col_name or data.len < pos + cl) return error.BadCommand;
+                    cols_buf[ci] = data[pos .. pos + cl];
+                    pos += cl;
+                }
+                if (data.len < pos + 1) return error.Truncated;
+                const ntags = data[pos];
+                pos += 1;
+                if (ntags > max_tags) return error.BadCommand;
+                var tags_buf: [max_tags][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                var gi: usize = 0;
+                while (gi < ntags) : (gi += 1) {
+                    if (data.len < pos + 2) return error.Truncated;
+                    const gl = std.mem.readInt(u16, data[pos..][0..2], .little);
+                    pos += 2;
+                    if (gl == 0 or gl > max_tag_len or data.len < pos + gl) return error.BadCommand;
+                    tags_buf[gi] = data[pos .. pos + gl];
+                    pos += gl;
+                }
+                if (pos != data.len) return error.BadCommand;
+                try self.createStable(name, cols_buf[0..ncols], tags_buf[0..ntags]);
+            },
+            op_insert_child => {
+                // 第57轮（超级表）：按 tag 值写入子表（子表不存在则建）
+                const te0 = nowNsEngine();
+                if (data.len < 5) return error.Truncated;
+                const nl = std.mem.readInt(u16, data[1..3], .little);
+                if (nl == 0 or nl > max_table_name) return error.BadCommand;
+                const sname = data[3 .. 3 + nl];
+                var pos: usize = 3 + @as(usize, nl);
+                const ntags = data[pos];
+                pos += 1;
+                if (ntags > max_tags) return error.BadCommand;
+                var tags_buf: [max_tags][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                var gi: usize = 0;
+                while (gi < ntags) : (gi += 1) {
+                    if (data.len < pos + 2) return error.Truncated;
+                    const gl = std.mem.readInt(u16, data[pos..][0..2], .little);
+                    pos += 2;
+                    if (gl > max_tag_len or data.len < pos + gl) return error.BadCommand;
+                    tags_buf[gi] = data[pos .. pos + gl];
+                    pos += gl;
+                }
+                self.wide_ts.clearRetainingCapacity();
+                for (&self.wide_vals) |*v| v.clearRetainingCapacity();
+                const wt = try decodeWideTail(self.gpa, data, pos, &self.wide_ts, &self.wide_vals);
+                const te1 = nowNsEngine();
+                const st = self.stables.get(sname) orelse {
+                    log.err("引擎：子表写入的超级表 {s} 不存在（{d} tag / {d} 列 / {d} 行）—— 先 CREATE STABLE", .{ sname, ntags, wt.ncols, wt.count });
+                    return error.SchemaMismatch;
+                };
+                if (ntags != st.ntags) {
+                    log.err("引擎：子表写入 tag 数不匹配 —— 超级表 {s} 声明 {d} 个 tag，命令带 {d} 个", .{ sname, st.ntags, ntags });
+                    return error.BadTagCount;
+                }
+                const t = try self.ensureChild(st, tags_buf[0..ntags]);
+                try self.applyWideRows(t, wt.ncols, wt.count, wt.ascending, te0, te1);
+            },
+            op_child_tags => {
+                // 第57轮（超级表，只在快照里）：登记子表 tag 值（幂等；子表名由 stable+tag 推出）
+                if (data.len < 5) return error.Truncated;
+                const nl = std.mem.readInt(u16, data[1..3], .little);
+                if (nl == 0 or nl > max_table_name) return error.BadCommand;
+                const sname = data[3 .. 3 + nl];
+                var pos: usize = 3 + @as(usize, nl);
+                const ntags = data[pos];
+                pos += 1;
+                if (ntags > max_tags) return error.BadCommand;
+                var tags_buf: [max_tags][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                var gi: usize = 0;
+                while (gi < ntags) : (gi += 1) {
+                    if (data.len < pos + 2) return error.Truncated;
+                    const gl = std.mem.readInt(u16, data[pos..][0..2], .little);
+                    pos += 2;
+                    if (gl > max_tag_len or data.len < pos + gl) return error.BadCommand;
+                    tags_buf[gi] = data[pos .. pos + gl];
+                    pos += gl;
+                }
+                if (pos != data.len) return error.BadCommand;
+                const st = self.stables.get(sname) orelse {
+                    log.err("引擎：快照里的子表 tag 登记找不到超级表 {s}", .{sname});
+                    return error.SchemaMismatch;
+                };
+                _ = try self.ensureChild(st, tags_buf[0..ntags]);
             },
             op_insert_wide => {
                 // 第56轮（多列 schema）：列主序整批写入（ts + 各列值）
@@ -2185,6 +2585,24 @@ pub const Engine = struct {
         self.prof_rows += count;
         if (ascending and at_tail) self.prof_tail += 1 else self.prof_mid += 1;
         t.gen += 1;
+    }
+
+    /// 第56/57轮：把已解码好的列主序宽帧（`wide_ts` / `wide_vals`）写进目标表（op_insert_wide 与 op_insert_child 共用）
+    fn applyWideRows(self: *Engine, t: *Table, ncols: u8, count: u32, ascending: bool, te0: u64, te1: u64) !void {
+        if (t.ncols != ncols) {
+            log.err("引擎：宽写入列数不匹配 —— 表 {s} 声明 {d} 列，命令带 {d} 列（{d} 行）", .{ t.name, t.ncols, ncols, count });
+            return error.SchemaMismatch;
+        }
+        try self.scratch.ensureUnusedCapacity(self.gpa, count);
+        self.scratch.clearRetainingCapacity();
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            self.scratch.appendAssumeCapacity(.{ .ts = self.wide_ts.items[i], .value = self.wide_vals[0].items[i] });
+        }
+        var ex: ExtraSlices = .{ .n = if (ncols > 1) ncols - 1 else 0 };
+        var ci: usize = 0;
+        while (ci + 1 < ncols) : (ci += 1) ex.v[ci] = self.wide_vals[ci + 1].items;
+        try self.applyBatchTail(t, te0, te1, count, ascending, if (ncols > 1) &ex else null);
     }
 
     /// 时间区间 [since, until] 的聚合（第 0 列，即旧 `v` 列）；表不存在返回 null
@@ -2510,6 +2928,42 @@ pub const Engine = struct {
     /// 第52轮：已落盘的段（SST）**只写清单**（`op_register_segment`）—— 段内容就在磁盘文件里（已 fsync），
     /// 不再把段内容拷进快照：快照体积 / 锁内序列化时间都小，重启后段留在段文件里、内存不回涨。
     pub fn writeSnapshot(self: *const Engine, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        // 第57轮（超级表）：先把 super table 定义与子表 tag 值写进快照（子表名由 stable+tag 确定性推出）
+        {
+            var sit = self.stables.iterator();
+            while (sit.next()) |en| {
+                const st = en.value_ptr.*;
+                var cmd: std.ArrayList(u8) = .empty;
+                defer cmd.deinit(gpa);
+                var cbuf: [max_cols][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                var i: usize = 0;
+                while (i < st.ncols) : (i += 1) cbuf[i] = st.colName(i);
+                var gbuf: [max_tags][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                i = 0;
+                while (i < st.ntags) : (i += 1) gbuf[i] = st.tagName(i);
+                encodeCreateStable(gpa, &cmd, st.name, cbuf[0..st.ncols], gbuf[0..st.ntags]) catch |e| {
+                    log.err("快照：超级表 {s} 定义编码失败（重启后子表 tag 会丢）：{s}", .{ st.name, @errorName(e) });
+                    continue;
+                };
+                var b4: [4]u8 = undefined;
+                std.mem.writeInt(u32, &b4, @intCast(cmd.items.len), .little);
+                try out.appendSlice(gpa, &b4);
+                try out.appendSlice(gpa, cmd.items);
+                for (st.children.items) |c| {
+                    cmd.clearRetainingCapacity();
+                    var tb: [max_tags][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                    i = 0;
+                    while (i < st.ntags) : (i += 1) tb[i] = c.tagValue(i);
+                    encodeChildTags(gpa, &cmd, st.name, tb[0..st.ntags]) catch |e| {
+                        log.err("快照：超级表 {s} 子表 tag 编码失败：{s}", .{ st.name, @errorName(e) });
+                        continue;
+                    };
+                    std.mem.writeInt(u32, &b4, @intCast(cmd.items.len), .little);
+                    try out.appendSlice(gpa, &b4);
+                    try out.appendSlice(gpa, cmd.items);
+                }
+            }
+        }
         for (self.order.items) |t| {
             // 段清单（先于该表的内存块）：恢复时先登记段，再回放内存块
             for (t.segments.items) |sg| {
@@ -4107,4 +4561,94 @@ test "第56轮 多列 schema：宽帧/建表的坏数据与列数不匹配被拒
     const good_len = buf.items.len;
     try std.testing.expectError(error.BadCommand, eng.applyCommand(buf.items[0 .. good_len - 1]));
     try std.testing.expectError(error.BadCommand, eng.applyCommand(buf.items[0 .. good_len - 3]));
+}
+
+test "第57轮 超级表：建 super table + 按 tag 写子表 + 子表各自聚合 + 快照回放" {
+    const gpa = std.testing.allocator;
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    // 建超级表：2 个值列（cpu/mem）+ 2 个 tag（host/idc）
+    try encodeCreateStable(gpa, &buf, "st", &.{ "cpu", "mem" }, &.{ "host", "idc" });
+    try eng.applyCommand(buf.items);
+    const st = eng.getStable("st").?;
+    try std.testing.expectEqual(@as(u8, 2), st.ncols);
+    try std.testing.expectEqual(@as(u8, 2), st.ntags);
+    try std.testing.expectEqualStrings("cpu", st.colName(0));
+    try std.testing.expectEqualStrings("host", st.tagName(0));
+    try std.testing.expectEqualStrings("idc", st.tagName(1));
+    try std.testing.expectEqual(@as(?u8, 1), st.tagIndex("IDC")); // 不区分大小写
+    try std.testing.expectEqual(@as(?u8, 1), st.colIndex("mem"));
+    try std.testing.expect(st.tagIndex("nope") == null);
+    // 重复建超级表幂等；列数冲突报错
+    buf.clearRetainingCapacity();
+    try encodeCreateStable(gpa, &buf, "st", &.{ "cpu", "mem" }, &.{ "host", "idc" });
+    try eng.applyCommand(buf.items);
+    buf.clearRetainingCapacity();
+    try encodeCreateStable(gpa, &buf, "st", &.{"only"}, &.{"host"});
+    try std.testing.expectError(error.SchemaMismatch, eng.applyCommand(buf.items));
+
+    // 子表 1：host=h1, idc=i1（2 行）
+    const pts1 = [_]Point{ .{ .ts = 1, .value = 1.0 }, .{ .ts = 2, .value = 2.0 } };
+    const mem1 = [_]f64{ 10.0, 20.0 };
+    buf.clearRetainingCapacity();
+    try encodeInsertChild(gpa, &buf, "st", &.{ "h1", "i1" }, &pts1, &.{&mem1});
+    try eng.applyCommand(buf.items);
+    // 子表 2：host=h2, idc=i1（1 行）
+    const pts2 = [_]Point{.{ .ts = 5, .value = 5.0 }};
+    const mem2 = [_]f64{50.0};
+    buf.clearRetainingCapacity();
+    try encodeInsertChild(gpa, &buf, "st", &.{ "h2", "i1" }, &pts2, &.{&mem2});
+    try eng.applyCommand(buf.items);
+    // 同 tag 再写 → 落到同一个子表，不新建
+    buf.clearRetainingCapacity();
+    try encodeInsertChild(gpa, &buf, "st", &.{ "h1", "i1" }, &pts2, &.{&mem2});
+    try eng.applyCommand(buf.items);
+
+    try std.testing.expectEqual(@as(usize, 2), st.children.items.len);
+    try std.testing.expectEqualStrings("h1", st.children.items[0].tagValue(0));
+    try std.testing.expectEqualStrings("i1", st.children.items[0].tagValue(1));
+    const c0 = eng.getTable(st.children.items[0].table).?;
+    const c1 = eng.getTable(st.children.items[1].table).?;
+    try std.testing.expect(c0.hidden and c1.hidden);
+    try std.testing.expectEqual(@as(usize, 3), c0.rowCount()); // 2 + 1
+    try std.testing.expectEqual(@as(usize, 1), c1.rowCount());
+    // 子表按列聚合：子表 0 的 mem = 10+20+50 = 80，cpu = 1+2+5 = 8
+    try std.testing.expectEqual(@as(f64, 80.0), eng.aggregateCol(c0.name, 1, 0, 100).?.sum);
+    try std.testing.expectEqual(@as(f64, 8.0), eng.aggregateCol(c0.name, 0, 0, 100).?.sum);
+    try std.testing.expectEqual(@as(f64, 50.0), eng.aggregateCol(c1.name, 1, 0, 100).?.sum);
+
+    // tag 数不匹配 → BadTagCount；超级表不存在 → SchemaMismatch
+    buf.clearRetainingCapacity();
+    try encodeInsertChild(gpa, &buf, "st", &.{"h1"}, &pts2, &.{&mem2});
+    try std.testing.expectError(error.BadTagCount, eng.applyCommand(buf.items));
+    buf.clearRetainingCapacity();
+    try encodeInsertChild(gpa, &buf, "nope", &.{ "a", "b" }, &pts2, &.{&mem2});
+    try std.testing.expectError(error.SchemaMismatch, eng.applyCommand(buf.items));
+
+    // 快照回放：超级表定义 + 子表 tag + 子表数据都要保住
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(gpa);
+    try eng.writeSnapshot(gpa, &snap);
+    var eng2 = Engine.init(gpa);
+    defer eng2.deinit();
+    var pos: usize = 0;
+    while (pos + 4 <= snap.items.len) {
+        const clen = std.mem.readInt(u32, snap.items[pos..][0..4], .little);
+        pos += 4;
+        try eng2.applyCommand(snap.items[pos .. pos + clen]);
+        pos += clen;
+    }
+    const st2 = eng2.getStable("st").?;
+    try std.testing.expectEqual(@as(usize, 2), st2.children.items.len);
+    try std.testing.expectEqualStrings("h2", st2.children.items[1].tagValue(0));
+    try std.testing.expectEqual(@as(f64, 80.0), eng2.aggregateCol(st2.children.items[0].table, 1, 0, 100).?.sum);
+    try std.testing.expectEqual(@as(f64, 50.0), eng2.aggregateCol(st2.children.items[1].table, 1, 0, 100).?.sum);
+
+    // 删超级表 → 子表一并删除
+    try std.testing.expect(eng2.dropTable("st"));
+    try std.testing.expect(eng2.getStable("st") == null);
+    try std.testing.expect(eng2.tableCount() == 0);
 }
