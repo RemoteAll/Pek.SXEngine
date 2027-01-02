@@ -1145,6 +1145,21 @@ test "SQL 子集：INSERT INTO / SELECT * / 聚合 / WHERE / INTERVAL 在真实�
         try std.testing.expect(std.mem.indexOf(u8, r, "\n0 2 1\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, r, "\n800 2 17") != null);
     }
+    // 第77轮：twa(v) 时间加权平均 —— ts 0..900 步长 100、v 0..9：
+    // Σ v_i*100 (i=0..8) / 900 = 100*36/900 = 4
+    {
+        const r = try ctlRetry(io, addr, "SELECT twa(v) FROM sql_t");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK cols=twa rows=1\n4"));
+        // 区间收窄：ts 0..200 → v 0,1,2 → area = 0*100 + 1*100 = 100；span 200 → 0.5
+        const r2 = try ctlRetry(io, addr, "SELECT twa(v) FROM sql_t WHERE ts >= 0 AND ts <= 200");
+        defer gpa.free(r2);
+        try std.testing.expect(std.mem.startsWith(u8, r2, "OK cols=twa rows=1\n0.5"));
+        // INTERVAL 分窗不接受 twa
+        const r3 = try ctlRetry(io, addr, "SELECT twa(v) FROM sql_t INTERVAL(200ms)");
+        defer gpa.free(r3);
+        try std.testing.expect(std.mem.startsWith(u8, r3, "ERR twa(…) 不支持 INTERVAL"));
+    }
     // 第76轮：SLIDING 滑动窗口 —— WHERE ts BETWEEN 0 AND 400 + INTERVAL(200ms) SLIDING(100ms)
     // 窗口起点 0/100/200/300/400，窗口长度 200ms（闭区间 → 覆盖 [bs, bs+199]）
     {

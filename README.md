@@ -14,8 +14,8 @@ Zig 0.17.1 实现的高性能时序数据库（架构对标 TDengine 3.0：内�
 - 时序引擎：分块内存表（512 点/块）、时间窗聚合 INTERVAL、时间分区 + 分区级 TTL、SST 段落盘
   （手工 `FLUSH_SST` 或自动 `--sst-flush-rows`）、删表同步清段文件、段查询流式读
 - 查询加速：**块级 / 段级 / 帧级预聚合摘要**（每列 count/sum/min/max，整块·整段·整帧命中即 O(1) 合并，块内容一变摘要失效；**段摘要与帧摘要随段文件落盘**，冷启动 / 重启后首查直接读摘要、不解码数据）；**窗口聚合 INTERVAL 同样走下推**（块 / 整段 / 整帧落在同一桶即 O(1) 合并，不再逐点扫；**跨桶帧只解桶边界所在的 64 点子块**，其余子块用子块摘要 —— §73 实测 1 亿点 99%SST 窗口聚合 366→166ms）、`SELECT count(*)` 走 O(1) 表计数、列掩码只解码所需列（列式 SST）
-- 一键回归 `tools/regression.ps1`：构建 + 88 个单元测试 + 12 个真实 TCP 集成测试 + bench 冒烟
-- SQL 聚合函数：`count / sum / avg / min / max` + **`first(v)` / `last(v)`**（最早 / 最晚时间点处的值）+ **`stddev(v)`**（总体标准差） + **`count(distinct v)`**（不重复值个数，哈希去重，内存 ∝ 不同值个数；不支持 INTERVAL） + **`SELECT DISTINCT v FROM t`**（去重后按值升序，LIMIT/OFFSET 作用在去重后的值上）；带 `first/last/stddev` 的查询需要逐点细节 → 会跳过摘要走解码，**普通聚合不受影响**；**WHERE 支持数值列过滤**（`v > 100`、`mem <= 50`，同一列最多 4 条 AND；带过滤的查询逐点扫，不带过滤的查询仍走块/段/帧摘要快路径，零影响）；**`INTERVAL(...) FILL(NONE|NULL|PREV|LINEAR|VALUE, <数>)`** 窗口空桶填充（补齐「第一个非空桶 → 最后一个非空桶」之间的空桶；`PREV` 用前一个非空桶的值、`LINEAR` 前后线性插值、`VALUE` 填常数、`NULL` 输出 `NULL`；`OFFSET/LIMIT` 作用在补齐后的桶序列上）；**`INTERVAL(...) SLIDING(...)`** 滑动窗口（`0 < SLIDING ≤ INTERVAL`；第 k 个窗口 = `[bs, bs + INTERVAL - 1]`、`bs = base + k·SLIDING`，`base` = `WHERE ts >= X` 的 X，没写下界时取第一个数据点；每个窗口复用块/段/帧/子块摘要，窗口数 > 100 万会报错提示收窄范围；可与 FILL 组合）
+- 一键回归 `tools/regression.ps1`：构建 + 89 个单元测试 + 12 个真实 TCP 集成测试 + bench 冒烟
+- SQL 聚合函数：`count / sum / avg / min / max` + **`first(v)` / `last(v)`**（最早 / 最晚时间点处的值）+ **`stddev(v)`**（总体标准差）+ **`twa(v)`**（时间加权平均：`Σ v_i·(t_{i+1}−t_i) / (t_last−t_first)`，左端点保持语义；单点取该值；不支持 INTERVAL / 值列过滤） + **`count(distinct v)`**（不重复值个数，哈希去重，内存 ∝ 不同值个数；不支持 INTERVAL） + **`SELECT DISTINCT v FROM t`**（去重后按值升序，LIMIT/OFFSET 作用在去重后的值上）；带 `first/last/stddev` 的查询需要逐点细节 → 会跳过摘要走解码，**普通聚合不受影响**；**WHERE 支持数值列过滤**（`v > 100`、`mem <= 50`，同一列最多 4 条 AND；带过滤的查询逐点扫，不带过滤的查询仍走块/段/帧摘要快路径，零影响）；**`INTERVAL(...) FILL(NONE|NULL|PREV|LINEAR|VALUE, <数>)`** 窗口空桶填充（补齐「第一个非空桶 → 最后一个非空桶」之间的空桶；`PREV` 用前一个非空桶的值、`LINEAR` 前后线性插值、`VALUE` 填常数、`NULL` 输出 `NULL`；`OFFSET/LIMIT` 作用在补齐后的桶序列上）；**`INTERVAL(...) SLIDING(...)`** 滑动窗口（`0 < SLIDING ≤ INTERVAL`；第 k 个窗口 = `[bs, bs + INTERVAL - 1]`、`bs = base + k·SLIDING`，`base` = `WHERE ts >= X` 的 X，没写下界时取第一个数据点；每个窗口复用块/段/帧/子块摘要，窗口数 > 100 万会报错提示收窄范围；可与 FILL 组合）
 - SQL 排序分页：`ORDER BY ts [ASC|DESC]` + `LIMIT n [OFFSET m]`（`DESC` 也支持 `INTERVAL` 桶倒序与单行聚合；`LAST_ROW(*)` 是语法糖 = `SELECT * ORDER BY ts DESC LIMIT 1`）（`DESC` 走**尾部取行**：内存块倒着走、段用环形缓冲取尾，来源按 max_ts 从新到旧处理，内存够就不碰段）
 - SST 值列压缩：raw / XOR / 整数差 / **十进制量化差**（`cenc_scaled`：`20.35` 这类两位小数的传感器值 → 整数差 varint，无损校验 `round(v·10^e)/10^e == v` 位级相等才用）
 - 规模验证（§69，1 亿点单节点）：写 **19.03M 点/秒**（单连接）；全表聚合 **4.704 ms**（0.047 ns/点）、`SELECT count(*)` 0.059 ms、
@@ -78,6 +78,7 @@ SQL 子集（关键字大小写不敏感，与上面的数据命令走同一套�
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT count(*), sum(value) FROM sensor_1 WHERE ts >= 0 AND ts <= 10000 INTERVAL(10s)"
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT first(v), last(v) FROM sensor_1 WHERE ts >= 0"   # 最早/最晚时间点处的值
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT stddev(v), avg(v) FROM sensor_1 WHERE ts >= 0"    # 总体标准差
+.\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT twa(v) FROM sensor_1 WHERE ts >= 0"             # 时间加权平均
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT first(v), last(v) FROM sensor_1 INTERVAL(10s)"   # 每桶的首末值
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT count(*), avg(v) FROM sensor_1 INTERVAL(10s) FILL(PREV)"    # 空桶用前值
 .\zig-out\bin\sxnode.exe ctl 127.0.0.1:7301 "SELECT avg(v) FROM sensor_1 INTERVAL(10s) FILL(LINEAR)"          # 空桶线性插值

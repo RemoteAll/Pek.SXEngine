@@ -14,7 +14,8 @@
 //!
 //! - `<agg>`：COUNT / SUM / AVG / MIN / MAX / **FIRST / LAST**（第66轮：最早 / 最晚时间点处的值）
 //!   / **STDDEV**（第68轮：总体标准差；带 stddev / first / last 的查询会跳过摘要走逐点）
-//!   / **`count(distinct <col>)`**（第71轮：不重复值个数；只有 COUNT 支持 DISTINCT，不支持 INTERVAL）；
+//!   / **`count(distinct <col>)`**（第71轮：不重复值个数；只有 COUNT 支持 DISTINCT，不支持 INTERVAL）
+//!   / **`twa(v)`**（第77轮：时间加权平均 —— Σ v_i·(t_{i+1}−t_i) / (t_last−t_first)；不支持 INTERVAL）；
 //!   `<col>` 是列名（`*` 或省略 → 第 0 列；`v`/`value`/`val` 也指第 0 列）
 //! - 一个查询里的聚合只能针对同一列（多列请分开查）
 //! - `<cond>`：`ts >= A`、`ts > A`、`ts <= B`、`ts < B`、`ts = X`，可用 `AND` 连接；也支持 `ts BETWEEN A AND B`（闭区间）
@@ -36,7 +37,7 @@ pub const max_cols: usize = engine_mod.max_cols;
 pub const max_tags: usize = engine_mod.max_tags;
 
 /// 支持的聚合函数（对应 `Engine.Aggregate` 已有的字段）
-pub const Agg = enum { count, sum, avg, min, max, first, last, stddev, count_distinct };
+pub const Agg = enum { count, sum, avg, min, max, first, last, stddev, count_distinct, twa };
 
 pub fn aggName(a: Agg) []const u8 {
     return switch (a) {
@@ -49,6 +50,7 @@ pub fn aggName(a: Agg) []const u8 {
         .last => "last",
         .stddev => "stddev",
         .count_distinct => "count_distinct",
+        .twa => "twa",
     };
 }
 
@@ -352,6 +354,7 @@ fn aggFromName(s: []const u8) ?Agg {
     if (std.ascii.eqlIgnoreCase(s, "first")) return .first; // 第66轮
     if (std.ascii.eqlIgnoreCase(s, "last")) return .last;
     if (std.ascii.eqlIgnoreCase(s, "stddev")) return .stddev; // 第68轮
+    if (std.ascii.eqlIgnoreCase(s, "twa")) return .twa; // 第77轮：时间加权平均
     return null;
 }
 
@@ -1366,6 +1369,23 @@ test "SQL 解析：SELECT * / 聚合 / WHERE / INTERVAL / LIMIT 正常解析" {
                 defer st.deinit(gpa);
                 try std.testing.expectEqual(Agg.stddev, st.projs[0].agg.fn_);
                 try std.testing.expectEqual(Agg.count, st.projs[1].agg.fn_);
+            },
+        }
+    }
+
+    // 4a7) 第77轮：twa 聚合函数
+    {
+        var r = try parseSelect(gpa, "SELECT twa(v), avg(v) FROM s7 WHERE ts >= 1");
+        switch (r) {
+            .fail => |msg| {
+                gpa.free(msg);
+                return error.TestUnexpectedResult;
+            },
+            .ok => |*st| {
+                defer st.deinit(gpa);
+                try std.testing.expectEqual(Agg.twa, st.projs[0].agg.fn_);
+                try std.testing.expectEqualStrings("v", st.projs[0].agg.col.?);
+                try std.testing.expectEqual(Agg.avg, st.projs[1].agg.fn_);
             },
         }
     }

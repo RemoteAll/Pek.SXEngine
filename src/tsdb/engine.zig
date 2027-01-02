@@ -1342,6 +1342,44 @@ pub const Aggregate = struct {
     /// 第71轮（`count(distinct v)`）：区间内该列的不重复值个数。
     /// 由 `distinctColSet` 单独算（哈希去重），既有聚合路径一字未改
     distinct_count: usize = 0,
+    /// 第77轮（`twa(v)` 时间加权平均）：由 `aggregateColTwa` 单独算（逐点、按 ts 加权），既有路径一字未改
+    twa: f64 = 0,
+};
+
+/// 第77轮（TWA）：时间加权平均的累加状态 —— 每个值按「持续到下一个采样点」的时长加权
+/// （左端点保持语义：最后一个点不计时长）；`t_last == t_first`（单点）→ 取该点值
+const TwaState = struct {
+    area: f64 = 0,
+    prev_ts: i64 = 0,
+    prev_v: f64 = 0,
+    first_v: f64 = 0,
+    first_ts: i64 = 0,
+    last_ts: i64 = 0,
+    count: usize = 0,
+
+    fn feed(self: *TwaState, ts: i64, v: f64) void {
+        if (self.count == 0) {
+            self.prev_ts = ts;
+            self.prev_v = v;
+            self.first_ts = ts;
+            self.first_v = v;
+            self.last_ts = ts;
+            self.count = 1;
+            return;
+        }
+        if (ts <= self.prev_ts) return; // 时间戳不前进（重复/乱序来源）→ 只当重复点忽略
+        self.area += self.prev_v * @as(f64, @floatFromInt(ts - self.prev_ts));
+        self.prev_ts = ts;
+        self.prev_v = v;
+        self.last_ts = ts;
+        self.count += 1;
+    }
+
+    fn result(self: *const TwaState) f64 {
+        if (self.count == 0) return 0;
+        if (self.count == 1 or self.last_ts <= self.first_ts) return self.first_v;
+        return self.area / @as(f64, @floatFromInt(self.last_ts - self.first_ts));
+    }
 };
 
 /// 第47轮（时间窗聚合 / INTERVAL）：一个桶（窗口）的聚合结果
@@ -4008,6 +4046,62 @@ pub const Engine = struct {
         }
         finalizePointAgg(&agg, need_bounds);
         return agg;
+    }
+
+    /// 第77轮（TWA 聚合）：时间加权平均 —— `Σ v_i·(t_{i+1}-t_i) / (t_last - t_first)`（左端点保持）。
+    /// 逐点扫（摘要里没有时间加权信息）；来源（每个段 + 内存）按 ts 起点排序后依次喂入。
+    /// 返回 null = 表不存在 / 列越界；区间内没有点时返回 0（调用方用 agg.count 判断有无数据）。
+    pub fn aggregateColTwa(self: *const Engine, table: []const u8, col: u8, since: i64, until: i64) ?f64 {
+        const t = self.tables.get(table) orelse return null;
+        if (col >= t.ncols) return null;
+        const Src = struct { first_ts: i64, seg: ?usize };
+        var srcs: std.ArrayList(Src) = .empty;
+        defer srcs.deinit(self.gpa);
+        if (t.n_blocks > 0) {
+            var it0 = t.iterFrom(0);
+            while (it0.next()) |b| {
+                if (b.len == 0) continue;
+                srcs.append(self.gpa, .{ .first_ts = b.firstTs(), .seg = null }) catch return null;
+                break;
+            }
+        }
+        for (t.segments.items, 0..) |*sg, i| {
+            srcs.append(self.gpa, .{ .first_ts = sg.min_ts, .seg = i }) catch return null;
+        }
+        std.mem.sort(Src, srcs.items, {}, struct {
+            fn lt(_: void, a: Src, b: Src) bool {
+                return a.first_ts < b.first_ts;
+            }
+        }.lt);
+        var st: TwaState = .{};
+        for (srcs.items) |src| {
+            if (src.seg) |si| {
+                const sg = &t.segments.items[si];
+                if (sg.max_ts < since or sg.min_ts > until) continue;
+                var rd = self.segmentReader(sg, @as(u16, 1) | (@as(u16, 1) << @intCast(col + 1))) orelse continue;
+                defer rd.deinit();
+                while (rd.next()) |fr| {
+                    if (fr.len == 0) continue;
+                    const fts = fr.ts[0..fr.len];
+                    const fv = fr.vals[col][0..fr.len];
+                    for (0..fr.len) |i| {
+                        if (fts[i] < since or fts[i] > until) continue;
+                        st.feed(fts[i], fv[i]);
+                    }
+                }
+            } else {
+                var it = t.iterFrom(0);
+                while (it.next()) |b| {
+                    if (b.len == 0) continue;
+                    const rows = b.slice();
+                    for (rows, 0..) |pt, k| {
+                        if (pt.ts < since or pt.ts > until) continue;
+                        st.feed(pt.ts, b.valAt(col, k));
+                    }
+                }
+            }
+        }
+        return st.result();
     }
 
     /// 第74轮（值列过滤）：带谓词的窗口聚合。pred == null 时直接走 `aggregateWindowedColBounds`。
@@ -7632,4 +7726,67 @@ test "第74轮 值列过滤：aggregateColFiltered / 窗口 / 取行（内存 vs
     var pred_bad: Engine.ValPred = .{ .col = 3, .n = 1 };
     pred_bad.cmp[0] = .{ .op = .ge, .rhs = 0 };
     try std.testing.expect(eng.aggregateColFiltered("t74", 0, 0, 100_000, &pred_bad, false) == null);
+}
+
+test "第77轮 twa 时间加权平均：等/不等间隔 + 单点 + 跨块/跨段一致 + 空区间" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sx-nd77";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+
+    // 1) 等间隔：ts 0,10,20,30；v 1,2,3,4 → area = 10+20+30 = 60；span 30 → twa = 2
+    for ([_]i64{ 0, 10, 20, 30 }, [_]f64{ 1, 2, 3, 4 }) |t0, v0| try pts.append(gpa, .{ .ts = t0, .value = v0 });
+    try encodeInsertBatch(gpa, &buf, "t77", pts.items);
+    try eng.applyCommand(buf.items);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), eng.aggregateColTwa("t77", 0, 0, 100).?, 1e-12);
+    // 区间收窄到 [0,20]：v 1,2,3 → area = 10+20 = 30；span 20 → 1.5
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), eng.aggregateColTwa("t77", 0, 0, 20).?, 1e-12);
+    // 全落盘（只剩段）→ 结果一致
+    _ = try eng.flushToSegment("t77", 1_000_000);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), eng.aggregateColTwa("t77", 0, 0, 100).?, 1e-12);
+
+    // 2) 不等间隔：ts 0,1,11；v 0,10,20 → area = 0*1 + 10*10 = 100；span 11 → 100/11
+    pts.clearRetainingCapacity();
+    for ([_]i64{ 0, 1, 11 }, [_]f64{ 0, 10, 20 }) |t0, v0| try pts.append(gpa, .{ .ts = t0, .value = v0 });
+    buf.clearRetainingCapacity();
+    try encodeInsertBatch(gpa, &buf, "t77b", pts.items);
+    try eng.applyCommand(buf.items);
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0 / 11.0), eng.aggregateColTwa("t77b", 0, 0, 100).?, 1e-12);
+
+    // 3) 单点 → 就是该点值
+    pts.clearRetainingCapacity();
+    try pts.append(gpa, .{ .ts = 5, .value = 7.25 });
+    buf.clearRetainingCapacity();
+    try encodeInsertBatch(gpa, &buf, "t77c", pts.items);
+    try eng.applyCommand(buf.items);
+    try std.testing.expectEqual(@as(f64, 7.25), eng.aggregateColTwa("t77c", 0, 0, 100).?);
+
+    // 4) 跨块（1500 点 = 3 块：ts=i, v=i）→ Σ i (i=0..1498) / 1499 = 749
+    pts.clearRetainingCapacity();
+    for (0..1500) |i| try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i) });
+    buf.clearRetainingCapacity();
+    try encodeInsertBatch(gpa, &buf, "t77d", pts.items);
+    try eng.applyCommand(buf.items);
+    try std.testing.expectApproxEqAbs(@as(f64, 749.0), eng.aggregateColTwa("t77d", 0, 0, 100_000).?, 1e-9);
+    // 落盘一半（段 + 内存）→ 一致
+    _ = try eng.flushToSegment("t77d", 512);
+    try std.testing.expectApproxEqAbs(@as(f64, 749.0), eng.aggregateColTwa("t77d", 0, 0, 100_000).?, 1e-9);
+
+    // 5) 空区间 → 0；表不存在 / 列越界 → null
+    try std.testing.expectEqual(@as(f64, 0), eng.aggregateColTwa("t77", 0, 1000, 2000).?);
+    try std.testing.expect(eng.aggregateColTwa("nope", 0, 0, 100) == null);
+    try std.testing.expect(eng.aggregateColTwa("t77", 3, 0, 100) == null);
 }

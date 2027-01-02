@@ -2547,6 +2547,9 @@ pub const Node = struct {
         aw: *std.Io.Writer.Allocating,
         mark: []const u8,
     ) ![]u8 {
+        // 第77轮：twa 暂只做单表
+        if (projsNeedTwa(stmt.projs))
+            return std.fmt.allocPrint(self.gpa, "ERR 超级表暂不支持 twa(...)（请对子表查询）", .{});
         // 第75/76轮：FILL / SLIDING 暂只做单表
         if (stmt.fill != null)
             return std.fmt.allocPrint(self.gpa, "ERR 超级表暂不支持 FILL（请对子表查询）", .{});
@@ -3024,6 +3027,8 @@ pub const Node = struct {
                 if (stmt.interval_ms) |w| {
                     if (projsNeedDistinct(stmt.projs))
                         return std.fmt.allocPrint(self.gpa, "ERR count(distinct …) 不支持 INTERVAL 分窗（请去掉 INTERVAL 再查）", .{});
+                    if (projsNeedTwa(stmt.projs))
+                        return std.fmt.allocPrint(self.gpa, "ERR twa(…) 不支持 INTERVAL 分窗（请去掉 INTERVAL 再查）", .{});
                     // 第76轮（SLIDING）：滑动步长 != 窗口长度 → 逐窗口聚合（步长 == 窗口长度时就是普通 INTERVAL，直接走下面的老路径）
                     if (stmt.sliding_ms) |sl| {
                         if (sl != w)
@@ -3097,6 +3102,15 @@ pub const Node = struct {
                 var agg = eng.aggregateColFiltered(stmt.table, pcol, since, until, if (vpred) |*p| p else null, projsNeedBounds(stmt.projs)) orelse {
                     return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
                 };
+                // 第77轮：twa(<col>) —— 单独逐点算（时间加权），既有聚合快路径不受影响
+                if (projsNeedTwa(stmt.projs)) {
+                    if (vpred != null)
+                        return std.fmt.allocPrint(self.gpa, "ERR twa(…) 暂不支持值列过滤（请去掉 WHERE 里的数值列条件）", .{});
+                    if (agg.count > 0) {
+                        agg.twa = eng.aggregateColTwa(stmt.table, pcol, since, until) orelse
+                            return std.fmt.allocPrint(self.gpa, "ERR table_not_found table={s}", .{stmt.table});
+                    }
+                }
                 // 第71轮：count(distinct <col>) —— 单独走哈希去重（内存 ∝ 不重复值个数），既有聚合快路径不受影响
                 if (projsNeedDistinct(stmt.projs)) {
                     if (vpred != null)
@@ -3789,6 +3803,15 @@ fn projsNeedBounds(projs: []const sql_mod.Proj) bool {
     return false;
 }
 
+/// 第77轮：投影里是否有 `twa(<col>)`（要另做一次逐点时间加权）
+fn projsNeedTwa(projs: []const sql_mod.Proj) bool {
+    for (projs) |pj| switch (pj) {
+        .agg => |ap| if (ap.fn_ == .twa) return true,
+        .star => {},
+    };
+    return false;
+}
+
 /// 第71轮：投影里是否有 `count(distinct <col>)`（要另做一次哈希去重）
 fn projsNeedDistinct(projs: []const sql_mod.Proj) bool {
     for (projs) |pj| switch (pj) {
@@ -3819,6 +3842,7 @@ fn sqlAggValue(agg: engine_mod.Aggregate, pj: sql_mod.Proj) f64 {
             .last => agg.last_val,
             .stddev => agg.stddev, // 第68轮
             .count_distinct => @floatFromInt(agg.distinct_count), // 第71轮
+            .twa => agg.twa, // 第77轮：时间加权平均
         },
     };
 }
