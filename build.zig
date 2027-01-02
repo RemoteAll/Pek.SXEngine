@@ -104,6 +104,21 @@ pub fn build(b: *std.Build) void {
     const bench_step = b.step("bench", "运行写入吞吐基准（sxbench 默认参数）");
     bench_step.dependOn(&bench_cmd.step);
 
+    // 查询基准 sxq（§61：聚合 / 范围 / 窗口 / SQL 查询延迟；参数直接传给 exe）
+    const qbench_exe = b.addExecutable(.{
+        .name = "sxq",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/qbench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zzig", .module = zzig_dep.module("zzig") },
+                .{ .name = "sxengine", .module = sx_module },
+            },
+        }),
+    });
+    b.installArtifact(qbench_exe);
+
     // 运行节点（无参数，打印用法）：实际启动请直接跑 zig-out/bin/sxnode
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

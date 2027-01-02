@@ -3102,6 +3102,16 @@ pub const Engine = struct {
         return self.aggregateCol(table, 0, since, until);
     }
 
+    /// 第61轮（查询性能）：把 ts 归到窗口桶 —— 桶起点 `since + floor((ts-since)/w)*w`（i128 防溢出）
+    fn bucketOf(ts: i64, since: i64, window_ms: i64) ?struct { bs: i64, end: i64 } {
+        const rel: i128 = @as(i128, ts) - @as(i128, since);
+        const idx = @divFloor(rel, @as(i128, window_ms));
+        const bs128: i128 = @as(i128, since) + idx * @as(i128, window_ms);
+        const bs = std.math.cast(i64, bs128) orelse return null;
+        const end128: i128 = bs128 + @as(i128, window_ms);
+        return .{ .bs = bs, .end = std.math.cast(i64, end128) orelse std.math.maxInt(i64) };
+    }
+
     /// 第56轮（多列 schema）：指定列的区间聚合；列越界/表不存在返回 null
     pub fn aggregateCol(self: *const Engine, table: []const u8, col: u8, since: i64, until: i64) ?Aggregate {
         const t = self.tables.get(table) orelse return null;
@@ -3125,12 +3135,29 @@ pub const Engine = struct {
                 agg.max = b.valAt(col, s);
                 agg.first_ts = rows[s].ts;
             }
-            for (rows[s..e], s..) |p, k| {
-                const v = b.valAt(col, k);
-                if (v < agg.min) agg.min = v;
-                if (v > agg.max) agg.max = v;
-                agg.sum += v;
-                _ = p;
+            // 第61轮：内层循环用局部累加器 + @min/@max（不在每点读写结构体字段）→ 编译器可向量化
+            {
+                var sum: f64 = agg.sum;
+                var mn: f64 = agg.min;
+                var mx: f64 = agg.max;
+                if (col == 0) {
+                    for (rows[s..e]) |p| {
+                        const v = p.value;
+                        sum += v;
+                        if (v < mn) mn = v;
+                        if (v > mx) mx = v;
+                    }
+                } else {
+                    const vs = b.extra.?.v[col - 1][s..e];
+                    for (vs) |v| {
+                        sum += v;
+                        if (v < mn) mn = v;
+                        if (v > mx) mx = v;
+                    }
+                }
+                agg.sum = sum;
+                agg.min = mn;
+                agg.max = mx;
             }
             agg.count += e - s;
             agg.last_ts = rows[e - 1].ts;
@@ -3142,24 +3169,48 @@ pub const Engine = struct {
                 var rd = self.segmentReader(sg, @as(u16, 1) | (@as(u16, 1) << @intCast(col + 1))) orelse continue;
                 defer rd.deinit();
                 while (rd.next()) |fr| {
-                    for (0..fr.len) |i| {
-                        const ts = fr.ts[i];
-                        if (ts < since or ts > until) continue;
-                        const v = fr.value(col, i);
-                        if (agg.count == 0) {
-                            agg.min = v;
-                            agg.max = v;
-                            agg.first_ts = ts;
-                            agg.last_ts = ts;
-                        } else {
-                            if (ts < agg.first_ts) agg.first_ts = ts;
-                            if (ts > agg.last_ts) agg.last_ts = ts;
-                        }
-                        if (v < agg.min) agg.min = v;
-                        if (v > agg.max) agg.max = v;
-                        agg.sum += v;
-                        agg.count += 1;
+                    if (fr.len == 0) continue;
+                    const fts = fr.ts[0..fr.len];
+                    const fv = fr.vals[col][0..fr.len];
+                    // 第61轮：帧内先二分定位 [s0, e0)（原来逐点判 ts 越界），再直接遍历值数组（无逐点 switch/分支）
+                    var lo: usize = 0;
+                    var hi: usize = fr.len;
+                    while (lo < hi) {
+                        const mid = lo + (hi - lo) / 2;
+                        if (fts[mid] < since) lo = mid + 1 else hi = mid;
                     }
+                    const s0 = lo;
+                    var hi2: usize = fr.len;
+                    while (lo < hi2) {
+                        const mid = lo + (hi2 - lo) / 2;
+                        if (fts[mid] <= until) lo = mid + 1 else hi2 = mid;
+                    }
+                    const e0 = lo;
+                    if (s0 >= e0) continue;
+                    const vs = fv[s0..e0];
+                    const ts0 = fts[s0];
+                    const ts1 = fts[e0 - 1];
+                    if (agg.count == 0) {
+                        agg.min = vs[0];
+                        agg.max = vs[0];
+                        agg.first_ts = ts0;
+                        agg.last_ts = ts1;
+                    } else {
+                        if (ts0 < agg.first_ts) agg.first_ts = ts0;
+                        if (ts1 > agg.last_ts) agg.last_ts = ts1;
+                    }
+                    var sum: f64 = agg.sum;
+                    var mn: f64 = agg.min;
+                    var mx: f64 = agg.max;
+                    for (vs) |v| {
+                        sum += v;
+                        if (v < mn) mn = v;
+                        if (v > mx) mx = v;
+                    }
+                    agg.sum = sum;
+                    agg.min = mn;
+                    agg.max = mx;
+                    agg.count += vs.len;
                 }
             }
         }
@@ -3197,6 +3248,9 @@ pub const Engine = struct {
         if (col >= t.ncols) return null;
         if (t.n_blocks == 0 and t.segments.items.len == 0) return {};
         const start_bi = t.firstBlockWithMaxAtLeast(since);
+        var cur_bs: i64 = 0;
+        var cur_end: i64 = 0;
+        var have_cur = false;
         var it = t.iterFrom(start_bi);
         while (it.next()) |b| {
             if (b.len == 0) continue;
@@ -3205,14 +3259,16 @@ pub const Engine = struct {
             const s = lowerBound(rows, since);
             const e = upperBound(rows, until);
             if (s >= e) continue;
+            // 第61轮：窗口桶改「增量判定」—— ts 升序，只有跨桶时才做一次 i128 除法
+            // （原来每点一次 @divFloor(i128) —— 1000 万点窗口聚合 119ms，其中大头就是它）
             for (rows[s..e], s..) |p, k| {
                 const v = b.valAt(col, k);
-                const rel: i128 = @as(i128, p.ts) - @as(i128, since);
-                const idx = @divFloor(rel, @as(i128, window_ms));
-                const bs128: i128 = @as(i128, since) + idx * @as(i128, window_ms);
-                const bs = std.math.cast(i64, bs128) orelse continue;
-                if (out.items.len == 0 or out.items[out.items.len - 1].start_ts != bs) {
-                    try out.append(self.gpa, .{ .start_ts = bs, .agg = .{
+                if (!have_cur or p.ts < cur_bs or p.ts >= cur_end) {
+                    const bo = bucketOf(p.ts, since, window_ms) orelse continue;
+                    cur_bs = bo.bs;
+                    cur_end = bo.end;
+                    have_cur = true;
+                    try out.append(self.gpa, .{ .start_ts = bo.bs, .agg = .{
                         .count = 0,
                         .min = v,
                         .max = v,
@@ -3237,23 +3293,44 @@ pub const Engine = struct {
                 var rd = self.segmentReader(sg, @as(u16, 1) | (@as(u16, 1) << @intCast(col + 1))) orelse continue;
                 defer rd.deinit();
                 while (rd.next()) |fr| {
-                    for (0..fr.len) |i| {
-                        const ts = fr.ts[i];
-                        if (ts < since or ts > until) continue;
-                        const v = fr.value(col, i);
-                        const rel: i128 = @as(i128, ts) - @as(i128, since);
-                        const idx = @divFloor(rel, @as(i128, window_ms));
-                        const bs128: i128 = @as(i128, since) + idx * @as(i128, window_ms);
-                        const bs = std.math.cast(i64, bs128) orelse continue;
-                        try out.append(self.gpa, .{ .start_ts = bs, .agg = .{
-                            .count = 1,
-                            .min = v,
-                            .max = v,
-                            .sum = v,
-                            .first_ts = ts,
-                            .last_ts = ts,
+                    if (fr.len == 0) continue;
+                    const fts = fr.ts[0..fr.len];
+                    const fv = fr.vals[col][0..fr.len];
+                    // 第61轮：段内按「同一桶的连续区间」先聚一次再追写一个桶
+                    // （原来每点追一个桶 → 500 万点 = 500 万桶 + 排序，实测 1179ms）
+                    var i: usize = 0;
+                    while (i < fr.len) {
+                        const ts0 = fts[i];
+                        if (ts0 < since or ts0 > until) {
+                            i += 1;
+                            continue;
+                        }
+                        const bo = bucketOf(ts0, since, window_ms) orelse {
+                            i += 1;
+                            continue;
+                        };
+                        var j = i;
+                        var sum: f64 = 0;
+                        var mn: f64 = fv[i];
+                        var mx: f64 = mn;
+                        while (j < fr.len) : (j += 1) {
+                            const ts = fts[j];
+                            if (ts > until or ts >= bo.end) break;
+                            const v = fv[j];
+                            sum += v;
+                            if (v < mn) mn = v;
+                            if (v > mx) mx = v;
+                        }
+                        try out.append(self.gpa, .{ .start_ts = bo.bs, .agg = .{
+                            .count = j - i,
+                            .min = mn,
+                            .max = mx,
+                            .sum = sum,
+                            .first_ts = ts0,
+                            .last_ts = fts[j - 1],
                         } });
                         merged = true;
+                        i = j;
                     }
                 }
             }
