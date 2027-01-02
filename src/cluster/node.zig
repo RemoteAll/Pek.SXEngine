@@ -60,6 +60,12 @@ pub const Config = struct {
     ttl_check_ms: u64 = 1000,
     /// 第48轮：自动 TTL 按分区对齐（> 0 时 cutoff 向下对齐到分区起点，只删整分区；0 = 逐点口径）
     ttl_partition_ms: u64 = 0,
+    /// 第50轮（自动 SST 落盘）：表的**内存点数**超过该值就把最旧的整块落成段文件（0 = 关）
+    sst_flush_rows: u64 = 0,
+    /// 自动 SST 落盘的巡检间隔（ms，默认 1000）
+    sst_check_ms: u64 = 1000,
+    /// 自动 SST 落盘后表内至少保留的点数（默认 4096 = 8 块；留着尾块让顺序写入仍是尾插）
+    sst_keep_rows: u64 = 4096,
 };
 
 /// WAL 落盘模式。
@@ -202,6 +208,11 @@ pub const Node = struct {
     ttl_check_ms: u64 = 1000,
     ttl_partition_ms: u64 = 0,
     ttl_thread: ?std.Thread = null,
+    /// 第50轮（自动 SST 落盘）：内存点数超过 `sst_flush_rows` 时把最旧的整块落成段（0 = 关）
+    sst_flush_rows: u64 = 0,
+    sst_check_ms: u64 = 1000,
+    sst_keep_blocks: usize = 8,
+    sst_thread: ?std.Thread = null,
     /// 第39轮 NodeWal：节点级共享 WAL 宿主（`<data_dir>/nodewal/node.wal`）——
     /// 本节点所有组的 WAL 都写进这一个文件（记录里带 gid），**一次 fsync 覆盖所有组**。
     /// §33 实测：3 节点各自 meta+3 数据组 = 10 条 fsync 流争一块盘，单次掉到 27–34ms。
@@ -302,6 +313,9 @@ pub const Node = struct {
             .ttl_ms = cfg.ttl_ms,
             .ttl_check_ms = if (cfg.ttl_check_ms == 0) 1000 else cfg.ttl_check_ms,
             .ttl_partition_ms = cfg.ttl_partition_ms,
+            .sst_flush_rows = cfg.sst_flush_rows,
+            .sst_check_ms = if (cfg.sst_check_ms == 0) 1000 else cfg.sst_check_ms,
+            .sst_keep_blocks = @max(@as(usize, 1), @as(usize, @intCast((cfg.sst_keep_rows + engine_mod.block_cap - 1) / engine_mod.block_cap))),
             .groups = .empty,
             .listener = listener,
             .bind_addr = listenAddr(&listener, bind_addr),
@@ -376,6 +390,17 @@ pub const Node = struct {
                 return e;
             };
         }
+        // 第50轮：自动 SST 落盘线程（只在 sst_flush_rows > 0 时起）
+        if (self.sst_flush_rows > 0) {
+            if (self.sst_flush_rows <= cfg.sst_keep_rows) {
+                log.warn("节点 {d} 自动 SST：--sst-keep-rows={d} ≥ --sst-flush-rows={d} —— 落盘后内存仍在阈值之上（每轮空转），请把 keep 设得明显小于 flush", .{ self.id, cfg.sst_keep_rows, self.sst_flush_rows });
+            }
+            self.sst_thread = std.Thread.spawn(.{}, sstThread, .{self}) catch |e| {
+                log.err("启动节点 {d} 失败：创建自动 SST 落盘线程出错：{s}", .{ cfg.id, @errorName(e) });
+                self.running.store(false, .release);
+                return e;
+            };
+        }
 
         log.info("节点 {d} 已启动：监听 {s}（实际端口 {d}），peers={d}，数据目录 {s}，Raft 组 {d} 个", .{
             self.id, self.listen, self.boundPort(), self.peers.len, self.data_dir, self.groups.items.len,
@@ -400,6 +425,10 @@ pub const Node = struct {
         if (self.ttl_thread) |t| {
             t.join();
             self.ttl_thread = null;
+        }
+        if (self.sst_thread) |t| {
+            t.join();
+            self.sst_thread = null;
         }
         // 第34轮：唤醒并 join 每组的 follower 落盘线程
         for (self.groups.items) |g| {
@@ -1807,6 +1836,105 @@ pub const Node = struct {
         }
     }
 
+    /// 第50轮（自动 SST 落盘）：内存点数超过 `sst_flush_rows` 的表，把最旧的整块落成段文件。
+    /// 段是**本节点**的存放方式（逻辑数据未变、不进 Raft），所以 leader 和 follower 都做——
+    /// 两者内存都会涨，都得控。
+    fn sstThread(self: *Node) void {
+        while (self.running.load(.acquire)) {
+            std.Io.sleep(self.io, .{ .nanoseconds = self.sst_check_ms * std.time.ns_per_ms }, .awake) catch {};
+            if (!self.running.load(.acquire)) break;
+            self.autoSstPass();
+        }
+    }
+
+    const SstJob = struct { gid: u32, table: []u8 };
+
+    /// 一次巡检：锁内只登记候选表名（数据操作在 autoSstOne 里分段做），不在锁内写盘
+    fn autoSstPass(self: *Node) void {
+        if (self.sst_flush_rows == 0) return;
+        const limit: usize = std.math.cast(usize, self.sst_flush_rows) orelse std.math.maxInt(usize);
+        var jobs: std.ArrayList(SstJob) = .empty;
+        defer {
+            for (jobs.items) |j| self.gpa.free(j.table);
+            jobs.deinit(self.gpa);
+        }
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            for (self.groups.items) |g| {
+                if (g.app != .data) continue;
+                const eng = &g.app.data;
+                for (eng.order.items) |t| {
+                    if (t.rowCount() <= limit) continue;
+                    const owned = self.gpa.dupe(u8, t.name) catch |e| {
+                        log.warn("节点 {d} 自动 SST：复制表名 {s} 失败：{s}", .{ self.id, t.name, @errorName(e) });
+                        continue;
+                    };
+                    jobs.append(self.gpa, .{ .gid = g.id, .table = owned }) catch |e| {
+                        self.gpa.free(owned);
+                        log.warn("节点 {d} 自动 SST：登记表 {s}（组 {d}）失败：{s}", .{ self.id, t.name, g.id, @errorName(e) });
+                    };
+                }
+            }
+        }
+        for (jobs.items) |j| self.autoSstOne(j.gid, j.table);
+    }
+
+    /// 一轮自动落盘（一张表）：锁内 prepare（挑块+编码）→ **锁外写盘 fsync** → 锁内 commit（gen 校验+摘块）。
+    /// 写盘在锁外：一次 fsync 可能几十毫秒，在节点锁里做会卡住心跳导致换主（§20 的教训）。
+    fn autoSstOne(self: *Node, gid: u32, table: []const u8) void {
+        // 单轮最多落 1024 块（≈52 万点）：锁内编码不至于太久，落不完下轮继续
+        const max_blocks_per_pass: usize = 1024;
+        var prep: engine_mod.PreparedSegment = .{};
+        defer prep.deinit(self.gpa);
+        var dir: ?[]u8 = null;
+        defer if (dir) |d| self.gpa.free(d);
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const g = self.findGroup(gid) orelse return;
+            if (g.app != .data) return;
+            const eng = &g.app.data;
+            const sst_dir = eng.sst_dir orelse {
+                log.warn("节点 {d} 自动 SST：组 {d} 未启用段目录，跳过表 {s}", .{ self.id, gid, table });
+                return;
+            };
+            const p = eng.prepareSegmentKeepLast(table, self.sst_keep_blocks, max_blocks_per_pass) catch |e| {
+                log.warn("节点 {d} 自动 SST：表 {s}（组 {d}）准备段失败：{s}", .{ self.id, table, gid, @errorName(e) });
+                return;
+            };
+            if (p == null) return;
+            prep = p.?;
+            if (prep.blocks == 0) return;
+            dir = self.gpa.dupe(u8, sst_dir) catch |e| {
+                log.warn("节点 {d} 自动 SST：表 {s}（组 {d}）复制段目录失败：{s}", .{ self.id, table, gid, @errorName(e) });
+                return;
+            };
+        }
+        // 锁外：建目录 + 写段文件 + fsync
+        const path = engine_mod.Engine.writeSegmentFile(self.gpa, self.io, dir.?, table, &prep) catch |e| {
+            log.warn("节点 {d} 自动 SST：表 {s}（组 {d}）段文件写入失败（{d} 块 / {d} 点，内存未动）：{s}", .{
+                self.id, table, gid, prep.blocks, prep.points, @errorName(e),
+            });
+            return;
+        };
+        // 回锁内：登记段 + 摘块（commitSegment 无论成败都接管 path 的所有权）
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const g = self.findGroup(gid) orelse {
+            log.warn("节点 {d} 自动 SST：组 {d} 在写盘期间消失，丢弃段文件 {s}", .{ self.id, gid, path });
+            zzig.fsio.deleteFile(self.io, path) catch {};
+            self.gpa.free(path);
+            return;
+        };
+        if (g.app != .data) {
+            zzig.fsio.deleteFile(self.io, path) catch {};
+            self.gpa.free(path);
+            return;
+        }
+        _ = g.app.data.commitSegment(table, &prep, path);
+    }
+
     // ------------------------- 客户端命令 -------------------------
 
     fn onClientCommand(self: *Node, payload: []const u8) ![]u8 {
@@ -2496,4 +2624,11 @@ test "自动 TTL 默认关闭（§46：不传 --ttl-ms 就不会删任何数据�
     const cfg: Config = .{ .id = 1, .listen = "127.0.0.1:7301", .peers = &.{}, .data_dir = "tmp" };
     try std.testing.expectEqual(@as(u64, 0), cfg.ttl_ms);
     try std.testing.expectEqual(@as(u64, 1000), cfg.ttl_check_ms);
+}
+
+test "自动 SST 落盘默认关闭（§50：不传 --sst-flush-rows 就不会自动落盘）" {
+    const cfg: Config = .{ .id = 1, .listen = "127.0.0.1:7301", .peers = &.{}, .data_dir = "tmp" };
+    try std.testing.expectEqual(@as(u64, 0), cfg.sst_flush_rows);
+    try std.testing.expectEqual(@as(u64, 1000), cfg.sst_check_ms);
+    try std.testing.expectEqual(@as(u64, 4096), cfg.sst_keep_rows);
 }

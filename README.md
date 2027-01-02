@@ -2,7 +2,7 @@
 
 Zig 0.17.1 实现的高性能时序数据库（架构对标 TDengine 3.0：内置 Multi-Raft 集群 + 分片多副本）。
 
-## 当前进度（2027-01-01）
+## 当前进度（2027-01-02）
 
 **第一阶段：集群内核已可运行**（真实 TCP 3 节点集群）
 
@@ -11,7 +11,9 @@ Zig 0.17.1 实现的高性能时序数据库（架构对标 TDengine 3.0：内�
 - 分片路由：表名 → vgroup（FNV-1a 32 位，复用 `zzig.hash`），每 vgroup 独立 Raft 组
 - 节点运行时 `sxnode`：单二进制、无外部依赖（不需要 etcd / ZK）；节点级共享 WAL（一次 fsync 覆盖所有组）
 - 快照 + WAL 截断、LZ 载荷压缩（等步长时间戳 + 值列 varint）、TTL 保留期删除 / 删表（`DROP_BEFORE` / `DROP_TABLE`）
-- 一键回归 `tools/regression.ps1`：构建 + 49 个单元测试 + 2 个真实 TCP 集成测试
+- 时序引擎：分块内存表（512 点/块）、时间窗聚合 INTERVAL、时间分区 + 分区级 TTL、SST 段落盘
+  （手工 `FLUSH_SST` 或自动 `--sst-flush-rows`）、删表同步清段文件、段查询流式读
+- 一键回归 `tools/regression.ps1`：构建 + 62 个单元测试 + 4 个真实 TCP 集成测试 + bench 冒烟
 
 ## 快速开始
 
@@ -60,8 +62,12 @@ powershell -ExecutionPolicy Bypass -File tools\regression.ps1   # 一键回归
 
 SST 落盘（冷数据出内存）：`FLUSH_SST <table> <cutoff_ts>` 把 `ts < cutoff` 的整块压成段文件
 （`<group_dir>/sst/<table>.<min_ts>.sst`，帧与 WAL 同一套压缩编码）并从内存移除；
-聚合 / 区间查询 / 窗口聚合 / 快照都会自动合并段内数据，重启或主从切换不丢。
-```
+聚合 / 区间查询 / 窗口聚合 / 分区视图 / 快照都会自动合并段内数据（**流式读**，不把整段读进内存），
+重启或主从切换不丢；`DROP_TABLE` 会把该表的段文件一并删掉。
+
+自动 SST 落盘：`--sst-flush-rows=<n>`（表的**内存点数**超过 n 就把最旧整块落成段，默认 0 = 关）、
+`--sst-check-ms=<n>`（巡检间隔，默认 1000）、`--sst-keep-rows=<n>`（内存至少保留的点数，默认 4096 = 8 块，
+尾块留在内存保证顺序写入仍是尾插）。leader / follower 各自管自己的内存；写盘在节点锁外做（不卡心跳）。
 
 写入载荷会自动压缩（`--wal-sync=strict` 档）：时间戳等步长时省掉时间戳，值列再用整数 delta / XOR varint 编码，
 实测 3 节点 3 副本 3 vgroup 12 连接 **53–60M 点/秒**（16B/点 → 约 1–2B/点）。
@@ -97,4 +103,6 @@ docs/决策记录.md                 决策记录（含用户原话）
 
 ## 下一步
 
-第二阶段：时序存储引擎（超级表 / 子表、时间戳主键、列式块存储 SST、WAL、压缩、时间分区、降采样聚合），vgroup 数据 Raft 组接入（每 vgroup 独立 Raft 组 + 多副本 + 读写路由）。
+- SST 落盘 / 内存上限：冷块列式落盘（当前段内仍是行式压缩帧）、重启不重放全 WAL、段文件 GC
+- 多列 schema / SQL（当前每表 ts + 单 f64 value）
+- 真机 Linux 复核（WSL2 是虚拟机）、快照序列化挪出节点锁、WAL pending 无界增长

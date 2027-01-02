@@ -60,6 +60,7 @@ fn printUsage() !void {
         \\  sxnode version
         \\  sxnode start --id=<n> --listen=<host:port> --peers=<id@host:port,...> --data-dir=<dir> [--tick-ms=<n>]
         \\               [--wal-sync=strict|window] [--window-ms=<n>] [--ttl-ms=<n>] [--ttl-check-ms=<n>] [--ttl-partition-ms=<n>]
+        \\               [--sst-flush-rows=<n>] [--sst-check-ms=<n>] [--sst-keep-rows=<n>]
         \\  sxnode ctl <host:port> <命令> [参数...]
         \\
         \\ctl 命令（元数据）：
@@ -79,6 +80,7 @@ fn printUsage() !void {
         \\  SHOW_PARTITIONS <table> <partition_ms>       （时间分区视图：逐分区点数/时间范围）
         \\  DROP_PART_BEFORE <table> <partition_ms> <cutoff_ts>  （分区级 TTL：只删整分区）
         \\  FLUSH_SST <table> <cutoff_ts>                （SST 落盘：把 ts < cutoff 的整块写段文件并从内存移除）
+        \\  （或启动时传 --sst-flush-rows=<n> 开启自动落盘：内存点数超阀就将最旧整块落成段）
         \\
         \\示例（3 节点集群，本机起 3 个进程）：
         \\  sxnode start --id=1 --listen=127.0.0.1:7301 --peers=1@127.0.0.1:7301,2@127.0.0.1:7302,3@127.0.0.1:7303 --data-dir=data/node1
@@ -102,6 +104,10 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
     var ttl_ms: u64 = 0;
     var ttl_check_ms: u64 = 1000;
     var ttl_partition_ms: u64 = 0; // 第48轮：> 0 时自动 TTL 按分区对齐（只删整分区）
+    // 第50轮：自动 SST 落盘（0 = 关）；内存点数超过 sst_flush_rows 就把最旧整块落成段
+    var sst_flush_rows: u64 = 0;
+    var sst_check_ms: u64 = 1000;
+    var sst_keep_rows: u64 = 4096;
 
     while (args.next()) |arg| {
         if (zzig.cli_args.flagValue(arg, "id")) |v| {
@@ -147,6 +153,21 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
         } else if (zzig.cli_args.flagValue(arg, "ttl-partition-ms")) |v| {
             ttl_partition_ms = std.fmt.parseInt(u64, v, 10) catch {
                 std.debug.print("参数 --ttl-partition-ms 不是整数：{s}\n", .{v});
+                return error.BadArgs;
+            };
+        } else if (zzig.cli_args.flagValue(arg, "sst-flush-rows")) |v| {
+            sst_flush_rows = std.fmt.parseInt(u64, v, 10) catch {
+                std.debug.print("参数 --sst-flush-rows 不是整数：{s}\n", .{v});
+                return error.BadArgs;
+            };
+        } else if (zzig.cli_args.flagValue(arg, "sst-check-ms")) |v| {
+            sst_check_ms = std.fmt.parseInt(u64, v, 10) catch {
+                std.debug.print("参数 --sst-check-ms 不是整数：{s}\n", .{v});
+                return error.BadArgs;
+            };
+        } else if (zzig.cli_args.flagValue(arg, "sst-keep-rows")) |v| {
+            sst_keep_rows = std.fmt.parseInt(u64, v, 10) catch {
+                std.debug.print("参数 --sst-keep-rows 不是整数：{s}\n", .{v});
                 return error.BadArgs;
             };
         } else {
@@ -196,6 +217,9 @@ fn runStart(gpa: std.mem.Allocator, io: std.Io, args: anytype) !void {
         .ttl_ms = ttl_ms,
         .ttl_check_ms = ttl_check_ms,
         .ttl_partition_ms = ttl_partition_ms,
+        .sst_flush_rows = sst_flush_rows,
+        .sst_check_ms = sst_check_ms,
+        .sst_keep_rows = sst_keep_rows,
     }) catch |e| {
         std.debug.print("节点启动失败：{s}\n", .{@errorName(e)});
         return e;

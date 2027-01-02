@@ -491,7 +491,7 @@ pub fn compactBatchCommand(gpa: std.mem.Allocator, out: *std.ArrayList(u8), data
 /// 块容量（点）。表内按块有序存储：每块 512 点 = 8KB，块内按 ts 升序、块间 ts 区间不重叠。
 /// 乱序插入只搬一个块（≤ 8KB），不再像整表 ArrayList 那样按表大小搬移
 /// （实测：1 节点 4 连接写同一张表，整表搬移比每连接独立表慢 6 倍）。
-const block_cap: usize = 512;
+pub const block_cap: usize = 512;
 
 const Block = struct {
     len: usize = 0,
@@ -553,6 +553,10 @@ pub const Table = struct {
     row_count: usize = 0,
     /// 第49轮（SST 落盘）：已落盘出内存的段（按时间从旧到新；段内数据在磁盘文件里）
     segments: std.ArrayList(Segment) = .empty,
+    /// 第50轮（自动 SST 落盘）：表内容版本号 —— 每次写入 / 删数据 / 落盘摘块都 +1。
+    /// 自动落盘是「锁内 prepare → 锁外写盘 → 锁内 commit」，commit 时比对 gen：
+    /// 期间表被改过就放弃这次落盘（否则会把写盘期间新写进来的点一起摘掉）。
+    gen: u64 = 0,
 
     fn deinitTable(self: *Table, gpa: std.mem.Allocator, block_gpa: std.mem.Allocator) void {
         // ★ 块与 BlockChunk 都是 8200 字节、都由 block_gpa 分配（开预缺页池后走 arena，
@@ -878,26 +882,25 @@ pub const Table = struct {
         return removed;
     }
 
-    /// 第49轮（SST 落盘）：移除「最后一点 < cutoff」的**整块**（不剪边界块），返回移除的点数
-    fn evictWholeBlocksBefore(self: *Table, block_gpa: std.mem.Allocator, cutoff: i64) usize {
+    /// 第50轮（SST 落盘）：移除**最前面的 count 个整块**（正好是刚写进段文件的那批），返回移除的点数。
+    /// 为什么不按 cutoff 判：块边界上两块的 ts 相等时 `< cutoff` 会多摘或少摘，
+    /// 与已写进段文件的内容对不上（重复或丢数据）。按块数摘与 prepare 时的块一一对应。
+    fn evictFirstBlocks(self: *Table, block_gpa: std.mem.Allocator, count: usize) usize {
         var removed: usize = 0;
-        for (self.chunks.items) |c| {
-            var keep_from: usize = 0;
-            while (keep_from < c.len) {
-                const b = c.refs[keep_from].b;
-                if (b.len > 0 and b.lastTs() >= cutoff) break;
-                removed += b.len;
+        var left = count;
+        var ci: usize = 0;
+        while (ci < self.chunks.items.len and left > 0) : (ci += 1) {
+            const c = self.chunks.items[ci];
+            const take = @min(left, c.len);
+            for (c.refs[0..take]) |r| {
+                removed += r.b.len;
                 self.n_blocks -= 1;
-                block_gpa.destroy(b);
-                keep_from += 1;
+                block_gpa.destroy(r.b);
             }
-            const stop_here = keep_from < c.len;
-            if (keep_from > 0) {
-                const rest = c.len - keep_from;
-                if (rest > 0) std.mem.copyForwards(BlockRef, c.refs[0..rest], c.refs[keep_from..c.len]);
-                c.len = rest;
-            }
-            if (stop_here) break;
+            const rest = c.len - take;
+            if (rest > 0) std.mem.copyForwards(BlockRef, c.refs[0..rest], c.refs[take..c.len]);
+            c.len = rest;
+            left -= take;
         }
         self.row_count -= removed;
         return removed;
@@ -932,6 +935,100 @@ pub const Segment = struct {
     min_ts: i64,
     max_ts: i64,
     points: usize,
+};
+
+/// 第50轮（自动 SST 落盘）：已编码好、还没写盘的段。
+/// 锁内 `prepareSegment*` 产出 → 锁外 `writeSegmentFile` 写盘(fsync) → 锁内 `commitSegment` 摘块。
+pub const PreparedSegment = struct {
+    buf: std.ArrayList(u8) = .empty,
+    min_ts: i64 = 0,
+    max_ts: i64 = 0,
+    points: usize = 0,
+    blocks: usize = 0,
+    /// 准备时表的版本号；commit 时对不上就放弃（防止摘掉写盘期间新写的数据块）
+    gen: u64 = 0,
+
+    pub fn deinit(self: *PreparedSegment, gpa: std.mem.Allocator) void {
+        self.buf.deinit(gpa);
+        self.* = .{};
+    }
+};
+
+/// 从文件读满 buf；返回实际读到的字节数（< buf.len 表示截断或出错，出错已 warned）。
+fn readFileExact(io: std.Io, file: std.Io.File, buf: []u8, path: []const u8, what: []const u8) usize {
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = zzig.fsio.readChunk(io, file, buf[got..]) catch |e| {
+            log.warn("读文件出错：{s}（{s}，已读 {d}/{d} 字节）：{s}", .{ path, what, got, buf.len, @errorName(e) });
+            return got;
+        };
+        if (n == 0) return got;
+        got += n;
+    }
+    return got;
+}
+
+/// 第50轮（段查询流式化）：逐帧读段文件 —— 只持一个帧缓冲（一个块 ≤ 512 点），
+/// 不再把整段（可能几百 MB）一次性读进内存。
+/// 用法：`var rd = eng.segmentReader(&sg) orelse continue; defer rd.deinit(); while (rd.next()) |rows| { ... }`
+const SegmentReader = struct {
+    eng: *const Engine,
+    io: std.Io,
+    file: std.Io.File,
+    path: []const u8,
+    frames_left: u32 = 0,
+    frame_idx: u32 = 0,
+    frame: std.ArrayList(u8) = .empty,
+    pts: std.ArrayList(Point) = .empty,
+    broken: bool = false,
+
+    fn deinit(self: *SegmentReader) void {
+        self.file.close(self.io);
+        self.frame.deinit(self.eng.gpa);
+        self.pts.deinit(self.eng.gpa);
+    }
+
+    /// 是否完整读完（没出错且帧数用尽）。TTL 要它来判「能不能删段文件」
+    fn intact(self: *const SegmentReader) bool {
+        return !self.broken and self.frames_left == 0;
+    }
+
+    /// 下一帧的点（空 = 读完或出错，已 warn）；返回切片在下一次 next() 前有效
+    fn next(self: *SegmentReader) ?[]const Point {
+        if (self.broken or self.frames_left == 0) return null;
+        self.frames_left -= 1;
+        self.frame_idx += 1;
+        var b4: [4]u8 = undefined;
+        if (readFileExact(self.io, self.file, &b4, self.path, "帧长度") != b4.len) {
+            log.warn("SST 段截断：{s}（第 {d} 帧长度头没读满）", .{ self.path, self.frame_idx });
+            self.broken = true;
+            return null;
+        }
+        const flen = std.mem.readInt(u32, &b4, .little);
+        if (flen == 0 or flen > (1 << 26)) {
+            log.warn("SST 段帧长度非法：{s}（第 {d} 帧声称 {d} 字节）", .{ self.path, self.frame_idx, flen });
+            self.broken = true;
+            return null;
+        }
+        self.frame.clearRetainingCapacity();
+        self.frame.resize(self.eng.gpa, flen) catch |e| {
+            log.err("SST 读取失败：段 {s} 第 {d} 帧分配 {d} 字节出错：{s}", .{ self.path, self.frame_idx, flen, @errorName(e) });
+            self.broken = true;
+            return null;
+        };
+        if (readFileExact(self.io, self.file, self.frame.items, self.path, "帧内容") != flen) {
+            log.warn("SST 段截断：{s}（第 {d} 帧要 {d} 字节没读满）", .{ self.path, self.frame_idx, flen });
+            self.broken = true;
+            return null;
+        }
+        self.pts.clearRetainingCapacity();
+        _ = Engine.decodeBatchFrame(self.eng.gpa, self.frame.items, &self.pts) catch |e| {
+            log.warn("SST 段解码失败：{s}（第 {d} 帧，{d} 字节）：{s}", .{ self.path, self.frame_idx, flen, @errorName(e) });
+            self.broken = true;
+            return null;
+        };
+        return self.pts.items;
+    }
 };
 
 /// 第48轮（时间分区）：一个时间分区的统计（只读视图，由块索引现算，不存额外结构）
@@ -1064,10 +1161,11 @@ pub const Engine = struct {
     pub fn dropBefore(self: *Engine, table: []const u8, cutoff: i64) ?usize {
         const t = self.tables.get(table) orelse return null;
         var removed: usize = 0;
-        // 第49轮（SST）：先处理段 —— 整段过期删文件；部分过期则读回内存再走内存路径剪
+        // 第49轮（SST）：先处理段 —— 整段过期删文件；部分过期把未过期的点读回内存再走内存路径剪
+        // 第50轮：流式读（不整段进内存），先攒到缓冲再插：读不完整就保留该段不删（否则已插的点会与段重复）
         if (t.segments.items.len > 0) {
-            var pts: std.ArrayList(Point) = .empty;
-            defer pts.deinit(self.gpa);
+            var keep_pts: std.ArrayList(Point) = .empty;
+            defer keep_pts.deinit(self.gpa);
             var i: usize = 0;
             var keep: usize = 0;
             while (i < t.segments.items.len) : (i += 1) {
@@ -1083,23 +1181,47 @@ pub const Engine = struct {
                     continue;
                 }
                 if (sg.min_ts < cutoff) {
-                    pts.clearRetainingCapacity();
-                    if (self.readSegmentPoints(&sg, &pts)) {
-                        if (self.io) |io| {
-                            zzig.fsio.deleteFile(io, sg.path) catch |e| {
-                                log.warn("TTL：删段文件失败 {s}（{d} 点）：{s}", .{ sg.path, sg.points, @errorName(e) });
-                            };
-                        }
-                        self.gpa.free(sg.path);
-                        for (pts.items) |p| {
-                            t.insertPoint(self.block_gpa, p) catch |e| {
-                                log.err("TTL：段读回内存失败表 {s}（ts={d}）：{s}", .{ table, p.ts, @errorName(e) });
+                    keep_pts.clearRetainingCapacity();
+                    var rd = self.segmentReader(&sg) orelse {
+                        // 打开失败（已 warn）：保留段元数据（数据不丢）
+                        t.segments.items[keep] = sg;
+                        keep += 1;
+                        continue;
+                    };
+                    var gather_ok = true;
+                    while (rd.next()) |rows| {
+                        for (rows) |p| {
+                            if (p.ts < cutoff) continue;
+                            keep_pts.append(self.gpa, p) catch |e| {
+                                log.err("TTL：段 {s} 读回缓冲分配失败（已收 {d} 点）：{s}", .{ sg.path, keep_pts.items.len, @errorName(e) });
+                                gather_ok = false;
                                 break;
                             };
                         }
+                        if (!gather_ok) break;
+                    }
+                    const intact = gather_ok and rd.intact();
+                    rd.deinit();
+                    if (!intact) {
+                        log.warn("TTL：段 {s}（{d} 点）读取不完整，保留该段不删（数据不丢）", .{ sg.path, sg.points });
+                        t.segments.items[keep] = sg;
+                        keep += 1;
                         continue;
                     }
-                    // 读失败：保留段元数据（数据不丢），并已在上层 warn
+                    if (self.io) |io| {
+                        zzig.fsio.deleteFile(io, sg.path) catch |e| {
+                            log.warn("TTL：删段文件失败 {s}（{d} 点）：{s}", .{ sg.path, sg.points, @errorName(e) });
+                        };
+                    }
+                    self.gpa.free(sg.path);
+                    removed += sg.points - keep_pts.items.len;
+                    for (keep_pts.items) |p| {
+                        t.insertPoint(self.block_gpa, p) catch |e| {
+                            log.err("TTL：段读回内存失败表 {s}（ts={d}）：{s}", .{ table, p.ts, @errorName(e) });
+                            break;
+                        };
+                    }
+                    continue;
                 }
                 t.segments.items[keep] = sg;
                 keep += 1;
@@ -1109,45 +1231,33 @@ pub const Engine = struct {
         const n = t.dropBeforeInTable(self.block_gpa, cutoff);
         removed += n;
         if (removed > 0) {
+            t.gen += 1;
             log.info("引擎：TTL 删除 {s} ts<{d} 共 {d} 点（内存余 {d} 点，段 {d} 个）", .{ table, cutoff, removed, t.row_count, t.segments.items.len });
         }
         return removed;
     }
 
-    /// 第49轮（SST 落盘）：把表内「最后一点 < cutoff」的**整块**写成一个段文件并从内存移除。
-    /// 返回落盘点数（null = 表不存在；0 = 没有可落的块）。写盘失败直接返回错误（内存不动）。
-    pub fn flushToSegment(self: *Engine, table: []const u8, cutoff: i64) !?usize {
-        const io = self.io orelse return error.NoIo;
-        const dir = self.sst_dir orelse return error.NoSstDir;
-        const t = self.tables.get(table) orelse return null;
-        if (t.n_blocks == 0) return 0;
-
-        var picked: std.ArrayList(*Block) = .empty;
-        defer picked.deinit(self.gpa);
-        {
-            var it = t.iterFrom(0);
-            while (it.next()) |b| {
-                if (b.len == 0) continue;
-                if (b.lastTs() >= cutoff) break;
-                try picked.append(self.gpa, b);
-            }
-        }
-        if (picked.items.len == 0) return 0;
-
-        var seg_buf: std.ArrayList(u8) = .empty;
-        defer seg_buf.deinit(self.gpa);
-        try seg_buf.appendSlice(self.gpa, segment_magic);
+    /// 第50轮：把表内最前面的 `nblocks` 个整块编码成一个段（**不动内存**）。并发的写入由 `gen` 守住。
+    fn encodeSegmentBlocks(self: *Engine, table: []const u8, t: *Table, nblocks: usize) !PreparedSegment {
+        var prep: PreparedSegment = .{ .gen = t.gen };
+        errdefer prep.deinit(self.gpa);
+        if (nblocks == 0) return prep;
+        try prep.buf.appendSlice(self.gpa, segment_magic);
         var b4: [4]u8 = undefined;
-        std.mem.writeInt(u32, &b4, @intCast(picked.items.len), .little);
-        try seg_buf.appendSlice(self.gpa, &b4);
-        var min_ts: i64 = picked.items[0].firstTs();
-        var max_ts: i64 = picked.items[0].lastTs();
+        std.mem.writeInt(u32, &b4, 0, .little); // 帧数占位（最后写回实际编码块数）
+        try prep.buf.appendSlice(self.gpa, &b4);
+        var min_ts: i64 = std.math.maxInt(i64);
+        var max_ts: i64 = std.math.minInt(i64);
         var points: usize = 0;
+        var got: usize = 0;
         var frame: std.ArrayList(u8) = .empty;
         defer frame.deinit(self.gpa);
         var compacted: std.ArrayList(u8) = .empty;
         defer compacted.deinit(self.gpa);
-        for (picked.items) |b| {
+        var it = t.iterFrom(0);
+        while (got < nblocks) {
+            const b = it.next() orelse break;
+            if (b.len == 0) continue;
             frame.clearRetainingCapacity();
             try encodeInsertBatch(self.gpa, &frame, table, b.slice());
             const use_compact = compactBatchCommand(self.gpa, &compacted, frame.items) catch |e| blk: {
@@ -1156,76 +1266,149 @@ pub const Engine = struct {
             };
             const body = if (use_compact) compacted.items else frame.items;
             std.mem.writeInt(u32, &b4, @intCast(body.len), .little);
-            try seg_buf.appendSlice(self.gpa, &b4);
-            try seg_buf.appendSlice(self.gpa, body);
+            try prep.buf.appendSlice(self.gpa, &b4);
+            try prep.buf.appendSlice(self.gpa, body);
             if (b.firstTs() < min_ts) min_ts = b.firstTs();
             if (b.lastTs() > max_ts) max_ts = b.lastTs();
             points += b.len;
+            got += 1;
         }
-
-        const path = try std.fmt.allocPrint(self.gpa, "{s}/{s}.{d}.sst", .{ dir, table, min_ts });
-        errdefer self.gpa.free(path);
-        zzig.fsio.makePath(io, dir) catch |e| {
-            log.warn("SST 落盘：建目录 {s} 失败：{s}", .{ dir, @errorName(e) });
-            return e;
-        };
-        zzig.fsio.writeFileDurable(io, self.gpa, path, seg_buf.items) catch |e| {
-            log.warn("SST 落盘失败：表 {s} 写入 {s}（{d} 字节）出错：{s}", .{ table, path, seg_buf.items.len, @errorName(e) });
-            return e;
-        };
-
-        _ = t.evictWholeBlocksBefore(self.block_gpa, cutoff);
-        try t.segments.append(self.gpa, .{
-            .path = path,
-            .min_ts = min_ts,
-            .max_ts = max_ts,
-            .points = points,
-        });
-        log.info("SST 落盘：表 {s} → {s}（{d} 块 / {d} 点 / {d} 字节；内存余 {d} 点，段 {d} 个）", .{
-            table, path, picked.items.len, points, seg_buf.items.len, t.row_count, t.segments.items.len,
-        });
-        return points;
+        if (got == 0) {
+            prep.buf.clearRetainingCapacity();
+            return prep;
+        }
+        std.mem.writeInt(u32, &b4, @intCast(got), .little);
+        @memcpy(prep.buf.items[8..12], &b4);
+        prep.min_ts = min_ts;
+        prep.max_ts = max_ts;
+        prep.points = points;
+        prep.blocks = got;
+        return prep;
     }
 
-    /// 第49轮（SST）：把一个段文件的点全解到 `out`（追写，不清空）。出错只 warn 并返回 false。
-    fn readSegmentPoints(self: *const Engine, seg: *const Segment, out: *std.ArrayList(Point)) bool {
-        const io = self.io orelse {
-            log.warn("SST 读取：引擎 IO 未初始化（段 {s}，{d} 点）—— 跳过该段", .{ seg.path, seg.points });
+    /// 第49轮语义（FLUSH_SST）：把「最后一点 < cutoff」的连续前缀整块编码成段（不改内存）。
+    /// 返回 null = 表不存在；`blocks == 0` = 没有可落的块。
+    pub fn prepareSegmentBefore(self: *Engine, table: []const u8, cutoff: i64) !?PreparedSegment {
+        const t = self.tables.get(table) orelse return null;
+        var n: usize = 0;
+        var it = t.iterFrom(0);
+        while (it.next()) |b| {
+            if (b.len == 0) continue;
+            if (b.lastTs() >= cutoff) break;
+            n += 1;
+        }
+        return try self.encodeSegmentBlocks(table, t, n);
+    }
+
+    /// 第50轮（自动落盘）：表尾保留 `keep_blocks` 个块在内存（保证顺序追加仍在尾块进行），
+    /// 把最前面至多 `max_blocks` 个块编码成段。返回 null = 表不存在。
+    pub fn prepareSegmentKeepLast(self: *Engine, table: []const u8, keep_blocks: usize, max_blocks: usize) !?PreparedSegment {
+        const t = self.tables.get(table) orelse return null;
+        if (t.n_blocks <= keep_blocks) return .{ .gen = t.gen };
+        var n = t.n_blocks - keep_blocks;
+        if (n > max_blocks) n = max_blocks;
+        return try self.encodeSegmentBlocks(table, t, n);
+    }
+
+    /// 第50轮：把准备好的段写到 `<dir>/<table>.<min_ts>.sst`（建目录 + 写入 + fsync）。
+    /// **不要在持节点锁时调用**（fsync 可能几十毫秒）。返回路径（调用方 gpa 分配，交给 commitSegment 接管）。
+    pub fn writeSegmentFile(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, table: []const u8, prep: *const PreparedSegment) ![]u8 {
+        const path = try std.fmt.allocPrint(gpa, "{s}/{s}.{d}.sst", .{ dir, table, prep.min_ts });
+        errdefer gpa.free(path);
+        zzig.fsio.makePath(io, dir) catch |e| {
+            log.warn("SST 落盘：建目录 {s}（表 {s}）失败：{s}", .{ dir, table, @errorName(e) });
+            return e;
+        };
+        zzig.fsio.writeFileDurable(io, gpa, path, prep.buf.items) catch |e| {
+            log.warn("SST 落盘失败：表 {s} 写入 {s}（{d} 字节）出错：{s}", .{ table, path, prep.buf.items.len, @errorName(e) });
+            return e;
+        };
+        return path;
+    }
+
+    /// 第50轮：段文件已落盘 → 登记段元数据 + 摘掉写进段的那几个块。
+    /// `path` 的所有权**总是**被接管（成功→存进 segments；失败→删文件并释放）。
+    /// 期间表被改过（`gen` 变了）→ 放弃（内存不动、文件删掉），返回 false。
+    pub fn commitSegment(self: *Engine, table: []const u8, prep: *PreparedSegment, path: []u8) bool {
+        const t = self.tables.get(table) orelse {
+            if (self.io) |io| zzig.fsio.deleteFile(io, path) catch {};
+            self.gpa.free(path);
             return false;
         };
-        const data = zzig.fsio.readFileAlloc(io, self.gpa, seg.path, 1 << 31) catch |e| {
-            log.warn("SST 读取失败：段 {s}（{d} 点，{d}..{d}）：{s}", .{ seg.path, seg.points, seg.min_ts, seg.max_ts, @errorName(e) });
+        if (t.gen != prep.gen) {
+            log.warn("SST 落盘放弃：表 {s} 在写盘期间被修改（gen {d}→{d}，{d} 块/{d} 点未摘除），下轮重试", .{ table, prep.gen, t.gen, prep.blocks, prep.points });
+            if (self.io) |io| {
+                zzig.fsio.deleteFile(io, path) catch |e| {
+                    log.warn("SST 落盘放弃：删段文件 {s} 失败：{s}", .{ path, @errorName(e) });
+                };
+            }
+            self.gpa.free(path);
+            return false;
+        }
+        t.segments.append(self.gpa, .{
+            .path = path,
+            .min_ts = prep.min_ts,
+            .max_ts = prep.max_ts,
+            .points = prep.points,
+        }) catch |e| {
+            // 登记失败：内存数据未动，把刚写的文件删掉（否则留个没人认的孤儿文件）
+            log.err("SST 落盘失败：表 {s} 登记段 {s}（{d} 点）出错：{s}", .{ table, path, prep.points, @errorName(e) });
+            if (self.io) |io| zzig.fsio.deleteFile(io, path) catch {};
+            self.gpa.free(path);
             return false;
         };
-        defer self.gpa.free(data);
-        if (data.len < 12 or !std.mem.eql(u8, data[0..8], segment_magic)) {
-            log.warn("SST 段格式非法：{s}（{d} 字节，魔数/长度不匹配）", .{ seg.path, data.len });
-            return false;
+        const removed = t.evictFirstBlocks(self.block_gpa, prep.blocks);
+        if (removed != prep.points) {
+            log.warn("SST 落盘：表 {s} 摘除 {d} 点与段内 {d} 点不一致（段 {s}）", .{ table, removed, prep.points, path });
         }
-        const n_frames = std.mem.readInt(u32, data[8..12], .little);
-        var p: usize = 12;
-        var i: u32 = 0;
-        while (i < n_frames) : (i += 1) {
-            if (p + 4 > data.len) {
-                log.warn("SST 段截断：{s}（第 {d}/{d} 帧头前，偏移 {d}/{d}）", .{ seg.path, i, n_frames, p, data.len });
-                return false;
-            }
-            const flen = std.mem.readInt(u32, data[p..][0..4], .little);
-            p += 4;
-            if (p + flen > data.len) {
-                log.warn("SST 段截断：{s}（第 {d}/{d} 帧 {d} 字节越出 {d}）", .{ seg.path, i, n_frames, flen, data.len });
-                return false;
-            }
-            _ = decodeBatchFrame(self.gpa, data[p .. p + flen], out) catch |e| {
-                log.warn("SST 段解码失败：{s}（第 {d}/{d} 帧）：{s}", .{ seg.path, i, n_frames, @errorName(e) });
-                return false;
-            };
-            p += flen;
-        }
+        t.gen += 1;
+        log.info("SST 落盘：表 {s} → {s}（{d} 块 / {d} 点 / {d} 字节；内存余 {d} 点，段 {d} 个）", .{
+            table, path, prep.blocks, prep.points, prep.buf.items.len, t.row_count, t.segments.items.len,
+        });
         return true;
     }
 
+    /// 第49轮（SST 落盘）：把表内「最后一点 < cutoff」的整块写成一个段文件并从内存移除。
+    /// 返回落盘点数（null = 表不存在；0 = 没有可落的块）。写盘失败直接返回错误（内存不动）。
+    pub fn flushToSegment(self: *Engine, table: []const u8, cutoff: i64) !?usize {
+        const io = self.io orelse return error.NoIo;
+        const dir = self.sst_dir orelse return error.NoSstDir;
+        var prep = (try self.prepareSegmentBefore(table, cutoff)) orelse return null;
+        defer prep.deinit(self.gpa);
+        if (prep.blocks == 0) return 0;
+        const path = try writeSegmentFile(self.gpa, io, dir, table, &prep);
+        if (!self.commitSegment(table, &prep, path)) return error.SegmentCommitFailed;
+        return prep.points;
+    }
+
+    /// 第50轮（段查询流式化）：打开一个段的流式读取器（失败只 warn 并返回 null —— 跳过该段）。
+    fn segmentReader(self: *const Engine, seg: *const Segment) ?SegmentReader {
+        const io = self.io orelse {
+            log.warn("SST 读取：引擎 IO 未初始化（段 {s}，{d} 点）—— 跳过该段", .{ seg.path, seg.points });
+            return null;
+        };
+        const file = zzig.fsio.cwd().openFile(io, seg.path, .{}) catch |e| {
+            log.warn("SST 读取失败：打开段 {s}（{d} 点，{d}..{d}）：{s}", .{ seg.path, seg.points, seg.min_ts, seg.max_ts, @errorName(e) });
+            return null;
+        };
+        var rd = SegmentReader{ .eng = self, .io = io, .file = file, .path = seg.path };
+        var hdr: [12]u8 = undefined;
+        if (readFileExact(io, file, &hdr, seg.path, "段头") != hdr.len) {
+            log.warn("SST 段截断：{s}（头 {d} 字节没读满，{d} 点）", .{ seg.path, hdr.len, seg.points });
+            rd.deinit();
+            return null;
+        }
+        if (!std.mem.eql(u8, hdr[0..8], segment_magic)) {
+            log.warn("SST 段格式非法：{s}（魔数不匹配，{d} 点）", .{ seg.path, seg.points });
+            rd.deinit();
+            return null;
+        }
+        rd.frames_left = std.mem.readInt(u32, hdr[8..12], .little);
+        return rd;
+    }
+
     /// 第45轮：删整张表（表不存在返回 false）
+    /// 第50轮：段文件一并删除（原来只放元数据、文件残留在 sst 目录里）
     pub fn dropTable(self: *Engine, name: []const u8) bool {
         const t = self.tables.get(name) orelse return false;
         _ = self.tables.remove(t.name);
@@ -1236,6 +1419,17 @@ pub const Engine = struct {
             }
         }
         const dropped = t.row_count;
+        if (t.segments.items.len > 0) {
+            if (self.io) |io| {
+                for (t.segments.items) |sg| {
+                    zzig.fsio.deleteFile(io, sg.path) catch |e| {
+                        log.warn("删表 {s}：删段文件 {s}（{d} 点）失败（文件残留需人工清理）：{s}", .{ name, sg.path, sg.points, @errorName(e) });
+                    };
+                }
+            } else {
+                log.warn("删表 {s}：引擎 IO 未初始化，{d} 个段文件残留未删（{s}…）", .{ name, t.segments.items.len, t.segments.items[0].path });
+            }
+        }
         t.deinitTable(self.gpa, self.block_gpa);
         self.gpa.destroy(t);
         log.info("引擎：删表 {s}（释放 {d} 点，当前 {d} 张表）", .{ name, dropped, self.order.items.len });
@@ -1372,6 +1566,7 @@ pub const Engine = struct {
                 if (!std.math.isFinite(value)) return error.BadValue;
                 const t = try self.findOrCreateTable(name);
                 try t.insertPoint(self.block_gpa, .{ .ts = ts, .value = value });
+                t.gen += 1;
             },
             op_insert_batch, op_insert_batch_step, op_insert_batch_packed => {
                 // 第49轮：三个批量帧统一走 decodeBatchFrame（apply 与段文件回放共用）
@@ -1420,6 +1615,7 @@ pub const Engine = struct {
         self.prof_batches += 1;
         self.prof_rows += count;
         if (ascending and at_tail) self.prof_tail += 1 else self.prof_mid += 1;
+        t.gen += 1;
     }
 
     /// 时间区间 [since, until] 的聚合；表不存在返回 null
@@ -1452,29 +1648,29 @@ pub const Engine = struct {
             agg.count += e - s;
             agg.last_ts = rows[e - 1].ts;
         }
-        // 第49轮：段里的旧数据也要算进来
+        // 第49轮：段里的旧数据也要算进来（第50轮：流式读，不再整段进内存）
         if (t.segments.items.len > 0) {
-            var pts: std.ArrayList(Point) = .empty;
-            defer pts.deinit(self.gpa);
             for (t.segments.items) |*sg| {
                 if (sg.max_ts < since or sg.min_ts > until) continue;
-                pts.clearRetainingCapacity();
-                if (!self.readSegmentPoints(sg, &pts)) continue;
-                for (pts.items) |p| {
-                    if (p.ts < since or p.ts > until) continue;
-                    if (agg.count == 0) {
-                        agg.min = p.value;
-                        agg.max = p.value;
-                        agg.first_ts = p.ts;
-                        agg.last_ts = p.ts;
-                    } else {
-                        if (p.ts < agg.first_ts) agg.first_ts = p.ts;
-                        if (p.ts > agg.last_ts) agg.last_ts = p.ts;
+                var rd = self.segmentReader(sg) orelse continue;
+                defer rd.deinit();
+                while (rd.next()) |rows| {
+                    for (rows) |p| {
+                        if (p.ts < since or p.ts > until) continue;
+                        if (agg.count == 0) {
+                            agg.min = p.value;
+                            agg.max = p.value;
+                            agg.first_ts = p.ts;
+                            agg.last_ts = p.ts;
+                        } else {
+                            if (p.ts < agg.first_ts) agg.first_ts = p.ts;
+                            if (p.ts > agg.last_ts) agg.last_ts = p.ts;
+                        }
+                        if (p.value < agg.min) agg.min = p.value;
+                        if (p.value > agg.max) agg.max = p.value;
+                        agg.sum += p.value;
+                        agg.count += 1;
                     }
-                    if (p.value < agg.min) agg.min = p.value;
-                    if (p.value > agg.max) agg.max = p.value;
-                    agg.sum += p.value;
-                    agg.count += 1;
                 }
             }
         }
@@ -1529,29 +1725,30 @@ pub const Engine = struct {
             }
         }
         // 第49轮：段里的旧数据也成桶 → 整体按 start_ts 排序并合并同桶
+        // 第50轮：流式读（不整段进内存）；读不完整时已并进去的桶仍然有效（只 warn）
         if (t.segments.items.len > 0) {
-            var pts: std.ArrayList(Point) = .empty;
-            defer pts.deinit(self.gpa);
             var merged = false;
             for (t.segments.items) |*sg| {
                 if (sg.max_ts < since or sg.min_ts > until) continue;
-                pts.clearRetainingCapacity();
-                if (!self.readSegmentPoints(sg, &pts)) continue;
-                for (pts.items) |p| {
-                    if (p.ts < since or p.ts > until) continue;
-                    const rel: i128 = @as(i128, p.ts) - @as(i128, since);
-                    const idx = @divFloor(rel, @as(i128, window_ms));
-                    const bs128: i128 = @as(i128, since) + idx * @as(i128, window_ms);
-                    const bs = std.math.cast(i64, bs128) orelse continue;
-                    try out.append(self.gpa, .{ .start_ts = bs, .agg = .{
-                        .count = 1,
-                        .min = p.value,
-                        .max = p.value,
-                        .sum = p.value,
-                        .first_ts = p.ts,
-                        .last_ts = p.ts,
-                    } });
-                    merged = true;
+                var rd = self.segmentReader(sg) orelse continue;
+                defer rd.deinit();
+                while (rd.next()) |rows| {
+                    for (rows) |p| {
+                        if (p.ts < since or p.ts > until) continue;
+                        const rel: i128 = @as(i128, p.ts) - @as(i128, since);
+                        const idx = @divFloor(rel, @as(i128, window_ms));
+                        const bs128: i128 = @as(i128, since) + idx * @as(i128, window_ms);
+                        const bs = std.math.cast(i64, bs128) orelse continue;
+                        try out.append(self.gpa, .{ .start_ts = bs, .agg = .{
+                            .count = 1,
+                            .min = p.value,
+                            .max = p.value,
+                            .sum = p.value,
+                            .first_ts = p.ts,
+                            .last_ts = p.ts,
+                        } });
+                        merged = true;
+                    }
                 }
             }
             if (merged) {
@@ -1622,17 +1819,17 @@ pub const Engine = struct {
     pub fn listPartitions(self: *const Engine, table: []const u8, partition_ms: i64, out: *std.ArrayList(Partition)) !?void {
         if (partition_ms <= 0) return error.BadPartition;
         const t = self.tables.get(table) orelse return null;
-        // 段：逐段归桶（段内点已有序）
+        // 段：逐段归桶（段内点已有序）—— 第50轮流式读
         if (t.segments.items.len > 0) {
-            var pts: std.ArrayList(Point) = .empty;
-            defer pts.deinit(self.gpa);
             for (t.segments.items) |*sg| {
-                pts.clearRetainingCapacity();
-                if (!self.readSegmentPoints(sg, &pts)) continue;
-                for (pts.items) |p| {
-                    const k = @divFloor(@as(i128, p.ts), @as(i128, partition_ms));
-                    const start = std.math.cast(i64, k * @as(i128, partition_ms)) orelse continue;
-                    try addPartitionStat(out, self.gpa, start, partition_ms, 1, p.ts, p.ts);
+                var rd = self.segmentReader(sg) orelse continue;
+                defer rd.deinit();
+                while (rd.next()) |rows| {
+                    for (rows) |p| {
+                        const k = @divFloor(@as(i128, p.ts), @as(i128, partition_ms));
+                        const start = std.math.cast(i64, k * @as(i128, partition_ms)) orelse continue;
+                        try addPartitionStat(out, self.gpa, start, partition_ms, 1, p.ts, p.ts);
+                    }
                 }
             }
         }
@@ -1665,33 +1862,64 @@ pub const Engine = struct {
         return self.dropBefore(table, alignPartitionCutoff(partition_ms, cutoff));
     }
 
+    /// 第50轮：把段文件里的帧（`[u32 len][frame]`）原样追加到快照缓冲（**流式**，不整段读入内存）。
+    /// 读不完整只 warn（快照会缺这段数据），不中断整份快照。
+    fn appendSegmentFrames(self: *const Engine, io: std.Io, seg: *const Segment, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) void {
+        _ = self;
+        const file = zzig.fsio.cwd().openFile(io, seg.path, .{}) catch |e| {
+            log.warn("快照：读段失败 {s}（{d} 点）—— 快照将缺这段数据：{s}", .{ seg.path, seg.points, @errorName(e) });
+            return;
+        };
+        defer file.close(io);
+        var hdr: [12]u8 = undefined;
+        if (readFileExact(io, file, &hdr, seg.path, "段头") != hdr.len or !std.mem.eql(u8, hdr[0..8], segment_magic)) {
+            log.warn("快照：段格式非法/截断 {s}（{d} 点）—— 已跳过", .{ seg.path, seg.points });
+            return;
+        }
+        const n_frames = std.mem.readInt(u32, hdr[8..12], .little);
+        var frame: std.ArrayList(u8) = .empty;
+        defer frame.deinit(gpa);
+        var b4: [4]u8 = undefined;
+        var i: u32 = 0;
+        while (i < n_frames) : (i += 1) {
+            if (readFileExact(io, file, &b4, seg.path, "帧长度") != b4.len) {
+                log.warn("快照：段 {s} 第 {d}/{d} 帧长度头缺失，快照将缺后续数据", .{ seg.path, i + 1, n_frames });
+                return;
+            }
+            const flen = std.mem.readInt(u32, &b4, .little);
+            if (flen == 0 or flen > (1 << 26)) {
+                log.warn("快照：段 {s} 第 {d}/{d} 帧长度非法（{d} 字节），快照将缺后续数据", .{ seg.path, i + 1, n_frames, flen });
+                return;
+            }
+            frame.clearRetainingCapacity();
+            frame.resize(gpa, flen) catch |e| {
+                log.err("快照：段 {s} 第 {d}/{d} 帧分配 {d} 字节出错：{s}", .{ seg.path, i + 1, n_frames, flen, @errorName(e) });
+                return;
+            };
+            if (readFileExact(io, file, frame.items, seg.path, "帧内容") != flen) {
+                log.warn("快照：段 {s} 第 {d}/{d} 帧内容不完整，快照将缺后续数据", .{ seg.path, i + 1, n_frames });
+                return;
+            }
+            out.appendSlice(gpa, &b4) catch |e| {
+                log.err("快照：段 {s} 帧长度追写到快照缓冲失败：{s}", .{ seg.path, @errorName(e) });
+                return;
+            };
+            out.appendSlice(gpa, frame.items) catch |e| {
+                log.err("快照：段 {s} 第 {d}/{d} 帧（{d} 字节）追写到快照缓冲失败：{s}", .{ seg.path, i + 1, n_frames, flen, @errorName(e) });
+                return;
+            };
+        }
+    }
+
     /// 快照序列化：每块编一条 insert_batch 命令（前面带 u32 长度），恢复时喂回 applyCommand 即可
     /// 第49轮：已落盘的段（SST）也算快照内容（帧原样拷入；恢复后全在内存，可再次落盘）
     pub fn writeSnapshot(self: *const Engine, gpa: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
         for (self.order.items) |t| {
             if (t.segments.items.len > 0) {
                 if (self.io) |io| {
-                    for (t.segments.items) |*sg| {
-                        const data = zzig.fsio.readFileAlloc(io, self.gpa, sg.path, 1 << 31) catch |e| {
-                            log.warn("快照：读段失败 {s}（{d} 点）—— 快照将缺这段数据：{s}", .{ sg.path, sg.points, @errorName(e) });
-                            continue;
-                        };
-                        defer self.gpa.free(data);
-                        if (data.len < 12 or !std.mem.eql(u8, data[0..8], segment_magic)) {
-                            log.warn("快照：段格式非法 {s}（{d} 字节）—— 已跳过", .{ sg.path, data.len });
-                            continue;
-                        }
-                        const n_frames = std.mem.readInt(u32, data[8..12], .little);
-                        var p: usize = 12;
-                        var i: u32 = 0;
-                        while (i < n_frames) : (i += 1) {
-                            if (p + 4 > data.len) break;
-                            const flen = std.mem.readInt(u32, data[p..][0..4], .little);
-                            if (p + 4 + flen > data.len) break;
-                            try out.appendSlice(gpa, data[p .. p + 4 + flen]);
-                            p += 4 + flen;
-                        }
-                    }
+                    for (t.segments.items) |*sg| self.appendSegmentFrames(io, sg, gpa, out);
+                } else {
+                    log.warn("快照：引擎 IO 未初始化，表 {s} 的 {d} 个段未写入快照", .{ t.name, t.segments.items.len });
                 }
             }
             var it = t.iterFrom(0);
@@ -1731,20 +1959,20 @@ pub const Engine = struct {
         const t = self.tables.get(table) orelse return null;
         if (limit == 0) return 0;
         var added: usize = 0;
-        // 第49轮：段里的旧数据优先输出（段比内存旧）
+        // 第49轮：段里的旧数据优先输出（段比内存旧）—— 第50轮流式读
         if (t.segments.items.len > 0) {
-            var pts: std.ArrayList(Point) = .empty;
-            defer pts.deinit(self.gpa);
-            for (t.segments.items) |*sg| {
+            seg_loop: for (t.segments.items) |*sg| {
                 if (added >= limit) break;
                 if (sg.max_ts < since or sg.min_ts > until) continue;
-                pts.clearRetainingCapacity();
-                if (!self.readSegmentPoints(sg, &pts)) continue;
-                for (pts.items) |p| {
-                    if (p.ts < since or p.ts > until) continue;
-                    if (added >= limit) break;
-                    try out.append(self.gpa, p);
-                    added += 1;
+                var rd = self.segmentReader(sg) orelse continue;
+                defer rd.deinit();
+                while (rd.next()) |rows| {
+                    for (rows) |p| {
+                        if (p.ts < since or p.ts > until) continue;
+                        try out.append(self.gpa, p);
+                        added += 1;
+                        if (added >= limit) break :seg_loop;
+                    }
                 }
             }
         }
@@ -2637,4 +2865,173 @@ test "SST：未配置段存储时 flushToSegment 明确报错（不静默成功�
     try eng.applyCommand(cmd.items);
     // 没调 enableSegments → io 未设 → NoIo（先于表存在性检查）
     try std.testing.expectError(error.NoIo, eng.flushToSegment("t", 100));
+}
+
+test "SST：自动落盘（keep-last）—— 尾块留内存、段+内存一致；写盘期间表变化则放弃" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sx-sst-3";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+
+    // 3000 点 = 6 个块（5×512 + 440）
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..3000) |i| {
+        try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i % 17) });
+    }
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "auto_sst", pts.items);
+    try eng.applyCommand(cmd.items);
+    const agg0 = eng.aggregate("auto_sst", 0, 100_000).?;
+    try std.testing.expectEqual(@as(usize, 3000), agg0.count);
+
+    // 表不存在 → null；keep 比块数多 → 没块可落
+    try std.testing.expect((try eng.prepareSegmentKeepLast("no_such", 1, 1024)) == null);
+    var none = (try eng.prepareSegmentKeepLast("auto_sst", 8, 1024)).?;
+    try std.testing.expectEqual(@as(usize, 0), none.blocks);
+    none.deinit(gpa);
+
+    // keep_blocks=2 → 落最前 4 块（2048 点），内存余 2 块（952 点）
+    var prep = (try eng.prepareSegmentKeepLast("auto_sst", 2, 1024)).?;
+    defer prep.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 4), prep.blocks);
+    try std.testing.expectEqual(@as(usize, 2048), prep.points);
+    try std.testing.expectEqual(@as(i64, 0), prep.min_ts);
+    try std.testing.expectEqual(@as(i64, 2047), prep.max_ts);
+    const path = try Engine.writeSegmentFile(gpa, io, dir, "auto_sst", &prep);
+    try std.testing.expect(eng.commitSegment("auto_sst", &prep, path));
+    const t = eng.getTable("auto_sst").?;
+    try std.testing.expectEqual(@as(usize, 952), t.rowCount());
+    try std.testing.expectEqual(@as(usize, 1), t.segments.items.len);
+    try std.testing.expectEqual(@as(usize, 2048), t.segPoints());
+    // 段 + 内存聚合一致（段走流式读）
+    const agg1 = eng.aggregate("auto_sst", 0, 100_000).?;
+    try std.testing.expectEqual(agg0.count, agg1.count);
+    try std.testing.expectEqual(agg0.sum, agg1.sum);
+    try std.testing.expectEqual(agg0.min, agg1.min);
+    try std.testing.expectEqual(agg0.max, agg1.max);
+    try std.testing.expectEqual(agg0.first_ts, agg1.first_ts);
+    try std.testing.expectEqual(agg0.last_ts, agg1.last_ts);
+
+    // 落盘后继续写（追加到内存尾块）→ 总数仍对
+    var one: std.ArrayList(u8) = .empty;
+    defer one.deinit(gpa);
+    try encodeInsert(gpa, &one, "auto_sst", 3000, 5.0);
+    try eng.applyCommand(one.items);
+    try std.testing.expectEqual(@as(usize, 953), t.rowCount());
+    try std.testing.expectEqual(@as(usize, 3001), eng.aggregate("auto_sst", 0, 100_000).?.count);
+
+    // 写盘期间表变化（gen 变了）→ commit 必须放弃：内存不摘块、刚写的文件删掉
+    var prep2 = (try eng.prepareSegmentKeepLast("auto_sst", 1, 1024)).?;
+    defer prep2.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), prep2.blocks);
+    const path2 = try Engine.writeSegmentFile(gpa, io, dir, "auto_sst", &prep2);
+    try std.testing.expect(zzig.fsio.exists(io, path2));
+    try eng.applyCommand(one.items); // 再写一点 → gen+1
+    try std.testing.expect(!eng.commitSegment("auto_sst", &prep2, path2));
+    try std.testing.expect(!zzig.fsio.exists(io, path2));
+    try std.testing.expectEqual(@as(usize, 1), t.segments.items.len);
+    try std.testing.expectEqual(@as(usize, 954), t.rowCount());
+}
+
+test "SST：DROP_TABLE 删除段文件（不再残留 sst 目录里的孤儿文件）" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sx-sst-4";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..1500) |i| {
+        try pts.append(gpa, .{ .ts = @intCast(i), .value = 1.0 });
+    }
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "drop_sst", pts.items);
+    try eng.applyCommand(cmd.items);
+
+    // 前 2 块（0..1023）= 1024 点落盘
+    try std.testing.expectEqual(@as(usize, 1024), (try eng.flushToSegment("drop_sst", 1024)).?);
+    const seg_path = try gpa.dupe(u8, eng.getTable("drop_sst").?.segments.items[0].path);
+    defer gpa.free(seg_path);
+    try std.testing.expect(zzig.fsio.exists(io, seg_path));
+
+    // 走命令路径（op_drop_table）删表 → 段文件必须一起删
+    var drop: std.ArrayList(u8) = .empty;
+    defer drop.deinit(gpa);
+    try encodeDropTable(gpa, &drop, "drop_sst");
+    try eng.applyCommand(drop.items);
+    try std.testing.expect(eng.getTable("drop_sst") == null);
+    try std.testing.expect(!zzig.fsio.exists(io, seg_path));
+}
+
+test "SST：段文件被截断时流式读只 warn 不崩（已读部分仍返回）" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sx-sst-5";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..2000) |i| {
+        try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i % 7) });
+    }
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "bad_sst", pts.items);
+    try eng.applyCommand(cmd.items);
+
+    // 前 2 块（1024 点）落盘 → 段文件 2 帧
+    try std.testing.expectEqual(@as(usize, 1024), (try eng.flushToSegment("bad_sst", 1024)).?);
+    const seg_path = try gpa.dupe(u8, eng.getTable("bad_sst").?.segments.items[0].path);
+    defer gpa.free(seg_path);
+    const full = try zzig.fsio.readFileAlloc(io, gpa, seg_path, 1 << 20);
+    defer gpa.free(full);
+    // 截掉后半（后面的帧读不全）
+    try zzig.fsio.writeFile(io, seg_path, full[0 .. full.len / 2]);
+
+    // 不崩：内存 976 点 + 段里读得出来的部分
+    const agg = eng.aggregate("bad_sst", 0, 100_000).?;
+    try std.testing.expect(agg.count >= 976);
+    try std.testing.expect(agg.count < 2000);
+    var got: std.ArrayList(Point) = .empty;
+    defer got.deinit(gpa);
+    _ = (try eng.appendRange("bad_sst", 0, 100_000, 5000, &got)).?;
+    try std.testing.expect(got.items.len >= 976);
+    try std.testing.expect(got.items.len < 2000);
+    var buckets: std.ArrayList(Bucket) = .empty;
+    defer buckets.deinit(gpa);
+    try std.testing.expect((try eng.aggregateWindowed("bad_sst", 0, 100_000, 500, &buckets)) != null);
+    var parts: std.ArrayList(Partition) = .empty;
+    defer parts.deinit(gpa);
+    try std.testing.expect((try eng.listPartitions("bad_sst", 500, &parts)) != null);
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(gpa);
+    try eng.writeSnapshot(gpa, &snap);
+    try std.testing.expect(snap.items.len > 0);
 }

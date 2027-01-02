@@ -682,3 +682,121 @@ test "自动 TTL：开启 ttl_ms 后 leader 周期提议 drop_before（1 节点�
     }
     std.debug.print("集成测试：自动 TTL 保留未过期数据（count=1）\n", .{});
 }
+
+test "自动 SST 落盘：内存点数超阈值后落段（查询不变），DROP_TABLE 清掉段文件（1 节点）" {
+    _ = @import("test_options").rerun_nonce;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var port: u16 = 0;
+    {
+        const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var srv = try any.listen(io, .{ .reuse_address = true });
+        port = srv.socket.address.getPort();
+        srv.deinit(io);
+    }
+    const addr = try std.fmt.allocPrint(gpa, "127.0.0.1:{d}", .{port});
+    defer gpa.free(addr);
+    const dir = "zig-test-tmp/sx-it-autosst";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const peers = [_]node_mod.PeerAddr{.{ .id = 1, .addr = addr }};
+    const node: ?*node_mod.Node = try node_mod.Node.start(gpa, io, .{
+        .id = 1,
+        .listen = addr,
+        .peers = &peers,
+        .data_dir = dir,
+        .tick_ms = 20,
+        .wal_sync = .strict,
+        // 第50轮：内存点数 > 1500 就自动落盘，保留 512 点（1 块），100ms 巡检一次
+        .sst_flush_rows = 1500,
+        .sst_check_ms = 100,
+        .sst_keep_rows = 512,
+    });
+    defer if (node) |n| n.stop();
+
+    const cc = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addr };
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const r = ctl(x.io, x.addr, "STATUS") catch return false;
+            defer gpa.free(r);
+            return std.mem.indexOf(u8, r, "role=leader") != null;
+        }
+    }.p);
+    {
+        const cmd = try std.fmt.allocPrint(gpa, "ADD_NODE 1 {s}", .{addr});
+        defer gpa.free(cmd);
+        const r = try ctl(io, addr, cmd);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    {
+        const r = try ctl(io, addr, "CREATE_VGROUP 1 1");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    try waitUntil(io, 200, cc, struct {
+        fn p(x: @TypeOf(cc)) !bool {
+            const gi = groupInfo(x.io, x.addr, 1) catch return false;
+            return gi.role == .leader;
+        }
+    }.p);
+
+    // 一次 BATCH 写 3000 点（ts = k*10，value = 1 → count=3000 sum=3000）
+    {
+        var cmd: std.ArrayList(u8) = .empty;
+        defer cmd.deinit(gpa);
+        try cmd.appendSlice(gpa, "BATCH sst_auto");
+        for (0..3000) |k| {
+            var buf: [48]u8 = undefined;
+            const part = try std.fmt.bufPrint(&buf, " {d} 1", .{k * 10});
+            try cmd.appendSlice(gpa, part);
+        }
+        const r = try ctl(io, addr, cmd.items);
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+
+    // 等自动落盘：SHOW_TABLES 里 segs ≥ 1 且 mem_rows < 3000
+    const sc = struct { io: std.Io, addr: []const u8 }{ .io = io, .addr = addr };
+    try waitUntil(io, 200, sc, struct {
+        fn p(x: @TypeOf(sc)) !bool {
+            const r = ctl(x.io, x.addr, "SHOW_TABLES 1") catch return false;
+            defer gpa.free(r);
+            if (std.mem.indexOf(u8, r, "rows=3000") == null) return false;
+            if (std.mem.indexOf(u8, r, "segs=") == null) return false;
+            return std.mem.indexOf(u8, r, "segs=0") == null and std.mem.indexOf(u8, r, "mem_rows=3000") == null;
+        }
+    }.p);
+    {
+        const r = try ctl(io, addr, "SHOW_TABLES 1");
+        defer gpa.free(r);
+        std.debug.print("集成测试：自动 SST 落盘 → {s}\n", .{r});
+    }
+    // 落盘后查询仍一致（段 + 内存）
+    {
+        const r = try ctl(io, addr, "AGG sst_auto 0 100000");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.indexOf(u8, r, "count=3000") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r, "sum=3000") != null);
+    }
+
+    // DROP_TABLE：段文件也要一起删掉（sst 目录清空）
+    {
+        const r = try ctl(io, addr, "DROP_TABLE sst_auto");
+        defer gpa.free(r);
+        try std.testing.expect(std.mem.startsWith(u8, r, "OK"));
+    }
+    const sst_dir_path = dir ++ "/group-1/sst";
+    var left: usize = 0;
+    if (zzig.fsio.openDirIterable(io, sst_dir_path)) |d0| {
+        var d = d0;
+        defer d.close(io);
+        var it = d.iterate();
+        while (it.next(io) catch null) |_| left += 1;
+    } else |_| {}
+    try std.testing.expectEqual(@as(usize, 0), left);
+    std.debug.print("集成测试：DROP_TABLE 后 sst 目录无残留（{s}）\n", .{sst_dir_path});
+}
