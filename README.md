@@ -13,8 +13,8 @@ Zig 0.17.1 实现的高性能时序数据库（架构对标 TDengine 3.0：内�
 - 快照 + WAL 截断、LZ 载荷压缩（等步长时间戳 + 值列 varint）、TTL 保留期删除 / 删表（`DROP_BEFORE` / `DROP_TABLE`）
 - 时序引擎：分块内存表（512 点/块）、时间窗聚合 INTERVAL、时间分区 + 分区级 TTL、SST 段落盘
   （手工 `FLUSH_SST` 或自动 `--sst-flush-rows`）、删表同步清段文件、段查询流式读
-- 查询加速：**块级 / 段级 / 帧级预聚合摘要**（每列 count/sum/min/max，整块·整段·整帧命中即 O(1) 合并，块内容一变摘要失效；**段摘要与帧摘要随段文件落盘**，冷启动 / 重启后首查直接读摘要、不解码数据）；**窗口聚合 INTERVAL 同样走下推**（块 / 整段 / 整帧落在同一桶即 O(1) 合并，不再逐点扫）、`SELECT count(*)` 走 O(1) 表计数、列掩码只解码所需列（列式 SST）
-- 一键回归 `tools/regression.ps1`：构建 + 86 个单元测试 + 12 个真实 TCP 集成测试 + bench 冒烟
+- 查询加速：**块级 / 段级 / 帧级预聚合摘要**（每列 count/sum/min/max，整块·整段·整帧命中即 O(1) 合并，块内容一变摘要失效；**段摘要与帧摘要随段文件落盘**，冷启动 / 重启后首查直接读摘要、不解码数据）；**窗口聚合 INTERVAL 同样走下推**（块 / 整段 / 整帧落在同一桶即 O(1) 合并，不再逐点扫；**跨桶帧只解桶边界所在的 64 点子块**，其余子块用子块摘要 —— §73 实测 1 亿点 99%SST 窗口聚合 366→166ms）、`SELECT count(*)` 走 O(1) 表计数、列掩码只解码所需列（列式 SST）
+- 一键回归 `tools/regression.ps1`：构建 + 87 个单元测试 + 12 个真实 TCP 集成测试 + bench 冒烟
 - SQL 聚合函数：`count / sum / avg / min / max` + **`first(v)` / `last(v)`**（最早 / 最晚时间点处的值）+ **`stddev(v)`**（总体标准差） + **`count(distinct v)`**（不重复值个数，哈希去重，内存 ∝ 不同值个数；不支持 INTERVAL） + **`SELECT DISTINCT v FROM t`**（去重后按值升序，LIMIT/OFFSET 作用在去重后的值上）；带 `first/last/stddev` 的查询需要逐点细节 → 会跳过摘要走解码，**普通聚合不受影响**
 - SQL 排序分页：`ORDER BY ts [ASC|DESC]` + `LIMIT n [OFFSET m]`（`DESC` 也支持 `INTERVAL` 桶倒序与单行聚合；`LAST_ROW(*)` 是语法糖 = `SELECT * ORDER BY ts DESC LIMIT 1`）（`DESC` 走**尾部取行**：内存块倒着走、段用环形缓冲取尾，来源按 max_ts 从新到旧处理，内存够就不碰段）
 - SST 值列压缩：raw / XOR / 整数差 / **十进制量化差**（`cenc_scaled`：`20.35` 这类两位小数的传感器值 → 整数差 varint，无损校验 `round(v·10^e)/10^e == v` 位级相等才用）
@@ -106,7 +106,7 @@ SQL 子集（关键字大小写不敏感，与上面的数据命令走同一套�
 `--ttl-partition-ms=<w>`（> 0 时 cutoff 对齐分区起点，只删整分区）。
 
 SST 落盘（冷数据出内存）：`FLUSH_SST <table> <cutoff_ts>` 把 `ts < cutoff` 的整块压成段文件
-（`<group_dir>/sst/<table>.<min_ts>.sst`，**v4 列式段**：段头 SXSST004 + **段级列摘要区**（`u64 file_len` + 每列 count/sum/min/max）+ **帧级列摘要区**（每帧 max_ts + 每列 sum/min/max，供窗口聚合按帧跳过解码）+ 帧目录 + 每帧每列独立压缩（时间戳二阶差分 varint / 整数列差分 varint / 浮点列 Gorilla 风格 XOR），查询时按列掩码只解码所需列；摘要区带文件长度校验，不匹配就丢弃摘要回退逐帧解码；老 v1 行式 / v2 / v3 列式段仍可读）并从内存移除；
+（`<group_dir>/sst/<table>.<min_ts>.sst`，**v5 列式段**：段头 SXSST005 + **段级列摘要区**（`u64 file_len` + 每列 count/sum/min/max）+ **帧级列摘要区**（每帧 max_ts + 每列 sum/min/max，供窗口聚合按帧跳过解码）+ 帧目录 + 每帧每列独立压缩（时间戳二阶差分 varint / 整数列差分 varint / 浮点列 Gorilla 风格 XOR / **值列按 64 点子块切分**（每子块带 sum/min/max 摘要）），查询时按列掩码只解码所需列；摘要区带文件长度校验，不匹配就丢弃摘要回退逐帧解码；老 v1 行式 / v2 / v3 / v4 列式段仍可读）并从内存移除；
 聚合 / 区间查询 / 窗口聚合 / 分区视图 / 快照都会自动合并段内数据（**流式读**，不把整段读进内存），
 重启或主从切换不丢；`DROP_TABLE` 会把该表的段文件一并删掉。
 

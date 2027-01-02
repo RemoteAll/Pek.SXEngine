@@ -1389,6 +1389,18 @@ pub const cenc_int_delta: u8 = 2; // 值列: 精确整数差 zigzag varint
 pub const cenc_scaled: u8 = 3;
 /// cenc_scaled 的量化档位：10^e（e = 0..6）
 const scaled_pow10 = [_]f64{ 1, 10, 100, 1000, 10000, 100000, 1000000 };
+/// 第73轮（窗口聚合·子块级下推）：v5 段的值列 blob 变成**按子块切分的复合 blob** ——
+/// 每 `sub_pts` 点一个子块（各自独立选编码、各自存 sum/min/max）：
+/// `[cenc_chunked][u16 nsub][子块摘要 nsub×24B (sum,min,max)][子块长度 nsub×4B][子块 blob…]`
+/// 好处：窗口聚合遇到**跨桶帧**时只解码桶边界所在的子块（≤2 块 = 128 点），其余子块直接用摘要
+///（原来要整帧 512 点全部解码；§69 实测 99%SST 的 agg_win 366ms 里 317ms 就是它）
+pub const cenc_chunked: u8 = 4;
+/// 子块大小（点数）：64 点 → 512 点的块 = 8 个子块
+pub const sub_pts: usize = 64;
+/// 子块摘要里每块的字节数：sum f64 + min f64 + max f64
+const sub_stat_bytes: usize = 24;
+/// 第73轮：段格式 v5 = v4 全部 + 值列子块编码（布局与 v4 一致，只是值列 blob 可能是 cenc_chunked）
+pub const segment_magic_v5 = "SXSST005";
 
 /// 一个已落盘、已从内存移除的段：只存元数据，点数据在 `path` 里
 pub const Segment = struct {
@@ -1741,7 +1753,124 @@ fn decodeValBlob(data: []const u8, count: usize, out: []f64) !void {
             }
             if (pos != payload.len) return error.BadSegment;
         },
+        cenc_chunked => {
+            // 第73轮：子块复合 blob → 逐子块解回（整帧解码用；只取一段时看 aggChunkedRange）
+            if (data.len < 3) return error.BadSegment;
+            const nsub: usize = std.mem.readInt(u16, data[1..3], .little);
+            if (nsub != (count + sub_pts - 1) / sub_pts) return error.BadSegment;
+            const hdr: usize = 3 + nsub * (sub_stat_bytes + 4);
+            if (data.len < hdr) return error.BadSegment;
+            var off: usize = hdr;
+            var sb: usize = 0;
+            while (sb < nsub) : (sb += 1) {
+                const lo = sb * sub_pts;
+                const hi = @min(count, lo + sub_pts);
+                const len = std.mem.readInt(u32, data[3 + nsub * sub_stat_bytes + sb * 4 ..][0..4], .little);
+                if (off + len > data.len) return error.BadSegment;
+                try decodeValBlob(data[off .. off + len], hi - lo, out[lo..hi]);
+                off += len;
+            }
+            if (off != data.len) return error.BadSegment;
+        },
         else => return error.BadSegment,
+    }
+}
+
+/// 第73轮：子块复合 blob 的 [i0, i1) 区间聚合（sum/min/max）——
+/// **整子块命中就直接用摘要**（不解码），只有边界子块才 decodeValBlob（每帧最多 2 块）。
+const SubRange = struct { sum: f64 = 0, min: f64 = 0, max: f64 = 0 };
+
+fn aggChunkedRange(data: []const u8, count: usize, ia: usize, ib: usize) !SubRange {
+    if (data.len < 3 or data[0] != cenc_chunked) return error.BadSegment;
+    if (ia >= ib or ib > count or count == 0) return error.BadSegment;
+    const nsub: usize = std.mem.readInt(u16, data[1..3], .little);
+    if (nsub != (count + sub_pts - 1) / sub_pts) return error.BadSegment;
+    const hdr: usize = 3 + nsub * (sub_stat_bytes + 4);
+    if (data.len < hdr) return error.BadSegment;
+    var acc: SubRange = .{};
+    var have = false;
+    var off: usize = hdr;
+    var sb: usize = 0;
+    while (sb < nsub) : (sb += 1) {
+        const lo = sb * sub_pts;
+        const hi = @min(count, lo + sub_pts);
+        const len = std.mem.readInt(u32, data[3 + nsub * sub_stat_bytes + sb * 4 ..][0..4], .little);
+        if (off + len > data.len) return error.BadSegment;
+        if (hi <= ia or lo >= ib) {
+            off += len;
+            continue;
+        }
+        if (lo >= ia and hi <= ib) {
+            const so = 3 + sb * sub_stat_bytes;
+            const sm: f64 = @bitCast(std.mem.readInt(u64, data[so..][0..8], .little));
+            const mn: f64 = @bitCast(std.mem.readInt(u64, data[so + 8 ..][0..8], .little));
+            const mx: f64 = @bitCast(std.mem.readInt(u64, data[so + 16 ..][0..8], .little));
+            acc.sum += sm;
+            if (!have) {
+                acc.min = mn;
+                acc.max = mx;
+                have = true;
+            } else {
+                if (mn < acc.min) acc.min = mn;
+                if (mx > acc.max) acc.max = mx;
+            }
+        } else {
+            var tmp: [sub_pts]f64 = undefined;
+            const sc = hi - lo;
+            try decodeValBlob(data[off .. off + len], sc, tmp[0..sc]);
+            const a: usize = if (ia > lo) ia - lo else 0;
+            const b: usize = if (ib < hi) ib - lo else sc;
+            var k = a;
+            while (k < b) : (k += 1) {
+                const x = tmp[k];
+                acc.sum += x;
+                if (!have) {
+                    acc.min = x;
+                    acc.max = x;
+                    have = true;
+                } else {
+                    if (x < acc.min) acc.min = x;
+                    if (x > acc.max) acc.max = x;
+                }
+            }
+        }
+        off += len;
+    }
+    if (!have) return error.BadSegment;
+    return acc;
+}
+
+/// 第73轮：把值列切成子块、逐块独立编码 + 每块记 sum/min/max
+fn encodeValBlobChunked(gpa: std.mem.Allocator, out: *std.ArrayList(u8), v: []const f64) !void {
+    out.clearRetainingCapacity();
+    const nsub: usize = (v.len + sub_pts - 1) / sub_pts;
+    const hdr: usize = 3 + nsub * (sub_stat_bytes + 4);
+    try out.resize(gpa, hdr);
+    @memset(out.items[0..hdr], 0);
+    out.items[0] = cenc_chunked;
+    std.mem.writeInt(u16, out.items[1..3], @intCast(nsub), .little);
+    var tmp: std.ArrayList(u8) = .empty;
+    defer tmp.deinit(gpa);
+    var sb: usize = 0;
+    while (sb < nsub) : (sb += 1) {
+        const lo = sb * sub_pts;
+        const hi = @min(v.len, lo + sub_pts);
+        const sl = v[lo..hi];
+        try encodeValBlob(gpa, &tmp, sl);
+        var mn = sl[0];
+        var mx = sl[0];
+        var sm: f64 = 0;
+        for (sl) |x| {
+            sm += x;
+            if (x < mn) mn = x;
+            if (x > mx) mx = x;
+        }
+        const so = 3 + sb * sub_stat_bytes;
+        std.mem.writeInt(u64, out.items[so..][0..8], @bitCast(sm), .little);
+        std.mem.writeInt(u64, out.items[so + 8 ..][0..8], @bitCast(mn), .little);
+        std.mem.writeInt(u64, out.items[so + 16 ..][0..8], @bitCast(mx), .little);
+        std.mem.writeInt(u32, out.items[3 + nsub * sub_stat_bytes + sb * 4 ..][0..4], @intCast(tmp.items.len), .little);
+        try out.appendSlice(gpa, tmp.items);
     }
 }
 
@@ -1761,6 +1890,8 @@ const ColumnSegmentReader = struct {
     /// 第64轮：v4 段的帧摘要区（`nframes * (frame_stat_hdr + ncols*frame_stat_col)` 字节）；v2/v3 为空
     frame_stats: std.ArrayList(u8) = .empty,
     blob: std.ArrayList(u8) = .empty,
+    /// 第73轮：子块快路径里单独读 ts 列 blob（不动 self.blob 的值列内容）
+    ts_blob: std.ArrayList(u8) = .empty,
     ts: std.ArrayList(i64) = .empty,
     vals: [max_cols]std.ArrayList(f64) = .{ .empty, .empty, .empty, .empty },
     broken: bool = false,
@@ -1770,6 +1901,7 @@ const ColumnSegmentReader = struct {
         self.dir.deinit(self.eng.gpa);
         self.frame_stats.deinit(self.eng.gpa);
         self.blob.deinit(self.eng.gpa);
+        self.ts_blob.deinit(self.eng.gpa);
         self.ts.deinit(self.eng.gpa);
         for (&self.vals) |*v| v.deinit(self.eng.gpa);
     }
@@ -1805,6 +1937,82 @@ const ColumnSegmentReader = struct {
             .min = @bitCast(std.mem.readInt(u64, self.frame_stats.items[cso + 8 ..][0..8], .little)),
             .max = @bitCast(std.mem.readInt(u64, self.frame_stats.items[cso + 16 ..][0..8], .little)),
         } };
+    }
+
+    /// 第73轮（窗口聚合·子块级下推）：当前帧**跨桶**（整帧摘要用不上）时的快路径 ——
+    /// v5 段的值列是按 `sub_pts`(64) 点切的复合 blob（每子块带 sum/min/max）：
+    /// 桶内的整子块直接用摘要、只有桶边界所在的子块才解码（每帧 ≤2 块 = 128 点，原来要整帧 512 点）。
+    /// 返回 false = 不适用（不是子块编码 / 帧太小 / 不在区间内 / 数据坏）→ 调用方照旧 `next()` 整帧解码。
+    /// 只在 `need_bounds == false` 时可用（子块摘要里没有首末值与平方和）。
+    fn consumeChunkedWindowed(
+        self: *ColumnSegmentReader,
+        since: i64,
+        until: i64,
+        window_ms: i64,
+        col: u8,
+        out: *std.ArrayList(Bucket),
+    ) !bool {
+        if (self.broken or self.frame_idx >= self.nframes) return false;
+        if (col >= self.ncols) return false;
+        const fi: usize = self.frame_idx;
+        const eoff: usize = fi * self.entry_size;
+        if (eoff + self.entry_size > self.dir.items.len) return false;
+        const count: usize = std.mem.readInt(u32, self.dir.items[eoff + 8 ..][0..4], .little);
+        if (count <= sub_pts or count > max_batch_rows) return false;
+        // 值列 blob（槽 = 1 + col）
+        const vso: usize = eoff + 12 + (1 + @as(usize, col)) * 12;
+        const voff = std.mem.readInt(u64, self.dir.items[vso..][0..8], .little);
+        const vlen = std.mem.readInt(u32, self.dir.items[vso + 8 ..][0..4], .little);
+        self.blob.resize(self.eng.gpa, vlen) catch return false;
+        if (vlen > 0) {
+            const got = self.file.readPositionalAll(self.io, self.blob.items, voff) catch return false;
+            if (got != vlen) return false;
+        }
+        if (self.blob.items.len < 3 or self.blob.items[0] != cenc_chunked) return false;
+        // ts 列（槽 0）
+        const tso: usize = eoff + 12;
+        const toff = std.mem.readInt(u64, self.dir.items[tso..][0..8], .little);
+        const tlen = std.mem.readInt(u32, self.dir.items[tso + 8 ..][0..4], .little);
+        self.ts_blob.resize(self.eng.gpa, tlen) catch return false;
+        if (tlen > 0) {
+            const got = self.file.readPositionalAll(self.io, self.ts_blob.items, toff) catch return false;
+            if (got != tlen) return false;
+        }
+        self.ts.resize(self.eng.gpa, count) catch return false;
+        decodeTsBlob(self.ts_blob.items, count, self.ts.items) catch return false;
+        const ts = self.ts.items;
+        if (ts[0] > until or ts[count - 1] < since) return false; // 整帧在区间外 → 交回 next()
+        const mark = out.items.len;
+        var i: usize = 0;
+        while (i < count) {
+            const t0 = ts[i];
+            if (t0 < since or t0 > until) {
+                i += 1;
+                continue;
+            }
+            const bo = Engine.bucketOf(t0, since, window_ms) orelse {
+                i += 1;
+                continue;
+            };
+            var j = i;
+            while (j < count and ts[j] <= until and ts[j] < bo.end) j += 1;
+            const sr = aggChunkedRange(self.blob.items, count, i, j) catch {
+                // 子块数据坏了 → 回滚已追加的桶，交回整帧解码（那边会 warn + 标 broken）
+                out.items.len = mark;
+                return false;
+            };
+            try out.append(self.eng.gpa, .{ .start_ts = bo.bs, .agg = .{
+                .count = j - i,
+                .sum = sr.sum,
+                .min = sr.min,
+                .max = sr.max,
+                .first_ts = ts[i],
+                .last_ts = ts[j - 1],
+            } });
+            i = j;
+        }
+        self.frame_idx += 1;
+        return true;
     }
 
     fn sliceVals(self: *const ColumnSegmentReader) [max_cols][]const f64 {
@@ -1912,6 +2120,21 @@ const SegReader = union(enum) {
         return switch (self.*) {
             .v1 => null,
             .v2 => |*r| r.tryStatFrame(since, until, window_ms, col),
+        };
+    }
+
+    /// 第73轮：子块级跨桶帧快路径（只有 v5 段有；其余返回 false）
+    fn consumeChunkedWindowed(
+        self: *SegReader,
+        since: i64,
+        until: i64,
+        window_ms: i64,
+        col: u8,
+        out: *std.ArrayList(Bucket),
+    ) !bool {
+        return switch (self.*) {
+            .v1 => false,
+            .v2 => |*r| try r.consumeChunkedWindowed(since, until, window_ms, col, out),
         };
     }
 };
@@ -2529,7 +2752,7 @@ pub const Engine = struct {
         const data_start: usize = dir_off + nframes * entry_size;
         try prep.buf.resize(self.gpa, data_start);
         @memset(prep.buf.items, 0);
-        @memcpy(prep.buf.items[0..8], segment_magic_v4);
+        @memcpy(prep.buf.items[0..8], segment_magic_v5); // 第73轮：v5（值列子块）
         prep.buf.items[8] = @intCast(ncols);
         std.mem.writeInt(u32, prep.buf.items[12..16], @intCast(nframes), .little);
 
@@ -2594,7 +2817,11 @@ pub const Engine = struct {
                         std.mem.writeInt(u64, prep.buf.items[cso + 8 ..][0..8], @bitCast(mn), .little);
                         std.mem.writeInt(u64, prep.buf.items[cso + 16 ..][0..8], @bitCast(mx), .little);
                     }
-                    try encodeValBlob(self.gpa, &blob, col_buf.items);
+                    // 第73轮：够长就按 64 点子块切分（每块独立编码 + 子块摘要）→ 跨桶帧只解边界子块
+                    if (col_buf.items.len > sub_pts)
+                        try encodeValBlobChunked(self.gpa, &blob, col_buf.items)
+                    else
+                        try encodeValBlob(self.gpa, &blob, col_buf.items);
                 }
                 const off: u64 = prep.buf.items.len;
                 const so = eoff + 12 + slot * 12;
@@ -2746,7 +2973,8 @@ pub const Engine = struct {
         const is_v2 = std.mem.eql(u8, hdr[0..8], segment_magic_v2);
         const is_v3 = std.mem.eql(u8, hdr[0..8], segment_magic_v3);
         const is_v4 = std.mem.eql(u8, hdr[0..8], segment_magic_v4);
-        if (is_v2 or is_v3 or is_v4) {
+        const is_v5 = std.mem.eql(u8, hdr[0..8], segment_magic_v5); // 第73轮
+        if (is_v2 or is_v3 or is_v4 or is_v5) {
             // 第58轮（列式 SST）：按列区域 + 逐列编码（第63轮：v3 头后多一段列级摘要）
             const ncols = hdr[8];
             if (ncols == 0 or ncols > max_cols) {
@@ -2755,7 +2983,7 @@ pub const Engine = struct {
                 return null;
             }
             const nframes = std.mem.readInt(u32, hdr[12..16], .little);
-            if (is_v3 or is_v4) {
+            if (is_v3 or is_v4 or is_v5) {
                 // 跳过摘要区（8 字节 file_len + ncols × 32 字节）；读目录是顺序读，必须先吃掉这段
                 var skip: [seg_stat_hdr + max_cols * seg_stat_bytes]u8 = undefined;
                 const slen: usize = seg_stat_hdr + @as(usize, ncols) * seg_stat_bytes;
@@ -2775,8 +3003,8 @@ pub const Engine = struct {
                 .want = want,
                 .entry_size = 12 + (1 + @as(usize, ncols)) * 12,
             };
-            if (is_v4) {
-                // 第64轮：v4 在段级摘要区之后紧跟帧摘要区（每帧 max_ts + 每列 sum/min/max）
+            if (is_v4 or is_v5) {
+                // 第64轮：v4 在段级摘要区之后紧跟帧摘要区（每帧 max_ts + 每列 sum/min/max）；v5 同布局
                 const fsz: usize = frame_stat_hdr + @as(usize, ncols) * frame_stat_col;
                 const flen: usize = @as(usize, nframes) * fsz;
                 if (flen > (1 << 26)) {
@@ -3385,7 +3613,8 @@ pub const Engine = struct {
         if (readFileExact(io, file, &hdr, sg.path, "段头") != hdr.len) return false;
         const is_v3s = std.mem.eql(u8, hdr[0..8], segment_magic_v3);
         const is_v4s = std.mem.eql(u8, hdr[0..8], segment_magic_v4);
-        if (!is_v3s and !is_v4s) return false; // v1/v2：没有摘要区
+        const is_v5s = std.mem.eql(u8, hdr[0..8], segment_magic_v5); // 第73轮
+        if (!is_v3s and !is_v4s and !is_v5s) return false; // v1/v2：没有摘要区
         const ncols = hdr[8];
         if (ncols == 0 or ncols > max_cols) return false;
         var sbuf: [seg_stat_hdr + max_cols * seg_stat_bytes]u8 = undefined;
@@ -3829,6 +4058,14 @@ pub const Engine = struct {
                         } });
                         merged = true;
                         continue;
+                    }
+                    // 第73轮（窗口聚合·子块级）：跨桶帧 → 只解桶边界子块，其余子块用摘要（need_bounds 时不适用）
+                    if (!need_bounds) {
+                        const used = rd.consumeChunkedWindowed(since, until, window_ms, col, out) catch false;
+                        if (used) {
+                            merged = true;
+                            continue;
+                        }
                     }
                     const fr = rd.next() orelse break;
                     if (fr.len == 0) continue;
@@ -6444,7 +6681,7 @@ test "第63轮 v3 段：段头带列级摘要（重启后首查直接读摘要�
     defer gpa.free(data);
 
     // 布局：magic v3 + ncols + 摘要区 [u64 file_len][count/sum/min/max]
-    try std.testing.expectEqualStrings(segment_magic_v4, data[0..8]); // 第64轮：v4（段级摘要 + 帧级摘要）
+    try std.testing.expectEqualStrings(segment_magic_v5, data[0..8]); // 第73轮：v5（v4 + 值列子块）
     try std.testing.expectEqual(@as(u8, 1), data[8]); // ncols
     try std.testing.expectEqual(@as(u64, data.len), std.mem.readInt(u64, data[20..][0..8], .little));
     const st_cnt = std.mem.readInt(u64, data[20 + seg_stat_hdr ..][0..8], .little);
@@ -6677,7 +6914,7 @@ test "第58轮 列式 SST：段文件按列存 + 逐列压缩 + 只读所需列 
     // 段文件是 v2（列式）且比原始行式小
     const data = try zzig.fsio.readFileAlloc(io, gpa, sg.path, 1 << 30);
     defer gpa.free(data);
-    try std.testing.expectEqualStrings(segment_magic_v4, data[0..8]); // 第64轮：v4（段级摘要 + 帧级摘要）
+    try std.testing.expectEqualStrings(segment_magic_v5, data[0..8]); // 第73轮：v5（v4 + 值列子块）
     try std.testing.expectEqual(@as(u8, 3), data[8]); // ncols
     const raw_bytes: usize = n * (8 + 3 * 8);
     try std.testing.expect(data.len < raw_bytes * 3 / 4); // 逐列压缩生效（整体明显小于行式）
@@ -6688,8 +6925,12 @@ test "第58轮 列式 SST：段文件按列存 + 逐列压缩 + 只读所需列 
         try std.testing.expectEqual(@as(u32, 512), count0);
         const len_ts = std.mem.readInt(u32, data[eoff + 12 + 8 ..][0..4], .little);
         const len_cpu = std.mem.readInt(u32, data[eoff + 24 + 8 ..][0..4], .little);
+        const off_cpu = std.mem.readInt(u64, data[eoff + 24 ..][0..8], .little);
         try std.testing.expect(len_ts < count0 + 64); // 等步长 ts：每点 < 1 字节（含 1 字节 codec + 首值）
-        try std.testing.expect(len_cpu < count0 + 64); // 整数递增列：每点 1 字节
+        // 第73轮：值列 blob 变成「按 64 点子块的复合 blob」→ 首字节是 cenc_chunked，
+        // 长度 = 子块头（3 + 8×(24+4) = 227）+ 各子块数据（原 1B/点）→ 仍远小于 raw（8B/点）
+        try std.testing.expectEqual(cenc_chunked, data[off_cpu]);
+        try std.testing.expect(len_cpu < 227 + count0 + 64 * 3);
     }
 
     // 按列聚合（只读 ts + 该列）必须与内存一致
@@ -6858,4 +7099,134 @@ test "第71轮 DISTINCT：distinctColSet 去重（段/内存一致 + 区间 + �
     set.clearRetainingCapacity();
     _ = try eng.distinctColSet("mt71", 0, 0, 100_000, &set);
     try std.testing.expectEqual(@as(usize, 10), set.count());
+}
+
+test "第73轮 v5 值列子块 + 跨桶帧子块快路径（只解边界子块，结果与内存一致）" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = "zig-test-tmp/sx-sst73";
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var eng = Engine.init(gpa);
+    defer eng.deinit();
+    try eng.enableSegments(io, dir);
+
+    // 1500 点：ts = i，value = i（不同值、可精确求和）→ 3 块（512/512/476）
+    var pts: std.ArrayList(Point) = .empty;
+    defer pts.deinit(gpa);
+    for (0..1500) |i| try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i) });
+    var cmd: std.ArrayList(u8) = .empty;
+    defer cmd.deinit(gpa);
+    try encodeInsertBatch(gpa, &cmd, "t73", pts.items);
+    try eng.applyCommand(cmd.items);
+
+    var buckets: std.ArrayList(Bucket) = .empty;
+    defer buckets.deinit(gpa);
+    // 内存口径（窗口 1000 → 桶 [0,1000) 与 [1000,2000)）
+    _ = try eng.aggregateWindowedColBounds("t73", 0, 0, 100_000, 1000, false, &buckets);
+    try std.testing.expectEqual(@as(usize, 2), buckets.items.len);
+    const mem0_sum = buckets.items[0].agg.sum;
+    const mem1_sum = buckets.items[1].agg.sum;
+
+    // 全落盘（v5 段，值列按 64 点子块切）
+    try std.testing.expectEqual(@as(usize, 1500), (try eng.flushToSegment("t73", 1_000_000)).?);
+    const t = eng.getTable("t73").?;
+    try std.testing.expectEqual(@as(usize, 1), t.segments.items.len);
+
+    // 段文件：第一帧的值列 blob 是 cenc_chunked，且 decodeValBlob 能整帧解回（与内存逐点相等）
+    {
+        const data = try zzig.fsio.readFileAlloc(io, gpa, t.segments.items[0].path, 1 << 24);
+        defer gpa.free(data);
+        try std.testing.expectEqualStrings(segment_magic_v5, data[0..8]);
+        const eoff: usize = 20 + seg_stat_hdr + 1 * seg_stat_bytes + 3 * (frame_stat_hdr + 1 * frame_stat_col);
+        const vso = eoff + 12 + 12; // 槽 1 = 值列
+        const voff = std.mem.readInt(u64, data[vso..][0..8], .little);
+        const vlen = std.mem.readInt(u32, data[vso + 8 ..][0..4], .little);
+        try std.testing.expectEqual(cenc_chunked, data[voff]);
+        try std.testing.expectEqual(@as(u16, 8), std.mem.readInt(u16, data[voff + 1 ..][0..2], .little)); // 512/64 = 8 子块
+        var out: [512]f64 = undefined;
+        try decodeValBlob(data[voff .. voff + vlen], 512, &out);
+        for (0..512) |i| try std.testing.expectEqual(@as(f64, @floatFromInt(i)), out[i]);
+        // 坏数据：截断的 chunked blob 必须报错
+        try std.testing.expectError(error.BadSegment, decodeValBlob(data[voff .. voff + vlen - 1], 512, &out));
+    }
+
+    // 段口径的窗口聚合（跨桶帧第 0 帧 0..511 里 [0,1000) 全在桶 0 → 走帧摘要；
+    // 第 1 帧 512..1023 跨桶,512..999 → 桶 0 / 1000..1023 → 桶 1 → 走子块快路径）
+    buckets.clearRetainingCapacity();
+    _ = try eng.aggregateWindowedColBounds("t73", 0, 0, 100_000, 1000, false, &buckets);
+    try std.testing.expectEqual(@as(usize, 2), buckets.items.len);
+    try std.testing.expectEqual(@as(usize, 1000), buckets.items[0].agg.count);
+    try std.testing.expectEqual(@as(usize, 500), buckets.items[1].agg.count);
+    try std.testing.expectEqual(mem0_sum, buckets.items[0].agg.sum);
+    try std.testing.expectEqual(mem1_sum, buckets.items[1].agg.sum);
+    try std.testing.expectEqual(@as(f64, 0.0), buckets.items[0].agg.min);
+    try std.testing.expectEqual(@as(f64, 999.0), buckets.items[0].agg.max);
+    try std.testing.expectEqual(@as(f64, 1000.0), buckets.items[1].agg.min);
+    try std.testing.expectEqual(@as(f64, 1499.0), buckets.items[1].agg.max);
+    try std.testing.expectEqual(@as(i64, 1000), buckets.items[1].agg.first_ts);
+    try std.testing.expectEqual(@as(i64, 1499), buckets.items[1].agg.last_ts);
+
+    // 子块快路径直接断言：跨桶帧 consumeChunkedWindowed 返回 true 并推进帧（同一帧再 next() 不会重复读）
+    {
+        var rd = eng.segmentReader(&t.segments.items[0], 0xffff).?;
+        defer rd.deinit();
+        // 第 0 帧（0..511）：整帧同桶 → tryStatFrame 命中（不消耗子块路径）
+        try std.testing.expect(rd.tryStatFrame(0, 100_000, 1000, 0) != null);
+        // 第 1 帧（512..1023）：跨桶 → tryStatFrame 返回 null，子块快路径接管
+        try std.testing.expect(rd.tryStatFrame(0, 100_000, 1000, 0) == null);
+        var tmp: std.ArrayList(Bucket) = .empty;
+        defer tmp.deinit(gpa);
+        try std.testing.expect(try rd.consumeChunkedWindowed(0, 100_000, 1000, 0, &tmp));
+        try std.testing.expectEqual(@as(usize, 2), tmp.items.len);
+        try std.testing.expectEqual(@as(i64, 0), tmp.items[0].start_ts);
+        try std.testing.expectEqual(@as(usize, 488), tmp.items[0].agg.count); // 512..999
+        try std.testing.expectEqual(@as(i64, 1000), tmp.items[1].start_ts);
+        try std.testing.expectEqual(@as(usize, 24), tmp.items[1].agg.count); // 1000..1023
+        // 区间外：返回 false（交回 next()）
+        tmp.clearRetainingCapacity();
+        try std.testing.expect(!try rd.consumeChunkedWindowed(1_000_000, 2_000_000, 1000, 0, &tmp));
+        // need_bounds 路径（首末值 / stddev）仍走整帧解码，结果与上面一致
+        buckets.clearRetainingCapacity();
+        _ = try eng.aggregateWindowedColBounds("t73", 0, 0, 100_000, 1000, true, &buckets);
+        try std.testing.expectEqual(@as(usize, 2), buckets.items.len);
+        try std.testing.expectEqual(@as(usize, 1000), buckets.items[0].agg.count);
+        try std.testing.expectEqual(@as(f64, 0.0), buckets.items[0].agg.first_val);
+        try std.testing.expectEqual(@as(f64, 999.0), buckets.items[0].agg.last_val);
+        try std.testing.expectEqual(@as(f64, 1000.0), buckets.items[1].agg.first_val);
+        try std.testing.expectEqual(@as(f64, 1499.0), buckets.items[1].agg.last_val);
+    }
+
+    // 细窗口（250ms）：每桶 250 点，帧内 4 桶 → 整段 + 帧 + 子块三种路径混跑，结果必须与内存一致
+    {
+        buckets.clearRetainingCapacity();
+        _ = try eng.aggregateWindowedColBounds("t73", 0, 0, 100_000, 250, false, &buckets);
+        try std.testing.expectEqual(@as(usize, 6), buckets.items.len);
+        var sum_all: f64 = 0;
+        for (buckets.items) |bk| {
+            try std.testing.expectEqual(@as(usize, 250), bk.agg.count);
+            sum_all += bk.agg.sum;
+        }
+        try std.testing.expectEqual(@as(f64, 1_124_250.0), sum_all); // sum(0..1499)
+        try std.testing.expectEqual(@as(i64, 1250), buckets.items[5].start_ts);
+        try std.testing.expectEqual(@as(f64, 1250.0), buckets.items[5].agg.min);
+        try std.testing.expectEqual(@as(f64, 1499.0), buckets.items[5].agg.max);
+    }
+
+    // 落盘后的 add 行：再写 100 点（新段）→ 跨段窗口聚合仍正确（旧段 v5 + 内存）
+    for (1500..1600) |i| try pts.append(gpa, .{ .ts = @intCast(i), .value = @floatFromInt(i) });
+    cmd.clearRetainingCapacity();
+    try encodeInsertBatch(gpa, &cmd, "t73", pts.items[1500..1600]);
+    try eng.applyCommand(cmd.items);
+    buckets.clearRetainingCapacity();
+    _ = try eng.aggregateWindowedColBounds("t73", 0, 0, 100_000, 1000, false, &buckets);
+    try std.testing.expectEqual(@as(usize, 2), buckets.items.len);
+    try std.testing.expectEqual(@as(usize, 1000), buckets.items[0].agg.count);
+    try std.testing.expectEqual(@as(usize, 600), buckets.items[1].agg.count);
+    // 新写的 100 点（1500..1599）也在桶 1：sum(1500..1599) = (1500+1599)*100/2 = 154950
+    try std.testing.expectEqual(mem1_sum + @as(f64, 154950), buckets.items[1].agg.sum);
 }
